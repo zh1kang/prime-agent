@@ -38,7 +38,48 @@ impl SessionUi {
         match name.as_str() {
             "help" => {
                 self.note(
-                    "/history [text] search local conversations\n/absorb [text]  absorb earlier chats into this one\n/review         review this worktree\n/subthread      branch this conversation\n/help           this list\n/list           live sessions\n/switch <n|id>  switch to a session from /list\n/new            start a new session\n/exit           detach and exit",
+                    "/history [text] search local conversations\n/absorb [text]  absorb earlier chats into this one\n/review         review this worktree\n/subthread      branch this conversation\n/concise [on|off] toggle concise straight-to-the-point replies\n/help           this list\n/list           live sessions\n/switch <n|id>  switch to a session from /list\n/new            start a new session\n/exit           detach and exit",
+                    view,
+                );
+                return Ok(());
+            }
+            "concise" => {
+                let arg = args.trim().to_ascii_lowercase();
+                let current = self
+                    .client_settings
+                    .as_ref()
+                    .map_or(true, |settings| settings.concise_responses());
+                let next = match arg.as_str() {
+                    "" | "status" => {
+                        self.note(
+                            &format!(
+                                "Concise responses: {} (use /concise on or /concise off)",
+                                if current { "on" } else { "off" }
+                            ),
+                            view,
+                        );
+                        return Ok(());
+                    }
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    "toggle" => !current,
+                    _ => {
+                        self.note("usage: /concise [on|off|toggle]", view);
+                        return Ok(());
+                    }
+                };
+                if let Some(settings) = &self.client_settings {
+                    if let Err(error) = settings.set_concise_responses(next) {
+                        self.error_row(&format!("{error:#}"), view);
+                        return Ok(());
+                    }
+                }
+                self.note(
+                    if next {
+                        "Concise responses enabled (applies on the next turn)."
+                    } else {
+                        "Concise responses disabled (standard verbosity on the next turn)."
+                    },
                     view,
                 );
                 return Ok(());
@@ -113,6 +154,7 @@ impl SessionUi {
     /// Create a fresh session and rebind the view to it (the `/new` flow,
     /// shared with the `app.session.new` action).
     pub(super) async fn start_new_session(&mut self, view: &mut AgentView) -> Result<()> {
+        self.stash_live_turn_for_switch(view);
         let id = create_session(&self.client, &self.create_options(), None).await?;
         self.attach_session(&id, DockFold::Fresh).await?;
         // The tray's context usage rode the attach snapshot: the

@@ -6,11 +6,129 @@
 //! host request uses, so the CLI and a running session accept exactly the
 //! same machines. MACHINE.md files stay with the kernel's parser.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
 use radiata_factory::types::Type;
+
+/// Merge valid `machine.toml` directories from `result["levels"]` into a `cli_dispatch`
+/// `list` response in the exact resolution order the runtime uses (earlier level wins;
+/// within a level, a `machine.toml` directory wins over a `MACHINE.md` file).
+pub(crate) fn merge_machine_directories(result: &mut Value) {
+    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return;
+    }
+    let Some(levels) = result.get("levels").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    let mut rank: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, level) in levels.iter().enumerate() {
+        if let Some(source) = level.get("source").and_then(Value::as_str) {
+            rank.entry(source.to_string()).or_insert(idx);
+        }
+    }
+    let mut chosen: BTreeMap<String, ((usize, usize), Value)> = BTreeMap::new();
+    let mut offer = |order: (usize, usize), row: Value| {
+        let Some(name) = row.get("name").and_then(Value::as_str).map(str::to_string) else {
+            return;
+        };
+        if chosen.get(&name).is_none_or(|(held, _)| order < *held) {
+            chosen.insert(name, (order, row));
+        }
+    };
+
+    if let Some(existing) = result.get("machines").and_then(Value::as_array) {
+        for entry in existing {
+            let source = entry
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let level_idx = rank.get(source).copied().unwrap_or(levels.len());
+            let mut row = entry.clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.entry("kind".to_string())
+                    .or_insert_with(|| Value::String("file".to_string()));
+            }
+            offer((level_idx, 1), row);
+        }
+    }
+
+    let mut extra_warnings: Vec<Value> = Vec::new();
+    for (index, level) in levels.iter().enumerate() {
+        let Some(source) = level.get("source").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(dir_str) = level.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let dir = Path::new(dir_str);
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<std::path::PathBuf> = read_dir
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.join("machine.toml").is_file())
+            .collect();
+        subdirs.sort();
+        for machine_dir in subdirs {
+            let dir_name = machine_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            match radiata_factory::load_machine_dir(&machine_dir) {
+                Ok(machine) => {
+                    if machine.name != dir_name {
+                        extra_warnings.push(Value::String(format!(
+                            "{}: declares the name {:?}; rename the directory or the machine so they match",
+                            machine_dir.display(),
+                            machine.name
+                        )));
+                        continue;
+                    }
+                    offer(
+                        (index, 0),
+                        json!({
+                            "name": machine.name,
+                            "description": machine.description,
+                            "version": machine.version.to_string(),
+                            "author": machine.author.unwrap_or_default(),
+                            "source": source,
+                            "path": machine_dir.join("machine.toml").display().to_string(),
+                            "kind": "directory",
+                        }),
+                    );
+                }
+                Err(problems) => {
+                    for problem in problems {
+                        extra_warnings.push(Value::String(format!(
+                            "{}: {problem}",
+                            machine_dir.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(obj) = result.as_object_mut() {
+        let merged: Vec<Value> = chosen.into_values().map(|(_, row)| row).collect();
+        obj.insert("machines".to_string(), Value::Array(merged));
+        if !extra_warnings.is_empty() {
+            let warnings = obj
+                .entry("warnings".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = warnings.as_array_mut() {
+                arr.extend(extra_warnings);
+            }
+        }
+    }
+}
 
 /// `factory validate <dir>`: load and check one machine directory.
 pub(crate) fn run_validate(path: &str, json: bool) -> i32 {

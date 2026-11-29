@@ -180,8 +180,12 @@ impl AssistantMessage {
     /// the render path's visible-block filter).
     #[must_use]
     pub fn has_visible_body(&self, detail: Detail) -> bool {
-        self.blocks.iter().any(|block| match block {
-            MessageBlock::Thinking(text) => thinking::thinking_is_visible(text, detail),
+        let last = self.blocks.len().saturating_sub(1);
+        self.blocks.iter().enumerate().any(|(index, block)| match block {
+            MessageBlock::Thinking(text) => {
+                let streaming_last = self.streaming && index == last;
+                thinking::thinking_is_visible(text, detail, streaming_last)
+            }
             MessageBlock::Text(text) => !text.trim().is_empty(),
         })
     }
@@ -246,14 +250,42 @@ pub fn format_working_elapsed(total_secs: u64) -> String {
 }
 
 impl WorkingState {
+    /// True when the loader is waiting (idle on model/tool/subagent/Captain) rather than
+    /// actively streaming or executing, so it renders with a calm, distinct waiting pulse
+    /// instead of the fast thinking spinner.
+    #[must_use]
+    pub fn is_waiting(&self) -> bool {
+        !self.download
+            && (self.activity == "Waiting" || self.activity.starts_with("Waiting "))
+    }
+
     #[must_use]
     pub fn label(&self) -> String {
         // A tool-provided working message owns the loader line: plain
-        // "<message> <elapsed>" (TS `getWorkingLoaderMessage`).
+        // "<message> <elapsed>" (TS `getWorkingLoaderMessage`), except when a
+        // CLI progress marker (`▸`/`✗`) has gone quiet (`Waiting`), where we
+        // surface `Waiting on <marker> · <elapsed>` so quiet tool waits stay visible.
         if let Some(message) = &self.message {
+            if self.is_waiting()
+                && (message.starts_with("\u{25b8} ") || message.starts_with("\u{2717} "))
+            {
+                return format!(
+                    "Waiting on {message} \u{00b7} {}",
+                    format_working_elapsed(self.elapsed_secs)
+                );
+            }
             return format!("{message} {}", format_working_elapsed(self.elapsed_secs));
         }
-        let mut parts = vec![self.activity.to_string()];
+        let activity_text = if self.activity == "Waiting" {
+            if self.tokens > 0 {
+                "Waiting for response"
+            } else {
+                "Waiting for model"
+            }
+        } else {
+            self.activity
+        };
+        let mut parts = vec![activity_text.to_string()];
         parts.push(format_working_elapsed(self.elapsed_secs));
         if self.tokens > 0 {
             parts.push(format!(
@@ -270,11 +302,15 @@ impl WorkingState {
     }
 }
 
-/// Spinner frames.
+/// Active thinking/working spinner frames (fast cadence).
 pub(crate) const LOADER_FRAMES: [&str; 10] = [
     "\u{280b}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283c}", "\u{2834}", "\u{2826}", "\u{2827}",
     "\u{2807}", "\u{280f}",
 ];
+
+/// Calm, slow-breathing waiting indicator frames (4x slower than `LOADER_FRAMES`) so
+/// waiting on a model, tool, subagent, or external response is visually distinct from thinking.
+pub(crate) const WAITING_FRAMES: [&str; 4] = ["\u{25cc}", "\u{25cb}", "\u{25ce}", "\u{25cb}"];
 
 /// The working pulse icon frames (250ms interval): the shared "still working"
 /// marker across the agents view, the subagent tray, and tool markers.
@@ -524,6 +560,8 @@ fn render_thinking_block(
 }
 
 /// The working loader rows (TS `Loader.render`: `["", spinner + message]`).
+/// Active generation/execution uses the fast accent braille spinner; `Waiting` uses
+/// the slower amber breathing ring (`WAITING_FRAMES`) so the two states read distinctly.
 #[must_use]
 pub fn render_loader(
     working: &WorkingState,
@@ -531,12 +569,21 @@ pub fn render_loader(
     theme: &Theme,
     width: usize,
 ) -> Vec<Line> {
-    let accent = theme.fg_style(ThemeColor::Accent);
     let muted = theme.fg_style(ThemeColor::Muted);
-    let spinner = LOADER_FRAMES[frame % LOADER_FRAMES.len()];
+    let (spinner, spinner_style) = if working.is_waiting() {
+        (
+            WAITING_FRAMES[(frame / 4) % WAITING_FRAMES.len()],
+            theme.fg_style(ThemeColor::Warning),
+        )
+    } else {
+        (
+            LOADER_FRAMES[frame % LOADER_FRAMES.len()],
+            theme.fg_style(ThemeColor::Accent),
+        )
+    };
     let message = working.label();
     let mut row: Line = vec![Span::styled(" ".to_string(), Style::default())];
-    row.push(Span::styled(spinner.to_string(), accent));
+    row.push(Span::styled(spinner.to_string(), spinner_style));
     if !message.is_empty() {
         // The gap between the spinner and the label is unstyled: the plain space sits
         // between the two colored runs, so the row resets to default fg there.

@@ -1,0 +1,28 @@
+name = "unslop"
+version = 1
+description = "Poteto-inspired diff minimalism and anti-slop gate: flags redundant abstractions, dead fallback shims, narrated comments, and AI prose bloat, routing clean diffs forward or sending concrete deletions back."
+entry = ["scan"]
+exit = "audit"
+
+[wire]
+subject = { description = "The state.port with the diff or implementation summary to audit." }
+pass = { description = "The state after the diff passes minimalism and anti-slop review." }
+fail = { description = "The state to return to when bloat or slop must be stripped." }
+
+[roles]
+unslop-reviewer = { model = "router", thinking = "medium" }
+
+[states.scan]
+max_entries = 3
+kind = "python"
+run = "nodes/slop_scan.py:scan"
+inputs = { subject = "@subject" }
+outputs = { diff_excerpt = "text", signals = "text" }
+next = "audit"
+
+[states.audit]
+max_entries = 3
+agent = { role = "unslop-reviewer", prompt = "prompts/audit.md" }
+inputs = { subject = "@subject", diff_excerpt = "scan.diff_excerpt", signals = "scan.signals" }
+outputs = { approve = "bool", findings = "text" }
+route = { on = "approve", true = "@pass", false = "@fail" }

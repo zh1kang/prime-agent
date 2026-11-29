@@ -164,6 +164,14 @@ pub fn settings_menu_rows(current: &SettingsCurrentValues) -> Vec<SettingsMenuRo
             submenu: None,
         },
         SettingsMenuRow {
+            id: "concise-responses",
+            label: "Concise responses",
+            description: "Instruct models to keep replies short and straight to the point",
+            current: current.concise_responses.to_string(),
+            values: Some(bool_value()),
+            submenu: None,
+        },
+        SettingsMenuRow {
             id: "show-images",
             label: "Show image metadata",
             description: "Show image type and dimensions in terminal",
@@ -448,6 +456,7 @@ pub struct SettingsCurrentValues {
     pub skill_commands: bool,
     pub builtin_skills: bool,
     pub harness_refinements: bool,
+    pub concise_responses: bool,
     pub web_search_provider: String,
     pub hardware_cursor: bool,
     pub emoji_shortcodes: bool,

@@ -131,7 +131,6 @@ struct CatalogEntry {
 /// same candidates the router launches.
 const CATALOG: &[CatalogEntry] = &[
     CatalogEntry { model: "anthropic/claude-opus-5-5", tier: "frontier", pool: "claude", cost: 25.0, thinking: "high" },
-    CatalogEntry { model: "openai-codex/gpt-5.5", tier: "frontier", pool: "codex", cost: 15.0, thinking: "high" },
     CatalogEntry { model: "openai-codex/gpt-6.1-sol", tier: "frontier", pool: "codex", cost: 16.0, thinking: "high" },
     CatalogEntry { model: "antigravity/gemini-4-neon", tier: "frontier", pool: "antigravity-gemini", cost: 15.0, thinking: "high" },
     CatalogEntry { model: "antigravity/claude-opus-5-5", tier: "frontier", pool: "antigravity-claude-gpt", cost: 25.0, thinking: "high" },
@@ -140,7 +139,6 @@ const CATALOG: &[CatalogEntry] = &[
     CatalogEntry { model: "openai-codex/gpt-5.3-codex", tier: "strong", pool: "codex", cost: 15.0, thinking: "high" },
     CatalogEntry { model: "antigravity/gemini-4-neon", tier: "strong", pool: "antigravity-gemini", cost: 15.0, thinking: "high" },
     CatalogEntry { model: "antigravity/claude-sonnet-5-5", tier: "strong", pool: "antigravity-claude-gpt", cost: 15.0, thinking: "high" },
-    CatalogEntry { model: "cursor/gpt-5.5", tier: "strong", pool: "cursor-third-party", cost: 15.0, thinking: "high" },
     CatalogEntry { model: "cursor/grok-4.7", tier: "strong", pool: "cursor-third-party", cost: 12.0, thinking: "high" },
     CatalogEntry { model: "anthropic/claude-sonnet-5-5", tier: "balanced", pool: "claude", cost: 15.0, thinking: "medium" },
     CatalogEntry { model: "openai-codex/gpt-5.3-codex", tier: "balanced", pool: "codex", cost: 15.0, thinking: "medium" },
@@ -166,7 +164,6 @@ const CAPABLE_CHOICES: &[&str] = &[
     "antigravity/gemini-4-neon",
     "anthropic/claude-opus-5-5",
     "openai-codex/gpt-6.1-sol",
-    "openai-codex/gpt-5.5",
     "antigravity/claude-opus-5-5",
     "cursor/grok-4.7",
 ];
@@ -1258,7 +1255,9 @@ mod tests {
         let has =
             |model: &str, tier: &str| CATALOG.iter().any(|c| c.model == model && c.tier == tier);
         assert!(has("openai-codex/gpt-5.3-codex", "balanced"));
-        assert!(has("cursor/gpt-5.5", "strong"));
+        assert!(has("cursor/grok-4.7", "strong"));
+        assert!(CATALOG.iter().all(|c| !c.model.contains("gpt-5.5")));
+        assert!(CAPABLE_CHOICES.iter().all(|m| !m.contains("gpt-5.5")));
         assert_eq!(PRESETS[0].slug, "coding-agents");
         assert_eq!(PRESETS[0].priority, "favor_cost");
     }

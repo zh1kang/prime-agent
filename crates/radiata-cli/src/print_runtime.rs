@@ -1344,8 +1344,18 @@ fn select_headless_session(options: &RunOptions) -> Result<HeadlessSession, Stri
         return Ok(HeadlessSession::Fork(source));
     }
     if let Some(selector) = &options.session.resume {
-        let resolved = resolve_session_path(selector, cwd, &session_dir)
-            .map_err(|error| render_selector_error(&error))?;
+        let resolved = match resolve_session_path(selector, cwd, &session_dir) {
+            Ok(resolved) => resolved,
+            Err(error @ SessionSelectorError::NotFound { .. }) => {
+                if let Some(message) =
+                    live_runtime_resume_hint(options.daemon_socket.as_deref(), selector)
+                {
+                    return Err(message);
+                }
+                return Err(render_selector_error(&error));
+            }
+            Err(error) => return Err(render_selector_error(&error)),
+        };
         return match resolved {
             ResolvedSession::Path(path) | ResolvedSession::Local(path) => {
                 Ok(HeadlessSession::Open(
@@ -1448,6 +1458,51 @@ fn lease_fresh_manager(
         None => None,
     };
     (manager, lease)
+}
+
+/// When `--resume <selector>` names a live daemon runtime ID (for example from a session-lease
+/// refusal) rather than a closed saved session file, look it up on the target daemon and return
+/// actionable delivery/attach commands instead of failing with "No session found".
+fn live_runtime_resume_hint(socket_path: Option<&str>, selector: &str) -> Option<String> {
+    let socket = crate::interactive_mode::resolve_socket_path(socket_path);
+    let mut client = crate::daemon_client::DaemonClient::connect(&socket).ok()?;
+    let list = client
+        .request(radiata_types::daemon::DaemonCommand::List {
+            id: None,
+            all: None,
+            cwd: None,
+            session_dir: None,
+            include_client_owned: Some(true),
+            rest: serde_json::Map::default(),
+        })
+        .ok()?;
+    if !list.success {
+        return None;
+    }
+    let sessions = list
+        .data
+        .as_ref()
+        .and_then(|data| data.get("sessions"))
+        .and_then(serde_json::Value::as_array)?;
+    let matched = sessions.iter().find(|row| {
+        row.get("activeSessionId")
+            .or_else(|| row.get("id"))
+            .and_then(serde_json::Value::as_str)
+            == Some(selector)
+    })?;
+    let active_id = matched
+        .get("activeSessionId")
+        .or_else(|| matched.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(selector);
+    let sock_str = socket.display();
+    Some(format!(
+        "Session '{active_id}' is a live runtime session on daemon {sock_str} (not a closed saved session file).\n\
+         Send a message to it without restarting its worker:\n\
+           prime-agent send --socket '{sock_str}' '{active_id}' \"<message>\"\n\
+         Or attach interactively in a terminal:\n\
+           prime-agent --daemon-socket '{sock_str}' --resume '{active_id}'"
+    ))
 }
 
 /// Guard an in-process open: probe the daemon's live roster, then acquire the

@@ -99,6 +99,27 @@ def factory_approvals(p):
         }
 
 
+def factory_denials(p):
+    with database() as db:
+        return {
+            r["name"]: r["digest"]
+            for r in db.execute(
+                "SELECT name,digest FROM factory_denials WHERE project=?", (p["id"],)
+            )
+        }
+
+
+def wake_captain_for_decision(p, origin, body):
+    """Queue a lead turn on an active Captain after a user approves or denies a factory/grant."""
+    if (p.get("state") or "active") != "active":
+        return None
+    with database(True) as db:
+        cancel_queued_digests(db, p)
+        jid = queue(db, p["id"], p["lead"], "lead", body, origin)
+    kick_queue()
+    return jid
+
+
 def factory_names(p, approvals=None):
     """Folders with a machine.toml, and approved names whose folder is gone."""
     root = factories_dir(p)
@@ -131,7 +152,7 @@ def toml_strings(value):
             yield from toml_strings(item)
 
 
-def factory_status(p, name, approved=None, library=None, graph=False, overlay=None):
+def factory_status(p, name, approved=None, library=None, graph=False, overlay=None, denied=None):
     """One project factory's state, digest, and errors. Its own content never raises here.
 
     The folder is copied once into a temporary snapshot, and the digest, the validation, and
@@ -220,19 +241,24 @@ def factory_status(p, name, approved=None, library=None, graph=False, overlay=No
     row["errors"] = errors
     if errors:
         row["state"] = "invalid"
+    elif approved and approved == row["digest"]:
+        row["state"] = "approved"
+    elif denied and denied == row["digest"]:
+        row["state"] = "denied"
     elif not approved:
         row["state"] = "draft"
     else:
-        row["state"] = "approved" if approved == row["digest"] else "changed"
+        row["state"] = "changed"
     return row
 
 
 def project_factories(p):
     """Every project factory of `p` with its state, for the snapshot and the Captain."""
     approvals = factory_approvals(p)
+    denials = factory_denials(p)
     names = factory_names(p, approvals)
     library = installed_machines() if names else {}
-    rows = [factory_status(p, n, approvals.get(n), library) for n in names]
+    rows = [factory_status(p, n, approvals.get(n), library, denied=denials.get(n)) for n in names]
     for row in rows:
         row["model_overrides"] = get_factory_model_overlay(p, row["name"])
     return rows
@@ -482,7 +508,7 @@ def set_default_role(p, name, args):
 
 # Edits a Captain may make in a turn that answers a user message, as well as the user.
 LEAD_EDIT_OPS = ("factory-set-model", "factory-clear-model-override", "factory-preapprove")
-LOCKED_OPS = ("factory-approve", "factory-set-model", "factory-set-default-model", "factory-clear-model-override")
+LOCKED_OPS = ("factory-approve", "factory-deny", "factory-set-model", "factory-set-default-model", "factory-clear-model-override")
 
 
 def lead_or_user(p, op):
@@ -675,7 +701,14 @@ def clear_model_override(p, name, args, actor):
 def shown_factory(p, name, notice=None):
     """The review row: the graph and roles with the model overlay, its state, and liveness."""
     overlay = project_overlay(p["id"], name)
-    row = factory_status(p, name, factory_approvals(p).get(name), graph=True, overlay=overlay)
+    row = factory_status(
+        p,
+        name,
+        factory_approvals(p).get(name),
+        graph=True,
+        overlay=overlay,
+        denied=factory_denials(p).get(name),
+    )
     row["live"] = factory_live(p, name)
     row["model_overrides"] = overlay
     if notice:
@@ -698,7 +731,7 @@ def factory_action(op, p, args):
             raise ValueError("This turn is already designing a factory.")
         require_active(p)
         text = args.get("text")
-        body = DESIGN_REQUEST + ("\n\n" + checked_text(text, 4000) if text else "")
+        body = DESIGN_REQUEST + ("\n\n" + checked_text(text) if text else "")
         origin = args.get("request_id")
         with database(True) as db:
             active = db.execute(
@@ -751,6 +784,9 @@ def factory_action(op, p, args):
             db.execute(
                 "DELETE FROM factory_approvals WHERE project=? AND name=?", (p["id"], name)
             )
+            db.execute(
+                "DELETE FROM factory_denials WHERE project=? AND name=?", (p["id"], name)
+            )
             record_edit(db, p["id"], "factory " + name, approved or "", 0, actor)
         with database() as db:
             publish_project_statuses(db, project_id=p["id"], factory_removed=name)
@@ -793,11 +829,16 @@ def locked_factory_action(op, p, name, actor, args):
             raise ValueError(f"{name} is invalid. Fix it first: {row['errors'][0]}")
         if row["digest"] != digest:
             raise ValueError(f"{name} changed since this review. Review it again.")
+        already_approved = approved == digest
         snapshot = store_factory_snapshot(factories_dir(p) / name, digest)
         with database(True) as db:
             db.execute(
                 "INSERT OR REPLACE INTO factory_approvals(project,name,digest,actor,stamp) VALUES(?,?,?,?,?)",
                 (p["id"], name, digest, actor, time.time()),
+            )
+            db.execute(
+                "DELETE FROM factory_denials WHERE project=? AND name=?",
+                (p["id"], name),
             )
             record_edit(db, p["id"], "factory " + name, approved or "", digest, label)
         with database() as db:
@@ -811,8 +852,65 @@ def locked_factory_action(op, p, name, actor, args):
                     "drift": row.get("drift") or "",
                 },
             )
-        return {"ok": True, "name": name, "digest": digest, "state": "approved", "by": actor,
-                "snapshot": str(snapshot)}
+        notified_job = None
+        if actor == "user" and not already_approved:
+            notified_job = wake_captain_for_decision(
+                p,
+                f"factory-approve/{p['id']}/{name}/{digest}",
+                f"User approved project factory {name} (version {digest[:8]}). Update the digest and continue working with {name} according to the plan.",
+            )
+        out = {
+            "ok": True,
+            "name": name,
+            "digest": digest,
+            "state": "approved",
+            "by": actor,
+            "snapshot": str(snapshot),
+        }
+        if notified_job:
+            out["notified_job"] = notified_job
+        return out
+    if op == "factory-deny":
+        if actor != "user":
+            raise ValueError("Only the user denies a project factory.")
+        reason = str(args.get("reason") or "").strip()[:1000]
+        row = factory_status(p, name, approved, denied=factory_denials(p).get(name))
+        if row["state"] == "missing":
+            raise ValueError(f"No project factory named {name}.")
+        digest = args.get("digest") or row["digest"]
+        if row["digest"] and digest != row["digest"]:
+            raise ValueError(f"{name} changed since this review. Review it again.")
+        with database(True) as db:
+            db.execute(
+                "DELETE FROM factory_approvals WHERE project=? AND name=?",
+                (p["id"], name),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO factory_denials(project,name,digest,reason,actor,stamp) VALUES(?,?,?,?,?,?)",
+                (p["id"], name, digest, reason, actor, time.time()),
+            )
+            record_edit(db, p["id"], "factory " + name, approved or "", "denied", "user")
+        with database() as db:
+            publish_project_statuses(
+                db,
+                project_id=p["id"],
+                factory_update={
+                    "name": name,
+                    "state": "denied",
+                    "digest": digest,
+                    "drift": row.get("drift") or "",
+                },
+            )
+        reason_text = f": {reason}" if reason else ""
+        notified_job = wake_captain_for_decision(
+            p,
+            f"factory-deny/{p['id']}/{name}/{digest or 'invalid'}/{time.time_ns()}",
+            f"User denied project factory {name}{reason_text}. Do not run it; update the digest and respond with how you will revise it or proceed instead.",
+        )
+        out = {"ok": True, "name": name, "digest": digest, "state": "denied", "by": actor}
+        if notified_job:
+            out["notified_job"] = notified_job
+        return out
     if op == "factory-set-default-model":
         if actor != "user":
             raise ValueError("Only the user edits a project factory model from review.")

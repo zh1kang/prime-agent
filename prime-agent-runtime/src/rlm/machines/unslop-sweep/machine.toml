@@ -1,0 +1,30 @@
+format = 1
+name = "unslop-sweep"
+version = 1
+description = "Sweep changed files on the current branch for AI code/prose slop, dead abstractions, narrated comments, and lint hygiene issues."
+
+[params]
+focus = { type = "text", default = "Audit the current branch diff for unnecessary abstractions, dead code, narrated comments, and AI prose bloat.", description = "Optional focus area or branch base" }
+
+[run]
+budget = "20m"
+max_parallel = 2
+max_transitions = 12
+failure_policy = "escalate"
+
+[roles]
+minimalist = { model = "router", thinking = "medium" }
+
+[states.collect]
+entry = true
+max_entries = 1
+kind = "python"
+run = "nodes/diff_scan.py:collect"
+outputs = { diff = "text", summary = "text" }
+next = "sweep"
+
+[states.sweep]
+max_entries = 1
+agent = { role = "minimalist", prompt = "prompts/sweep.md" }
+inputs = { diff = "collect.diff", summary = "collect.summary" }
+outputs = { clean = "bool", report = "text" }

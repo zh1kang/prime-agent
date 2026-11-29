@@ -585,25 +585,36 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                 &model_prompts.errors,
             ));
     }
-    let system_prompt = crate::prompts::system_prompt::build_system_prompt(
-        &crate::prompts::system_prompt::BuildSystemPromptOptions {
-            settings: &refinement_settings,
-            resources: &resources,
-            skills: &model_visible_skills,
-            selected_tools: active_tool_names.iter().map(String::as_str).collect(),
-            model_prompt_extras: model_prompts.extras.as_deref(),
-            model_input: &model_info.input,
-            cwd: cwd.display().to_string(),
-            messages_path: conversation_log.clone(),
-            generic_mcp_servers,
-            // A spawned child's prompt must read "depth: N (not root)" with
-            // the child-agent reply doctrine, never the root identity.
-            rlm_depth: config.rlm_depth.unwrap_or(0),
-            factory_child: config.factory_child,
-            daemonless: config.daemonless,
-            can_spawn: config.rlm_subagent_host.is_some(),
-        },
-    );
+    let prompt_options = crate::prompts::system_prompt::BuildSystemPromptOptions {
+        settings: &refinement_settings,
+        resources: &resources,
+        skills: &model_visible_skills,
+        selected_tools: active_tool_names.iter().map(String::as_str).collect(),
+        model_prompt_extras: model_prompts.extras.as_deref(),
+        model_input: &model_info.input,
+        cwd: cwd.display().to_string(),
+        messages_path: conversation_log.clone(),
+        generic_mcp_servers,
+        // A spawned child's prompt must read "depth: N (not root)" with
+        // the child-agent reply doctrine, never the root identity.
+        rlm_depth: config.rlm_depth.unwrap_or(0),
+        factory_child: config.factory_child,
+        daemonless: config.daemonless,
+        can_spawn: config.rlm_subagent_host.is_some(),
+    };
+    let system_prompt = crate::prompts::system_prompt::build_system_prompt(&prompt_options);
+    let concise_prompt_variants = (!config.factory_child).then(|| {
+        (
+            crate::prompts::system_prompt::build_system_prompt_with_concise_override(
+                &prompt_options,
+                Some(true),
+            ),
+            crate::prompts::system_prompt::build_system_prompt_with_concise_override(
+                &prompt_options,
+                Some(false),
+            ),
+        )
+    });
 
     // Captured before the digest context moves the local harness dir and
     // the loop wiring moves the session model: the factory host bridge's
@@ -855,6 +866,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // inventory (TS `_expandSkillCommand` expands from the loader); the
     // model-visible list only shapes the prompt, pre-import, and counts.
     session.set_skills(resources.skills.clone());
+    session.set_concise_prompt_variants(concise_prompt_variants);
     session.set_image_model_router(config.image_model_router.clone());
     // The semantic-edge handoff: the daemon's child registry and retry
     // park read the recorder; the side question keeps the pre-semantic

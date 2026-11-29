@@ -67,6 +67,7 @@ impl AgentSession {
         // rows do not re-run the route decision (a goal objective start's
         // images ride the row's content and the row runs on the session's
         // model), so a route left by the previous turn clears here.
+        self.sync_concise_response_prompt().await;
         self.apply_image_model_routing(&[], &[]).await?;
         prompt_messages.push(custom_row);
         if let Err(error) = self
@@ -247,6 +248,7 @@ impl AgentSession {
             // like the idle branch below; a streaming run keeps its own
             // target (the steered rows join a live episode).
             if !state.is_streaming {
+                self.sync_concise_response_prompt().await;
                 self.apply_image_model_routing(&images, &options.batch)
                     .await?;
             }
@@ -271,6 +273,7 @@ impl AgentSession {
         // image-attaching batch routes to the host's configured image
         // model or fails with the actionable refusal, never silently
         // downgrading the images to placeholders.
+        self.sync_concise_response_prompt().await;
         self.apply_image_model_routing(&images, &options.batch)
             .await?;
         // The turn's prompt messages: the deferred first-turn harness

@@ -1492,8 +1492,9 @@ async fn run_interactive_surface(
                     // after a new attach succeeds); the next supersede notice or submit-path retry
                     // re-attaches once a worker can serve the session.
                     if let Some(current) = session.pending_rebind.take() {
+                        session.stash_live_turn_for_switch(&view);
                         match session
-                            .attach_session(&current, crate::session_ui::DockFold::FirstFrame)
+                            .attach_session(&current, crate::session_ui::DockFold::Held)
                             .await
                         {
                             Ok(()) => session.rebuild_view(

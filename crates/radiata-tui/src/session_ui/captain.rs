@@ -104,6 +104,10 @@ pub(crate) struct CaptainLead {
     pub op: &'static str,
     /// Hub-owned copies of the images attached to the message.
     pub images: Vec<String>,
+    /// Explicit model / thinking just picked in the Captain chat, forwarded atomically on the
+    /// next `lead`/`steer` call so an immediate send cannot race the background `edit` sync.
+    pub model: Option<String>,
+    pub thinking: Option<String>,
 }
 
 /// The most images one Captain message carries, so a turn's context stays bounded.
@@ -510,11 +514,28 @@ impl super::SessionUi {
                 let output = child.wait_with_output().await.map_err(|e| e.to_string())?;
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    let message = stderr.trim().trim_start_matches("Captain: ").trim();
-                    return Err(if message.is_empty() {
+                    let detail = stderr
+                        .lines()
+                        .rev()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .find_map(|line| line.strip_prefix("Captain:").map(str::trim))
+                        .or_else(|| {
+                            stderr
+                                .lines()
+                                .rev()
+                                .map(str::trim)
+                                .find(|line| {
+                                    !line.is_empty()
+                                        && !line.starts_with("Error: Captain exited with ")
+                                        && !line.starts_with("Captain exited with ")
+                                })
+                        })
+                        .unwrap_or("");
+                    return Err(if detail.is_empty() {
                         format!("Captain exited with {}", output.status)
                     } else {
-                        message.lines().last().unwrap_or(message).to_owned()
+                        detail.to_owned()
                     });
                 }
                 serde_json::from_slice::<Value>(&output.stdout)
@@ -1084,15 +1105,124 @@ impl super::SessionUi {
             self.show_optimistic_submit(text, view);
             self.captain_lead_sent_at = Some(std::time::Instant::now());
         }
+        let model = self
+            .captain_pending_model
+            .take_if(|(p, _)| p == &project)
+            .map(|(_, m)| m);
+        let thinking = self
+            .captain_pending_thinking
+            .take_if(|(p, _)| p == &project)
+            .map(|(_, t)| t);
         self.captain_lead_queue.push_back(CaptainLead {
             project,
             text: text.to_owned(),
             done,
             op,
             images,
+            model,
+            thinking,
         });
         self.send_next_captain_lead();
         true
+    }
+
+    /// Persist a model switch made via `/model`, `Ctrl+L`, or model cycling inside a Captain
+    /// lead or crew chat back to the Captain backend, so the next turn does not overwrite the
+    /// session back to the stale SQLite model.
+    pub(super) fn sync_captain_chat_model(&mut self, provider: &str, model_id: &str) {
+        let Some(ctx) = self
+            .captain_context
+            .as_ref()
+            .filter(|ctx| ctx.subagent.is_none())
+        else {
+            return;
+        };
+        let full_model = format!("{provider}/{model_id}");
+        if ctx.chat == "captain" {
+            let project = ctx.project.clone();
+            self.captain_pending_model = Some((project.clone(), full_model.clone()));
+            let args = serde_json::json!({
+                "project": project,
+                "field": "model",
+                "value": full_model,
+            });
+            self.captain_act("edit", args, String::new());
+            return;
+        }
+        let member = ctx
+            .chats
+            .iter()
+            .find(|chat| {
+                chat.kind == "chat"
+                    && chat.member.is_some()
+                    && (chat.label == ctx.chat
+                        || self.session_file.as_deref().is_some_and(|file| {
+                            chat.session
+                                .as_deref()
+                                .is_some_and(|path| same_file(path, file))
+                        }))
+            })
+            .and_then(|chat| chat.member.clone());
+        if let Some(member) = member {
+            let args = serde_json::json!({
+                "project": ctx.project,
+                "member": member,
+                "model": full_model,
+            });
+            self.captain_act("crew-model", args, String::new());
+        }
+    }
+
+    /// Persist a thinking-level change made inside a Captain lead or crew chat back to the
+    /// Captain backend.
+    pub(super) fn sync_captain_chat_thinking(&mut self, level: &str) {
+        let Some(ctx) = self
+            .captain_context
+            .as_ref()
+            .filter(|ctx| ctx.subagent.is_none())
+        else {
+            return;
+        };
+        if ctx.chat == "captain" {
+            let project = ctx.project.clone();
+            self.captain_pending_thinking = Some((project.clone(), level.to_owned()));
+            let args = serde_json::json!({
+                "project": project,
+                "field": "thinking",
+                "value": level,
+            });
+            self.captain_act("edit", args, String::new());
+            return;
+        }
+        let (Some(provider), Some(model_id)) = (
+            self.model_selection.provider.as_deref(),
+            self.model_selection.model.as_deref(),
+        ) else {
+            return;
+        };
+        let member = ctx
+            .chats
+            .iter()
+            .find(|chat| {
+                chat.kind == "chat"
+                    && chat.member.is_some()
+                    && (chat.label == ctx.chat
+                        || self.session_file.as_deref().is_some_and(|file| {
+                            chat.session
+                                .as_deref()
+                                .is_some_and(|path| same_file(path, file))
+                        }))
+            })
+            .and_then(|chat| chat.member.clone());
+        if let Some(member) = member {
+            let args = serde_json::json!({
+                "project": ctx.project,
+                "member": member,
+                "model": format!("{provider}/{model_id}"),
+                "thinking": level,
+            });
+            self.captain_act("crew-model", args, String::new());
+        }
     }
 
     /// Start the next queued `lead` call once the one before it answered.
@@ -1312,12 +1442,24 @@ impl super::SessionUi {
                 self.captain_db_stamp = self.captain_status_watcher.db_stamp();
                 if let Ok(data) = &result {
                     if let Ok(snapshot) = serde_json::from_value::<CaptainSnapshot>(data.clone()) {
-        self.captain_context = self
-            .session_file
-            .clone()
-            .and_then(|file| self.context_for(&snapshot, &file));
-        self.sync_captain_active_project(view);
-        self.sync_captain_header(view);
+                        self.captain_context = self
+                            .session_file
+                            .clone()
+                            .and_then(|file| self.context_for(&snapshot, &file));
+                        if let Some(root) = self
+                            .captain_context
+                            .as_ref()
+                            .map(|ctx| PathBuf::from(&ctx.project_root))
+                            .filter(|root| root.is_dir())
+                        {
+                            if !self.cwd.starts_with(&root) {
+                                self.cwd = root;
+                                view.chrome.cwd = self.cwd.to_string_lossy().to_string();
+                            }
+                        }
+                        view.chrome.chat_name = self.session_display();
+                        self.sync_captain_active_project(view);
+                        self.sync_captain_header(view);
                         let (states, toasts) = crate::captain_view::crew_toasts(
                             self.captain_states.as_ref(),
                             &snapshot,
@@ -1431,6 +1573,15 @@ impl super::SessionUi {
                 requested_root,
                 result,
             } => {
+                if op == "edit" {
+                    if let Ok(reply) = &result {
+                        match reply.get("field").and_then(Value::as_str) {
+                            Some("model") => self.captain_pending_model = None,
+                            Some("thinking") => self.captain_pending_thinking = None,
+                            _ => {}
+                        }
+                    }
+                }
                 if matches!(op.as_str(), "lead" | "steer") {
                     let error = result.as_ref().err().map(String::as_str);
                     let resent = op == "steer" && error.is_some_and(steer_unsupported);
@@ -1749,6 +1900,57 @@ impl super::SessionUi {
         }
     }
 
+    /// Resolve the real working directory of a target Captain/crew session file before calling
+    /// `create_session(Resume(path))` so switching from Project A to Project B never passes
+    /// Project A's `cwd` into Project B's worker.
+    fn resolve_session_cwd(&self, path: &std::path::Path) -> Option<PathBuf> {
+        let target = path.to_string_lossy();
+        if let Some(snapshot) = &self.captain_snapshot {
+            for project in &snapshot.projects {
+                if project
+                    .lead_session
+                    .as_deref()
+                    .is_some_and(|session| same_file(session, &target))
+                {
+                    let root = PathBuf::from(&project.root);
+                    if root.is_dir() {
+                        return Some(root);
+                    }
+                }
+            }
+        }
+        if let Some(cwd) = std::fs::File::open(path).ok().and_then(|file| {
+            let mut reader = std::io::BufReader::new(file);
+            let mut first_line = String::new();
+            std::io::BufRead::read_line(&mut reader, &mut first_line).ok()?;
+            let header: Value = serde_json::from_str(first_line.trim()).ok()?;
+            let dir = header
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)?;
+            dir.is_dir().then_some(dir)
+        }) {
+            return Some(cwd);
+        }
+        if let Some(snapshot) = &self.captain_snapshot {
+            for project in &snapshot.projects {
+                if project.crew.iter().any(|member| {
+                    member
+                        .session
+                        .as_deref()
+                        .is_some_and(|session| same_file(session, &target))
+                }) {
+                    let root = PathBuf::from(&project.root);
+                    if root.is_dir() {
+                        return Some(root);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) async fn open_captain_session(
         &mut self,
         view: &mut AgentView,
@@ -1781,7 +1983,11 @@ impl super::SessionUi {
             return Ok(());
         }
         let selection = SessionSelection::Resume(path.clone());
-        let id = match create_session(&self.client, &self.create_options(), Some(&selection)).await
+        let mut options = self.create_options();
+        if let Some(target_cwd) = self.resolve_session_cwd(&path) {
+            options.cwd = target_cwd;
+        }
+        let id = match create_session(&self.client, &options, Some(&selection)).await
         {
             Ok(id) => id,
             Err(error) => {
@@ -1805,6 +2011,7 @@ impl super::SessionUi {
                 return Ok(());
             }
         };
+        self.stash_live_turn_for_switch(view);
         self.stash_draft_for_switch(view);
         self.attach_session(&id, super::DockFold::FirstFrame)
             .await?;
@@ -1828,6 +2035,18 @@ impl super::SessionUi {
             .captain_snapshot
             .as_ref()
             .and_then(|snapshot| self.context_for(snapshot, &path.to_string_lossy()));
+        if let Some(root) = self
+            .captain_context
+            .as_ref()
+            .map(|ctx| PathBuf::from(&ctx.project_root))
+            .filter(|root| root.is_dir())
+        {
+            if !self.cwd.starts_with(&root) {
+                self.cwd = root;
+                view.chrome.cwd = self.cwd.to_string_lossy().to_string();
+            }
+        }
+        view.chrome.chat_name = self.session_display();
         self.sync_captain_active_project(view);
         self.sync_captain_header(view);
         self.poll_captain_status(view);
@@ -2272,6 +2491,12 @@ fn captain_lead_args(lead: &CaptainLead) -> Value {
     if !lead.images.is_empty() {
         args["images"] = serde_json::json!(lead.images);
     }
+    if let Some(model) = lead.model.as_deref().filter(|s| !s.is_empty()) {
+        args["model"] = Value::String(model.to_owned());
+    }
+    if let Some(thinking) = lead.thinking.as_deref().filter(|s| !s.is_empty()) {
+        args["thinking"] = Value::String(thinking.to_owned());
+    }
     args
 }
 
@@ -2342,6 +2567,8 @@ mod tests {
             done: String::new(),
             op: "lead",
             images: Vec::new(),
+            model: None,
+            thinking: None,
         };
         assert_eq!(
             captain_lead_args(&lead),
@@ -2349,8 +2576,12 @@ mod tests {
         );
         lead.op = "steer";
         lead.images = vec!["/hub/captains/attachments/a.png".into()];
+        lead.model = Some("antigravity/gemini-4-neon".into());
+        lead.thinking = Some("high".into());
         let args = captain_lead_args(&lead);
         assert_eq!(args["images"], json!(["/hub/captains/attachments/a.png"]));
+        assert_eq!(args["model"], json!("antigravity/gemini-4-neon"));
+        assert_eq!(args["thinking"], json!("high"));
         assert!(args["request_id"].as_str().is_some_and(|id| !id.is_empty()));
     }
 

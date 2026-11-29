@@ -106,6 +106,7 @@ impl SessionUi {
             next_image_marker_id: 1,
             pending_snapshot: None,
             pending_streaming_message: None,
+            live_turn_cache: std::collections::HashMap::new(),
             captain_lead_sent_at: None,
             captain_queue_mirrored: false,
             trim_after_frame: false,
@@ -237,6 +238,8 @@ impl SessionUi {
             captain_snapshot: None,
             captain_lead_inflight: None,
             captain_lead_queue: std::collections::VecDeque::new(),
+            captain_pending_model: None,
+            captain_pending_thinking: None,
             external_editor_request: None,
             pending_mcp_auth: None,
             picker_restored_draft: false,
@@ -603,11 +606,66 @@ impl SessionUi {
         std::time::Instant::now().checked_sub(std::time::Duration::from_millis(age))
     }
 
+    /// Snapshot the outgoing session's live streaming message and loader state before switching
+    /// to another session/project, so switching back restores live progress immediately with no
+    /// disappear/reappear gap even between coalesced deltas or against older workers.
+    pub(crate) fn stash_live_turn_for_switch(&mut self, view: &AgentView) {
+        if self.session_id.is_empty() {
+            return;
+        }
+        if !self.turn_active {
+            self.live_turn_cache.remove(&self.session_id);
+            return;
+        }
+        let streaming_message = self.streaming_index.and_then(|index| {
+            match view.chat.get(index) {
+                Some(ChatEntry::Assistant(message)) if message.streaming => {
+                    Some((**message).clone())
+                }
+                _ => None,
+            }
+        });
+        if streaming_message.is_none() && view.working.is_none() {
+            return;
+        }
+        if !self.live_turn_cache.contains_key(&self.session_id)
+            && self.live_turn_cache.len() >= super::LIVE_TURN_CACHE_LIMIT
+        {
+            if let Some(oldest_key) = self
+                .live_turn_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.captured_at)
+                .map(|(key, _)| key.clone())
+            {
+                self.live_turn_cache.remove(&oldest_key);
+            }
+        }
+        let persisted_chat_len = view
+            .chat
+            .len()
+            .saturating_sub(usize::from(streaming_message.is_some()));
+        self.live_turn_cache.insert(
+            self.session_id.clone(),
+            super::CachedLiveTurn {
+                streaming_message,
+                working: view.working.clone(),
+                working_since: view.working_since,
+                stream_output_at: view.stream_output_at,
+                event_generation: self.attach_event_generation.clone(),
+                last_event_sequence: self.last_event_sequence,
+                cursor_present: self.attach_cursor_present,
+                persisted_chat_len,
+                captured_at: std::time::Instant::now(),
+            },
+        );
+    }
+
     /// The one transcript replacement: clear the chat, render the entries,
     /// and re-register decoded pending tool cards.
     pub(crate) fn replace_transcript(&mut self, entries: Vec<ChatEntry>, view: &mut AgentView) {
         view.clear_chat();
         self.last_status_index = None;
+        self.streaming_index = None;
         self.pressed_click = None;
         self.pending_tools.clear();
         self.aborted_tools.clear();
@@ -755,6 +813,7 @@ impl SessionUi {
         // Any browse selection belonged to the previous queue and drops.
         let _ = self.queue_selection.reset();
         view.queue_selected = None;
+        view.chrome.cwd = self.cwd.to_string_lossy().to_string();
         view.chrome.chat_name = self.session_display();
         view.chrome.context = self.context;
         // The rebuilt transcript invalidates the announcement row tracking;
@@ -814,16 +873,52 @@ impl SessionUi {
         // An attached turn that survived the re-attach keeps its loader; the re-mounted loader
         // anchors at the LAST HUMAN PROMPT (the operator's 2026-09-28 rule).
         if self.turn_active {
+            let cached = self.live_turn_cache.get(&self.session_id).cloned();
             let anchor = self
                 .loader_anchor_ms
                 .and_then(Self::loader_anchor_instant)
+                .or_else(|| cached.as_ref().and_then(|entry| entry.working_since))
                 .unwrap_or_else(std::time::Instant::now);
+            let prior_stream_output_at = cached.as_ref().and_then(|entry| entry.stream_output_at);
             self.start_loader_at(view, anchor);
             if let Some(streaming_message) = self.pending_streaming_message.take() {
+                // Preserve an already-observed output timestamp when re-attaching to the same
+                // unchanged message so switching tabs does not restart the 15s quiet timer.
+                if let Some(cached) = &cached {
+                    let (new_blocks, _) = super::assistant_message_parts(&streaming_message);
+                    if cached
+                        .streaming_message
+                        .as_ref()
+                        .is_some_and(|prev| prev.blocks == new_blocks)
+                    {
+                        view.stream_output_at = prior_stream_output_at;
+                    }
+                }
                 self.apply_assistant_message(&streaming_message, true, None, view);
+                self.stash_live_turn_for_switch(view);
+            } else if let Some(cached) = cached {
+                let advanced = (self.attach_cursor_present
+                    && cached.cursor_present
+                    && (self.attach_event_generation != cached.event_generation
+                        || self.attach_event_sequence > cached.last_event_sequence))
+                    || view.chat.len() > cached.persisted_chat_len;
+                if advanced {
+                    self.live_turn_cache.remove(&self.session_id);
+                } else {
+                    if let Some(mut working) = cached.working {
+                        working.elapsed_secs = anchor.elapsed().as_secs();
+                        view.working = Some(working);
+                    }
+                    view.stream_output_at = cached.stream_output_at;
+                    if let Some(message) = cached.streaming_message {
+                        view.push_entry(ChatEntry::Assistant(Box::new(message)));
+                        self.streaming_index = Some(view.chat.len() - 1);
+                    }
+                }
             }
         } else {
             self.pending_streaming_message = None;
+            self.live_turn_cache.remove(&self.session_id);
             view.working = None;
         }
         view.follow();
@@ -2675,5 +2770,175 @@ mod backfill_tests {
         })
         .await
         .expect("captain sub-row flow completes within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn live_turn_cache_preserves_streaming_thinking_across_project_switches() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, server, _requests) = mock_session(
+                &dir.path().join("switch-cache.sock"),
+                mpsc::unbounded_channel().0,
+            )
+            .await;
+            let mut view = test_view();
+
+            // Project A (MOSAIC) is actively streaming thinking + tool progress.
+            session.session_id = "mosaic-session".to_string();
+            session.turn_active = true;
+            session.pending_snapshot = Some(vec![ChatEntry::User {
+                text: "mosaic prompt".into(),
+            }]);
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            session.apply_assistant_message(
+                &serde_json::json!({
+                    "role": "assistant",
+                    "content": [{ "type": "thinking", "thinking": "checking mosaic\n▸ bash git status\n" }],
+                }),
+                true,
+                None,
+                &mut view,
+            );
+            assert!(session.streaming_index.is_some());
+
+            // Switch away from MOSAIC to Plasticity.
+            session.stash_live_turn_for_switch(&view);
+            session.session_id = "plasticity-session".to_string();
+            session.turn_active = false;
+            session.streaming_index = None;
+            session.pending_snapshot = Some(vec![ChatEntry::User {
+                text: "plasticity prompt".into(),
+            }]);
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            assert_eq!(view.chat.len(), 1);
+            assert!(view.working.is_none());
+
+            // Switch back to MOSAIC while its turn is still live, even if attach omitted streamingMessage.
+            session.stash_live_turn_for_switch(&view);
+            session.session_id = "mosaic-session".to_string();
+            session.turn_active = true;
+            session.streaming_index = None;
+            session.pending_streaming_message = None;
+            session.pending_snapshot = Some(vec![ChatEntry::User {
+                text: "mosaic prompt".into(),
+            }]);
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+
+            assert_eq!(view.chat.len(), 2, "cached live streaming message restores immediately");
+            assert_eq!(session.streaming_index, Some(1));
+            assert!(
+                view.working
+                    .as_ref()
+                    .and_then(|w| w.message.as_deref())
+                    .is_some_and(|m| m.contains("▸ bash git status")),
+                "cached loader progress restores immediately: {:?}",
+                view.working
+            );
+
+            // Once MOSAIC settles, switching back never resurrects stale streaming state.
+            session.turn_active = false;
+            session.streaming_index = None;
+            session.pending_snapshot = Some(vec![ChatEntry::User {
+                text: "mosaic prompt".into(),
+            }]);
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            assert_eq!(view.chat.len(), 1);
+            assert!(view.working.is_none());
+            assert!(!session.live_turn_cache.contains_key("mosaic-session"));
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("live turn cache switch test completes within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn live_turn_cache_evicts_when_turn_advances_to_tool_and_fences_replayed_events() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, server, _requests) = mock_session(
+                &dir.path().join("switch-advance.sock"),
+                mpsc::unbounded_channel().0,
+            )
+            .await;
+            let mut view = test_view();
+
+            // Leave Project A at seq=10 with 1 persisted entry + 1 open streaming message.
+            session.active_session_id = "s-a".to_string();
+            session.session_id = "proj-a".to_string();
+            session.attach_cursor_present = true;
+            session.attach_event_generation = "gen-1".to_string();
+            session.attach_event_sequence = 10;
+            session.last_event_sequence = 10;
+            session.turn_active = true;
+            session.pending_snapshot = Some(vec![ChatEntry::User { text: "go".into() }]);
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            session.apply_assistant_message(
+                &serde_json::json!({
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "partial before tool" }],
+                }),
+                true,
+                None,
+                &mut view,
+            );
+            assert_eq!(view.chat.len(), 2);
+            session.stash_live_turn_for_switch(&view);
+
+            // While away on Project B, Project A finished that message, persisted it + a tool card,
+            // and is now at seq=12 with `isStreaming: true` and `streamingMessage: None`.
+            session.session_id = "proj-a".to_string();
+            session.attach_cursor_present = true;
+            session.attach_event_generation = "gen-1".to_string();
+            session.attach_event_sequence = 12;
+            session.last_event_sequence = 12;
+            session.turn_active = true;
+            session.pending_streaming_message = None;
+            session.pending_snapshot = Some(vec![
+                ChatEntry::User { text: "go".into() },
+                ChatEntry::Assistant(Box::new(crate::chat::AssistantMessage {
+                    blocks: vec![crate::chat::MessageBlock::Text("settled reply".into())],
+                    has_tool_calls: true,
+                    streaming: false,
+                    error: None,
+                    aborted: false,
+                })),
+                ChatEntry::Status {
+                    text: "running tool".into(),
+                    kind: crate::chat::StatusKind::Info,
+                },
+            ]);
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+
+            // Must NOT append the stale cached partial after the tool card!
+            assert_eq!(view.chat.len(), 3);
+            assert!(session.streaming_index.is_none());
+            assert!(!session.live_turn_cache.contains_key("proj-a"));
+
+            // A buffered message_end at seq=11 (<= attach_event_sequence=12) must be fenced off,
+            // never duplicating the assistant row.
+            session.apply_client_event(
+                crate::daemon_client::DaemonClientEvent::SessionEvent {
+                    active_session_id: "s-a".to_string(),
+                    event: serde_json::json!({
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{ "type": "text", "text": "settled reply" }],
+                        }
+                    }),
+                    meta_sequence: 11,
+                    meta_generation: Some("gen-1".to_string()),
+                },
+                &mut view,
+            );
+            assert_eq!(view.chat.len(), 3, "replayed pre-snapshot message_end must be dropped");
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("advanced turn & sequence fence test completes within ten seconds");
     }
 }

@@ -24,6 +24,7 @@ const TAB_LAYOUT: &[TabLayout] = &[
             "quiet-startup",
             "warnings",
             "autocompact-threshold",
+            "concise-responses",
         ],
     },
     TabLayout {

@@ -865,6 +865,48 @@ fn loader_working_message_replaces_the_activity_label() {
     assert!(!text.contains("72 tokens"));
 }
 
+/// Waiting uses its own slow breathing glyph in Warning color, visually distinct from Thinking.
+#[test]
+fn waiting_loader_uses_distinct_animation_and_clear_label() {
+    let t = theme();
+    let thinking = WorkingState {
+        activity: "Thinking",
+        message: None,
+        download: true,
+        tokens: 12,
+        elapsed_secs: 4,
+    };
+    let waiting = WorkingState {
+        activity: "Waiting",
+        message: None,
+        download: false,
+        tokens: 0,
+        elapsed_secs: 4,
+    };
+    let think_rows = render_loader(&thinking, 4, &t, 100);
+    let wait_rows = render_loader(&waiting, 4, &t, 100);
+    assert_eq!(think_rows[1][1], Span::styled(LOADER_FRAMES[4], t.fg_style(ThemeColor::Accent)));
+    assert_eq!(wait_rows[1][1], Span::styled(WAITING_FRAMES[1], t.fg_style(ThemeColor::Warning)));
+    assert_ne!(think_rows[1][1].content, wait_rows[1][1].content);
+    let wait_text: String = wait_rows[1].iter().map(|s| s.content.as_str()).collect();
+    assert!(wait_text.contains("Waiting for model \u{00b7} 4s"), "got: {wait_text}");
+
+    let waiting_cli = WorkingState {
+        activity: "Waiting",
+        message: Some("\u{25b8} bash cargo test".into()),
+        download: false,
+        tokens: 0,
+        elapsed_secs: 18,
+    };
+    let cli_rows = render_loader(&waiting_cli, 8, &t, 100);
+    assert_eq!(cli_rows[1][1], Span::styled(WAITING_FRAMES[2], t.fg_style(ThemeColor::Warning)));
+    let cli_text: String = cli_rows[1].iter().map(|s| s.content.as_str()).collect();
+    assert!(
+        cli_text.contains("Waiting on \u{25b8} bash cargo test \u{00b7} 18s"),
+        "got: {cli_text}"
+    );
+}
+
 /// "3s" below a minute, then "1m 05s", "1h 02m 03s", "1d 02h 03m 04s".
 #[test]
 fn elapsed_label_formats_like_ts() {
@@ -994,7 +1036,7 @@ fn details_collapses_settled_thinking_runs() {
 }
 
 #[test]
-fn details_streaming_thinking_shows_a_rolling_tail() {
+fn details_streaming_thinking_shows_one_live_headline() {
     let prose: Vec<String> = (1..=20).map(|n| format!("paragraph {n}")).collect();
     let message = AssistantMessage {
         blocks: vec![MessageBlock::Thinking(prose.join("\n\n"))],
@@ -1005,15 +1047,7 @@ fn details_streaming_thinking_shows_a_rolling_tail() {
     };
     let rows = rendered_text(&message, Detail::Details);
     let body: Vec<&String> = rows.iter().filter(|r| !r.is_empty()).collect();
-    assert_eq!(
-        body,
-        [
-            " \u{2234} Thinking\u{2026} (+18 earlier lines \u{b7} Ctrl+O for all)",
-            " paragraph 19",
-            " paragraph 20",
-        ],
-        "{rows:#?}"
-    );
+    assert_eq!(body, [" \u{2234} paragraph 20"], "{rows:#?}");
     // Once settled, the same block folds to one summary line.
     let settled = AssistantMessage {
         streaming: false,

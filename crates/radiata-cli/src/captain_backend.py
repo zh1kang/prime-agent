@@ -241,6 +241,11 @@ def database(write=False):
                 CREATE TABLE IF NOT EXISTS factory_approvals (
                     project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL,
                     digest TEXT NOT NULL, actor TEXT NOT NULL, stamp REAL NOT NULL, PRIMARY KEY(project,name));
+                -- The digest of a project factory version the user denied; clears automatically once edited.
+                CREATE TABLE IF NOT EXISTS factory_denials (
+                    project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL,
+                    digest TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL,
+                    stamp REAL NOT NULL, PRIMARY KEY(project,name));
                 -- A writer machine the Captain asked to start; the user approves or declines it.
                 CREATE TABLE IF NOT EXISTS pending_grants (
                     id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -359,9 +364,11 @@ SCHEMA_COLUMNS = (
     ("reports", "event_kind", "TEXT NOT NULL DEFAULT ''"),
     # The report file under <project>/.prime/captain/reports/.
     ("reports", "report_path", "TEXT NOT NULL DEFAULT ''"),
+    # Persistent Captain project memory (.prime/captain/MEMORY.md).
+    ("projects", "memory", "TEXT NOT NULL DEFAULT ''"),
 )
-# Schema version 3: one Captain that is not archived per root; archived Captains keep theirs.
-SCHEMA_VERSION = 3
+# Schema version 4: adds persistent project memory (MEMORY.md).
+SCHEMA_VERSION = 4
 ROOT_UNIQUE = re.compile(r"\broot\s+TEXT\s+NOT\s+NULL\s+UNIQUE\b", re.IGNORECASE)
 
 
@@ -427,6 +434,7 @@ TOUCHED_BY = {
     "jobs": "{row}.project",
     "reports": "{row}.project",
     "factory_approvals": "{row}.project",
+    "factory_denials": "{row}.project",
     "pending_grants": "{row}.project",
     "decisions": "{row}.project",
     "schedules": "{row}.project",
@@ -466,19 +474,39 @@ def record(db, table, key):
     return dict(row)
 
 
-def checked_text(text, limit=16000):
-    if not isinstance(text, str) or not text.strip() or len(text.encode()) > limit:
+def checked_text(text, limit=None):
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Enter non-empty text.")
+    if limit is not None and len(text.encode()) > limit:
         raise ValueError(f"Enter text between 1 and {limit} bytes.")
     return text.strip()
+
+
+def _default_interactive_daemon_socket():
+    """Return the user's live interactive daemon socket (matching radiata's default
+    /tmp/prime-agent-<uid>/daemon.sock, falling back to legacy harness-daemon.sock)."""
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    runtime_sock = Path(f"/tmp/prime-agent-{uid}/daemon.sock")
+    legacy_sock = NATIVE / "harness-daemon.sock"
+    for candidate in (runtime_sock, legacy_sock):
+        try:
+            if candidate.is_socket():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
 
 
 def thread_env(**extra):
     """The environment of a `pa thread` call. With no native socket named, a turn uses pa's
     default daemon socket, the one a pa chat started without the launcher uses."""
     inherited = os.getenv("PRIME_AGENT_DAEMON_SOCKET")
-    native_socket = os.getenv("PA_CAPTAIN_NATIVE_SOCKET") or (
+    configured_native = os.getenv("PA_CAPTAIN_NATIVE_SOCKET")
+    native_socket = configured_native or (
         inherited if inherited and Path(inherited).parent != HUB else None
     )
+    if not native_socket:
+        native_socket = _default_interactive_daemon_socket()
     env = {
         **{
             k: v
@@ -710,6 +738,9 @@ def snapshot():
                 db, project, factories=None if "factories_error" in project else project["factories"]
             )
             project["needs_you"] = status["needs_you"]
+            project["digest"] = reconcile_digest_needs_you(
+                project.get("digest") or "", project["needs_you"]
+            )
             ids = {item.get("member") for item in project["needs_you"]}
             for member in project["crew"]:
                 member["needs_you"] = member["id"] in ids
@@ -727,7 +758,7 @@ def snapshot():
 
 
 def activity_state(member):
-    """working, waiting, failed, or idle: what the thread is doing, apart from whether it
+    """working, waiting, queued, failed, or idle: what the thread is doing, apart from whether it
     needs the user."""
     run = member.get("run_state") or ""
     state = member.get("state") or ""
@@ -735,6 +766,8 @@ def activity_state(member):
         return "failed"
     if run == "paused" or state in ("needs_you", "waiting"):
         return "waiting"
+    if state == "queued" or (run == "queued" and not member.get("busy")):
+        return "queued"
     if member.get("busy") or state == "running" or run in ("queued", "starting", "running", "stopping"):
         return "working"
     return "idle"
@@ -1783,8 +1816,14 @@ def default_request_id(*parts):
 
 
 # The project fields that mirror to <project>/.prime/captain/<file>.
-DRIVE_FILES = ("rules", "crew_rules", "plan", "digest")
-DRIVE_NAMES = {"rules": "AGENTS.md", "crew_rules": "CREW.md", "plan": "NOTES.md", "digest": "DIGEST.md"}
+DRIVE_FILES = ("rules", "crew_rules", "plan", "digest", "memory")
+DRIVE_NAMES = {
+    "rules": "AGENTS.md",
+    "crew_rules": "CREW.md",
+    "plan": "NOTES.md",
+    "digest": "DIGEST.md",
+    "memory": "MEMORY.md",
+}
 
 
 def sync_drive(p):
@@ -1858,6 +1897,7 @@ USER_FIELDS = (
     "rules",
     "crew_rules",
     "digest",
+    "memory",
     "objective",
     "name",
     "parallel",
@@ -1865,7 +1905,7 @@ USER_FIELDS = (
     "thinking",
 )
 # The Captain maintains its own records. Name, model, thinking, and limits stay with the user.
-LEAD_FIELDS = ("plan", "rules", "crew_rules", "digest", "objective")
+LEAD_FIELDS = ("plan", "rules", "crew_rules", "digest", "memory", "objective")
 PROVIDERS = ("prime", "claude", "codex", "antigravity", "cursor")
 PROVIDER_CHOICE = "Choose Prime, Claude, Codex, Antigravity, or Cursor."
 THINKING_LEVELS = ("", "off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -2257,6 +2297,10 @@ def _member_state_text(member):
     state = member.get("state") or ""
     if state == "needs_you":
         return "paused" if run == "paused" else "needs you"
+    if state == "waiting":
+        return "waiting"
+    if state == "queued" or (run == "queued" and not member.get("busy")):
+        return "queued"
     if state == "running":
         return "working"
     if state == "ready" and member.get("busy"):
@@ -2272,6 +2316,68 @@ def _member_state_text(member):
     if run == "paused":
         return "paused"
     return state.replace("_", " ") if state else "unknown"
+
+
+_NEEDS_NONE_INLINE = re.compile(
+    r"(?im)^((?:#{1,3}\s*|\*\*)?Needs\s+you(?:\*\*)?\s*[-—–:]\s*)(?:none\.?|\(none\)|nothing\.?|—|-)\s*$"
+)
+_NEEDS_HEADING = re.compile(r"(?im)^(?:#{1,3}\s*|\*\*)?Needs\s+you(?:\*\*)?\s*:?\s*$")
+_SECTION_HEADING = re.compile(r"(?m)^(?:#{1,3}\s+\S|\*\*[^*\n]+\*\*:?\s*|(?:New|In progress|Done|Summary|Next)\s*[-—–:])")
+_EMPTY_BULLET_NONE = re.compile(r"(?i)^(?:[-*•]\s*)?(?:none\.?|\(none\)|nothing\.?|—|-)$")
+
+
+def format_needs_you_bullets(needs):
+    """Format live needs_you items into concise digest bullet lines."""
+    lines = []
+    for item in needs or ():
+        kind = str(item.get("kind") or "")
+        label = str(item.get("label") or kind or "item").strip()
+        detail = " ".join(str(item.get("detail") or "").split())[:180]
+        if kind == "draft_factory":
+            text = f"Review and approve draft factory `{item.get('factory') or label}`"
+        elif kind == "changed_factory":
+            text = f"Review updated factory `{item.get('factory') or label}`" + (f" ({detail})" if detail else "")
+        elif kind == "pending_grant":
+            text = f"Approve or decline machine grant `{item.get('machine') or label}`" + (f": {detail}" if detail else "")
+        elif kind == "paused_run":
+            step = f" at `{item['step']}`" if item.get("step") else ""
+            text = f"Paused run `{label}`{step}" + (f": {detail}" if detail else "")
+        elif kind == "decision":
+            text = f"Decision needed — {item.get('title') or label}" + (f": {item.get('summary')[:140]}" if item.get("summary") else "")
+        elif kind == "captain":
+            text = "Captain needs your input" + (f": {detail}" if detail else "")
+        else:
+            text = f"{label}: {detail}" if detail else label
+        lines.append(f"- {text}")
+    return lines
+
+
+def reconcile_digest_needs_you(digest_text, needs):
+    """Keep the digest's `Needs you` section consistent with live `status.needs_you` so the
+    digest never reports `Needs you - None.` while live human gates exist."""
+    if not needs:
+        return digest_text
+    bullets = format_needs_you_bullets(needs)
+    if not bullets:
+        return digest_text
+    block = "\n".join(bullets)
+    text = str(digest_text or "").strip()
+    if not text:
+        return "Needs you\n" + block
+    if _NEEDS_NONE_INLINE.search(text):
+        return _NEEDS_NONE_INLINE.sub(lambda m: m.group(1).rstrip(" -—–:") + "\n" + block, text, count=1)
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if _NEEDS_HEADING.match(line.strip()):
+            end = idx + 1
+            while end < len(lines) and not _SECTION_HEADING.match(lines[end].strip()):
+                end += 1
+            body = [l.strip() for l in lines[idx + 1 : end] if l.strip()]
+            if not body or all(_EMPTY_BULLET_NONE.match(l) for l in body):
+                updated = lines[: idx + 1] + bullets + [""] + lines[end:]
+                return "\n".join(updated).strip()
+            return text
+    return "Needs you\n" + block + "\n\n" + text
 
 
 def needs_you_list(db, project, lead_state, crew, factory_rows):

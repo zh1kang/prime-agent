@@ -24,6 +24,22 @@ impl SettingsManager {
         self.save_global_scope(&["harnessRefinements"])
     }
 
+    /// Whether models are instructed to keep replies concise and direct (default on).
+    /// Global preference only, matching Captain's global settings read.
+    #[must_use]
+    pub fn get_concise_responses(&self) -> bool {
+        self.global_settings().concise_responses.unwrap_or(true)
+    }
+
+    /// Persist the concise-responses preference to the global settings scope.
+    ///
+    /// # Errors
+    /// Returns an error when the global scope cannot be saved.
+    pub fn set_concise_responses(&mut self, enabled: bool) -> Result<()> {
+        self.global_mut().concise_responses = Some(enabled);
+        self.save_global_scope(&["conciseResponses"])
+    }
+
     /// The service the bundled websearch skill queries (default Serper). Global only, like the
     /// stored keys it selects between: project settings cannot switch it.
     #[must_use]

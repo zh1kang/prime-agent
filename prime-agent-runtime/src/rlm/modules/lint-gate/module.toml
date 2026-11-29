@@ -1,0 +1,20 @@
+name = "lint-gate"
+version = 1
+description = "Zero-token static hygiene gate: auto-detects project linters, formatters, and typecheckers (or runs lint_command), blocks merge conflict markers and leftover debug traps, and routes on pass/fail."
+entry = ["check"]
+exit = "check"
+
+[wire]
+pass = { description = "The state after lint, format, and hygiene checks pass." }
+fail = { description = "The state after lint or hygiene checks fail." }
+
+[params]
+lint_command = { type = "text", default = "", description = "Optional shell command override for project lint/typecheck; auto-detects from repo manifests when empty" }
+
+[states.check]
+max_entries = 6
+budget = "15m"
+kind = "python"
+run = "nodes/lint.py:run"
+outputs = { passed = "bool", log = "text" }
+route = { on = "passed", true = "@pass", false = "@fail" }

@@ -394,7 +394,7 @@ class PinnedTierAndQuotaAwareTest(unittest.TestCase):
         admission = route_model(
             prompt="Add the parser.",
             state_id="implement",
-            pinned_model="openai-codex/gpt-5.5",
+            pinned_model="openai-codex/gpt-6.1-sol",
             snapshot=snapshot,
             available=self.available,
             now=NOW,
@@ -408,27 +408,30 @@ class PinnedTierAndQuotaAwareTest(unittest.TestCase):
         after_failure = route_model(
             prompt="Add the parser.",
             state_id="implement",
-            pinned_model="openai-codex/gpt-5.5",
+            pinned_model="openai-codex/gpt-6.1-sol",
             snapshot=healthy,
             available=self.available,
-            exclude_models=("openai-codex/gpt-5.5",),
+            exclude_models=("openai-codex/gpt-6.1-sol",),
             now=NOW,
         )
         self.assertEqual(after_failure.tier, "frontier")
         self.assertNotEqual(after_failure.model, "cursor/composer-2.5")
-        self.assertEqual(after_failure.model, "openai-codex/gpt-6.1-sol")
+        self.assertEqual(after_failure.model, "antigravity/gemini-4-neon")
 
     def test_soft_steering_may_still_move_a_pin_to_a_cheaper_tier(self) -> None:
         decision = route_model(
             prompt="Add the parser.",
             state_id="implement",
-            pinned_model="openai-codex/gpt-5.5",
+            pinned_model="openai-codex/gpt-6.1-sol",
             snapshot=self._snapshot({"codex": 93, "claude": 10, "antigravity-gemini": 10, "cursor": 5}),
             available=self.available,
             now=NOW,
         )
         self.assertTrue(decision.rerouted)
         self.assertEqual(decision.tier, "balanced")
+
+    def test_catalog_never_includes_gpt_5_5(self) -> None:
+        self.assertTrue(all("gpt-5.5" not in c.model for c in model_router.CATALOG))
 
     def test_quota_aware_prefers_headroom_before_cost(self) -> None:
         snapshot = self._snapshot(
@@ -546,7 +549,7 @@ class ProviderHealthTest(unittest.TestCase):
                 reset_router()
                 self.addCleanup(reset_router)
                 model_router.get_router().record_failure("codex", "quota exceeded", now=NOW)
-                model_router.note_provider_success("openai-codex/gpt-5.5", 1200, now=NOW + 5)
+                model_router.note_provider_success("openai-codex/gpt-6.1-sol", 1200, now=NOW + 5)
                 model_router.note_provider_success("pi/test-model", 50, now=NOW + 5)
                 row = model_router.get_router().health["codex"]
                 self.assertAlmostEqual(row.failure_ewma, 0.8)
@@ -554,7 +557,7 @@ class ProviderHealthTest(unittest.TestCase):
                 self.assertNotIn("pi", model_router.get_router().health)
             with patch.dict(os.environ, {"PA_ROUTER_HOME": tmp, "PA_MODEL_ROUTER": "0"}, clear=False):
                 reset_router()
-                model_router.note_provider_success("openai-codex/gpt-5.5", 1200, now=NOW + 6)
+                model_router.note_provider_success("openai-codex/gpt-6.1-sol", 1200, now=NOW + 6)
                 self.assertEqual(model_router.get_router().health["codex"].samples, 2)
 
 

@@ -618,8 +618,13 @@ def op_list(args):
     rows = []
     for name, row in machine_catalog(pa).items():
         path = Path(row["path"])
-        rows.append({"name": name, "source": row["source"], "kind": "toml" if path.name == "machine.toml" else "md",
-                     "editable": row["source"] == "user"})
+        rows.append({
+            "name": name,
+            "description": row.get("description") or machine_purpose(row),
+            "source": row["source"],
+            "kind": "toml" if path.name == "machine.toml" else "md",
+            "editable": row["source"] == "user",
+        })
     return {"machines": rows}
 
 

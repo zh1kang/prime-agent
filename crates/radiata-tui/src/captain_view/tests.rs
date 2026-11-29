@@ -889,6 +889,12 @@ fn the_review_page_draws_a_valid_draft_and_approves_its_digest() {
     assert_eq!(op, "factory-approve");
     assert_eq!(args["digest"], "ab".repeat(32));
     assert_eq!(args["name"], "proj-build");
+    let CaptainAction::Act { op, args, .. } = view.handle_key("d", &kb()) else {
+        panic!("d denies")
+    };
+    assert_eq!(op, "factory-deny");
+    assert_eq!(args["digest"], "ab".repeat(32));
+    assert_eq!(args["name"], "proj-build");
     assert_eq!(
         view.handle_key("e", &kb()),
         CaptainAction::EditFactory {

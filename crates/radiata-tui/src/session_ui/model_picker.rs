@@ -501,6 +501,7 @@ impl SessionUi {
                 // sessions start on it too.
                 self.model_selection.provider = Some(provider.to_string());
                 self.model_selection.model = Some(model_id.to_string());
+                self.sync_captain_chat_model(provider, model_id);
                 self.refresh_model_label(provider, model_id, view).await;
                 self.note(&format!("Model: {model_id}"), view);
                 self.maybe_warn_anthropic_subscription_auth_if_subscribed(Some(provider), view)
@@ -577,6 +578,7 @@ impl SessionUi {
                 let (provider, model_id) = (provider.to_string(), model_id.to_string());
                 self.model_selection.provider = Some(provider.clone());
                 self.model_selection.model = Some(model_id.clone());
+                self.sync_captain_chat_model(&provider, &model_id);
                 self.refresh_model_label(&provider, &model_id, view).await;
                 self.note(&format!("Model: {provider}/{model_id}"), view);
                 if let Some(telemetry) = self.telemetry.clone() {
@@ -641,6 +643,7 @@ impl SessionUi {
                             .map(|parsed| parsed.wire_name().to_string());
                     }
                 }
+                self.sync_captain_chat_thinking(level);
                 self.note(&format!("Thinking level: {level}"), view);
             }
             Err(error) => {

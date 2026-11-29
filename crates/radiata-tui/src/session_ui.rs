@@ -61,7 +61,7 @@ use stream::LoaderTokenTracker;
 use stream::SpeedStats;
 pub(crate) use usage::UsageUpdate;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Context, Result};
@@ -159,6 +159,24 @@ pub(crate) fn last_assistant_text_of(chat: &[ChatEntry]) -> Option<String> {
     })
 }
 
+/// Maximum number of sessions whose in-flight streaming turn is retained across switches.
+const LIVE_TURN_CACHE_LIMIT: usize = 32;
+
+/// Snapshot of a session's in-flight streaming turn so switching between active projects
+/// (e.g. MOSAIC <-> Plasticity) preserves live thoughts/tool activity without flicker or blank gaps.
+#[derive(Clone)]
+pub(super) struct CachedLiveTurn {
+    pub(super) streaming_message: Option<crate::chat::AssistantMessage>,
+    pub(super) working: Option<WorkingState>,
+    pub(super) working_since: Option<std::time::Instant>,
+    pub(super) stream_output_at: Option<std::time::Instant>,
+    pub(super) event_generation: String,
+    pub(super) last_event_sequence: u64,
+    pub(super) cursor_present: bool,
+    pub(super) persisted_chat_len: usize,
+    pub(super) captured_at: std::time::Instant,
+}
+
 pub(crate) struct SessionUi {
     pub(crate) client: DaemonClient,
     pub(crate) active_session_id: String,
@@ -246,6 +264,9 @@ pub(crate) struct SessionUi {
     pending_snapshot: Option<Vec<ChatEntry>>,
     /// In-flight streaming assistant message attached mid-turn, applied during `rebuild_view`.
     pending_streaming_message: Option<Value>,
+    /// Client-side cache of each live session's active streaming message & loader state across
+    /// project/chat switches, keyed by durable `session_id` (bounded to 32 sessions).
+    live_turn_cache: HashMap<String, CachedLiveTurn>,
     /// When the current optimistic Captain lead turn was queued; guards snapshot-based stuck-loader cleanup.
     captain_lead_sent_at: Option<std::time::Instant>,
     /// True while `view.queued.follow_ups` is mirroring SQLite-queued Captain lead turns.
@@ -502,6 +523,11 @@ pub(crate) struct SessionUi {
     /// The message whose `lead` call has not answered yet, and the messages typed after it.
     captain_lead_inflight: Option<captain::CaptainLead>,
     captain_lead_queue: std::collections::VecDeque<captain::CaptainLead>,
+    /// Model / thinking explicitly chosen in a Captain lead chat while the `act edit` sync is
+    /// in flight, carried onto the next `lead`/`steer` call so an immediate Enter never races
+    /// back to the stale SQLite model.
+    captain_pending_model: Option<(String, String)>,
+    captain_pending_thinking: Option<(String, String)>,
     external_editor_request: Option<String>,
     /// The `/mcp` view's internal auth resolution: the loop mounts the panel
     /// and spawns the command through the auth seam, never the typed-command path.
@@ -620,6 +646,12 @@ impl SessionUi {
     fn session_display(&self) -> String {
         self.session_name
             .clone()
+            .or_else(|| {
+                self.captain_context
+                    .as_ref()
+                    .filter(|context| !context.project_name.trim().is_empty())
+                    .map(|context| context.project_name.clone())
+            })
             .unwrap_or_else(|| crate::chrome::display_name(&self.cwd.to_string_lossy()))
     }
 

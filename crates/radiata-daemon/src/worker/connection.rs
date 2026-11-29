@@ -545,16 +545,16 @@ impl Worker {
                     let command_type = command_type.clone();
                     let session = Arc::clone(session);
                     tokio::spawn(async move {
+                        if command_type == "attach" {
+                            session.mark_attached();
+                        }
                         let response = worker.dispatch(&command_type, &payload).await;
                         // The attach/detach bookkeeping reads the outcome
                         // before the write consumes the response.
                         let success = response.success;
-                        if success {
-                            match command_type.as_str() {
-                                "attach" => session.mark_attached(),
-                                "detach" => session.mark_detached(),
-                                _ => {}
-                            }
+                        match (command_type.as_str(), success) {
+                            ("attach", false) | ("detach", true) => session.mark_detached(),
+                            _ => {}
                         }
                         worker
                             .write_response_frame(&sink, &request_id, response)

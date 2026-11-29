@@ -435,6 +435,7 @@ impl SessionUi {
         }
         // The draft in the editor belongs to the session being left: stash it as that session's
         // restore-on-reopen head so the switch lands on an empty prompt.
+        self.stash_live_turn_for_switch(view);
         self.stash_draft_for_switch(view);
         match self.attach_session(&id, DockFold::FirstFrame).await {
             Ok(()) => {

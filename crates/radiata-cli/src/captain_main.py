@@ -10,7 +10,7 @@ HELP = (
     "open, transcript, choices, review, factory, consensus, stop, resume, delete,\n"
     "archive-project, unarchive-project (archive and unarchive with no member act on the Captain),\n"
     "wake-policy, notifications, notifications-read, mark-read,\n"
-    "factory-validate, factory-show, factory-approve, factory-preapprove, factory-delete, factory-design,\n"
+    "factory-validate, factory-show, factory-approve, factory-deny, factory-preapprove, factory-delete, factory-design,\n"
     "factory-set-model, factory-clear-model-override, factory-set-default-model,\n"
     "factory-compose, factory-add-stage, factory-remove-stage,\n"
     "factory-modules, factory-add-module, factory-update-module, factory-use-specialist,\n"

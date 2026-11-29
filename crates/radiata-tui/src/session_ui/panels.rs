@@ -24,22 +24,20 @@ impl SessionUi {
     /// counts, `roster_update` pushes keep them live. A failed subscription degrades to no counts.
     pub(super) async fn subscribe_roster(&mut self) {
         let snapshot = self
-            .client
-            .request(DaemonCommand::RosterSubscribe {
-                id: None,
-                rest: Map::default(),
-            })
+            .bounded_request(
+                super::Duration::from_millis(super::UI_REQUEST_TIMEOUT_MS),
+                DaemonCommand::RosterSubscribe {
+                    id: None,
+                    rest: Map::default(),
+                },
+            )
             .await;
-        if let Ok(response) = snapshot {
-            if response.success {
-                self.roster = response
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("roster"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-            }
+        if let Ok(data) = snapshot {
+            self.roster = data
+                .get("roster")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
         }
     }
 

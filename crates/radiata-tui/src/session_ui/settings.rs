@@ -229,6 +229,7 @@ impl SessionUi {
             values.skill_commands = settings.enable_skill_commands();
             values.builtin_skills = settings.enable_builtin_skills();
             values.harness_refinements = settings.harness_refinements();
+            values.concise_responses = settings.concise_responses();
             values.web_search_provider = settings.web_search_provider();
             values.hardware_cursor = settings.show_hardware_cursor();
             values.emoji_shortcodes = settings.emoji_shortcodes();
@@ -250,6 +251,7 @@ impl SessionUi {
             values.skill_commands = true;
             values.builtin_skills = true;
             values.harness_refinements = true;
+            values.concise_responses = true;
             values.emoji_shortcodes = true;
             values.web_search_provider = "serper".to_string();
             values.idle_eviction_minutes = "90".to_string();
@@ -394,6 +396,13 @@ impl SessionUi {
             "harness-refinements" => {
                 self.persist_bool_setting(
                     |settings, enabled| settings.set_harness_refinements(enabled),
+                    value,
+                    view,
+                );
+            }
+            "concise-responses" => {
+                self.persist_bool_setting(
+                    |settings, enabled| settings.set_concise_responses(enabled),
                     value,
                     view,
                 );

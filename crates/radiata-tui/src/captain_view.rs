@@ -42,6 +42,7 @@ pub(crate) struct CaptainProject {
     pub plan: String,
     pub crew_rules: String,
     pub digest: String,
+    pub memory: String,
     pub provider: String,
     pub model: String,
     pub thinking: String,
@@ -283,7 +284,7 @@ impl NeedsYouItem {
         match self.kind.as_str() {
             "decision" => "1-6 pick · m custom reply",
             "budget_exceeded" => "b +$5 budget · c clear cap",
-            "draft_factory" | "changed_factory" => "Enter review · a approve",
+            "draft_factory" | "changed_factory" => "Enter review · a approve · d deny",
             "pending_grant" => "a approve once · g grant · x decline",
             "paused_run" => "Enter inspect · r retry · m answer · s stop",
             "blocked_crew" | "captain" => "Enter open · m reply",
@@ -384,6 +385,7 @@ fn factory_state_label(state: &str, approved: bool) -> &'static str {
         "draft" => "draft · needs approval",
         "approved" => "approved",
         "changed" => "changed since approval · needs approval",
+        "denied" => "denied · awaiting Captain revision",
         _ => "unknown",
     }
 }
@@ -491,7 +493,7 @@ fn factory_glyph(state: &str) -> (&'static str, ThemeColor) {
     match state {
         "approved" => ("✓", ThemeColor::Success),
         "draft" | "changed" => ("!", ThemeColor::Warning),
-        "invalid" => ("✗", ThemeColor::Error),
+        "denied" | "invalid" => ("✗", ThemeColor::Error),
         _ => ("○", ThemeColor::Dim),
     }
 }
@@ -886,6 +888,19 @@ impl CaptainProject {
     }
 
     /// One state for the rail's ■ indicator, in priority order.
+    fn waiting_and_queued_counts(&self) -> (usize, usize) {
+        let mut waiting = 0usize;
+        let mut queued = usize::from(self.lead_state == "queued");
+        for member in self.crew.iter().filter(|m| !m.archived) {
+            match member.activity() {
+                "waiting" if !member.needs_user() => waiting += 1,
+                "queued" => queued += 1,
+                _ => {}
+            }
+        }
+        (waiting, queued)
+    }
+
     fn summary_state(&self) -> &'static str {
         match self.display_state() {
             "paused" => return "paused",
@@ -895,10 +910,21 @@ impl CaptainProject {
             _ => {}
         }
         let (needs, running, _) = self.counts();
+        let (waiting, queued) = self.waiting_and_queued_counts();
         if needs > 0 {
             "needs you"
         } else if running > 0 {
             "running"
+        } else if waiting > 0 {
+            "waiting"
+        } else if queued > 0 {
+            "queued"
+        } else if self
+            .crew
+            .iter()
+            .any(|m| !m.archived && m.activity() == "failed")
+        {
+            "failed"
         } else {
             "idle"
         }
@@ -922,17 +948,16 @@ impl CaptainProject {
         }
     }
 
-    /// The crew by activity: working, failed, idle, done, then the archived rows when shown.
+    /// The crew by activity: working, waiting, queued, failed, idle, done, then archived.
     fn ordered_crew(&self, show_archived: bool) -> Vec<(&'static str, Vec<&CaptainMember>)> {
         let live = |m: &&CaptainMember| !m.archived;
         let group = |pick: &dyn Fn(&CaptainMember) -> bool| -> Vec<&CaptainMember> {
             self.crew.iter().filter(live).filter(|m| pick(m)).collect()
         };
         let mut groups = vec![
-            (
-                "working",
-                group(&|m| matches!(m.activity(), "working" | "waiting")),
-            ),
+            ("working", group(&|m| m.activity() == "working")),
+            ("waiting", group(&|m| m.activity() == "waiting")),
+            ("queued", group(&|m| m.activity() == "queued")),
             ("failed", group(&|m| m.activity() == "failed")),
             (
                 "idle",
@@ -985,6 +1010,9 @@ impl CaptainMember {
         let run = self.run_state.as_deref().unwrap_or("");
         match self.state.as_str() {
             "needs_you" => "needs you".into(),
+            "waiting" if run == "paused" => "paused".into(),
+            "waiting" => "waiting".into(),
+            "queued" => "queued".into(),
             "running" => "working".into(),
             "ready" if self.busy => "working".into(),
             "ready" => "idle".into(),
@@ -992,6 +1020,7 @@ impl CaptainMember {
             "done" => "done".into(),
             "failed" => "failed".into(),
             _ if run == "paused" => "paused".into(),
+            _ if run == "queued" => "queued".into(),
             "" | "unknown" => "unknown".into(),
             other => other.replace('_', " "),
         }
@@ -1062,8 +1091,10 @@ impl CaptainMember {
         let run = self.run_state.as_deref().unwrap_or("");
         if self.state == "failed" || matches!(run, "failed" | "lost") {
             "failed"
-        } else if run == "paused" || self.state == "needs_you" {
+        } else if run == "paused" || matches!(self.state.as_str(), "needs_you" | "waiting") {
             "waiting"
+        } else if self.state == "queued" || (run == "queued" && !self.busy) {
+            "queued"
         } else if self.busy
             || self.state == "running"
             || matches!(run, "queued" | "starting" | "running" | "stopping")
@@ -1082,14 +1113,15 @@ impl CaptainMember {
             || self.run_state.as_deref() == Some("paused")
     }
 
-    /// The F7 status: needs_you, working, paused, failed, or idle.
+    /// The F7 status: needs_you, working, waiting, queued, paused, failed, or idle.
     pub(crate) fn chat_status(&self) -> &'static str {
         match self.activity() {
             "failed" => "failed",
-            "waiting" if self.is_run() => "paused",
+            "waiting" if self.is_run() && self.run_state.as_deref() == Some("paused") => "paused",
             _ if self.needs_user() => "needs_you",
             "working" => "working",
-            "waiting" => "paused",
+            "waiting" => "waiting",
+            "queued" => "queued",
             _ => "idle",
         }
     }
@@ -1396,11 +1428,12 @@ impl Tab {
 }
 
 /// The Captain's files in the Drive tab, with the project field each one holds.
-const DRIVE_FILES: [(&str, &str); 4] = [
+const DRIVE_FILES: [(&str, &str); 5] = [
     ("AGENTS.md", "rules"),
     ("CREW.md", "crew_rules"),
     ("NOTES.md", "plan"),
     ("DIGEST.md", "digest"),
+    ("MEMORY.md", "memory"),
 ];
 
 /// A file in the Drive tab: a Captain field or a project specialist.
@@ -2408,8 +2441,12 @@ pub(crate) fn activity_glyph(state: &str) -> (&'static str, ThemeColor) {
     match state {
         "needs_you" => ("!", ThemeColor::Warning),
         "working" => ("●", ThemeColor::Accent),
-        "waiting" | "paused" => ("◐", ThemeColor::Warning),
+        "waiting" => ("◎", ThemeColor::Warning),
+        "queued" => ("◷", ThemeColor::Muted),
+        "paused" => ("◐", ThemeColor::Warning),
+        "retrying" => ("↻", ThemeColor::Warning),
         "failed" => ("✗", ThemeColor::Error),
+        "done" => ("✓", ThemeColor::Success),
         _ => ("·", ThemeColor::Dim),
     }
 }
@@ -2460,9 +2497,10 @@ fn unarchive_action(project: &str) -> CaptainAction {
 
 fn summary_color(state: &str) -> ThemeColor {
     match state {
-        "needs you" => ThemeColor::Warning,
+        "needs you" | "waiting" => ThemeColor::Warning,
         "running" => ThemeColor::Accent,
-        "paused" | "stopping" | "archiving" => ThemeColor::Error,
+        "queued" => ThemeColor::Muted,
+        "paused" | "stopping" | "archiving" | "failed" => ThemeColor::Error,
         _ => ThemeColor::Dim,
     }
 }
@@ -3996,6 +4034,7 @@ impl CaptainView {
                     "rules",
                     "crew_rules",
                     "digest",
+                    "memory",
                     "name",
                     "model",
                     "thinking",
@@ -4434,6 +4473,19 @@ impl CaptainView {
                         .map_or_else(|| item.digest.clone(), |f| f.digest.clone());
                     return Some(self.approve_or_review(&project, &name, &digest));
                 }
+                if key == "d" {
+                    let digest = self
+                        .selected_project()?
+                        .factories
+                        .iter()
+                        .find(|f| f.name == name)
+                        .map_or_else(|| item.digest.clone(), |f| f.digest.clone());
+                    return Some(CaptainAction::Act {
+                        op: "factory-deny".into(),
+                        args: json!({"project": project, "name": name, "digest": digest}),
+                        done: format!("Denied {name}. Captain notified."),
+                    });
+                }
                 None
             }
             "pending_grant" => {
@@ -4544,6 +4596,7 @@ impl CaptainView {
                 "rules" => project.rules.clone(),
                 "crew_rules" => project.crew_rules.clone(),
                 "plan" => project.plan.clone(),
+                "memory" => project.memory.clone(),
                 _ => project.digest.clone(),
             };
             CaptainAction::Compose {
@@ -4887,6 +4940,7 @@ impl CaptainView {
                                 "rules" => p.rules.clone(),
                                 "crew_rules" => p.crew_rules.clone(),
                                 "digest" => p.digest.clone(),
+                                "memory" => p.memory.clone(),
                                 "name" => p.name.clone(),
                                 _ => String::new(),
                             })
@@ -5602,10 +5656,10 @@ impl CaptainView {
                 CaptainAction::None
             }
             "a" => match review.state.as_str() {
-                "draft" | "changed" => CaptainAction::Act {
+                "draft" | "changed" | "denied" => CaptainAction::Act {
                     op: "factory-approve".into(),
                     args: json!({"project": review.project, "name": review.name, "digest": review.reviewed}),
-                    done: format!("Approved this version of {}.", review.name),
+                    done: format!("Approved this version of {}. Captain notified.", review.name),
                 },
                 "approved" => {
                     self.notice = Some("This version is approved.".into());
@@ -5613,6 +5667,25 @@ impl CaptainView {
                 }
                 "invalid" => {
                     self.notice = Some("Fix the errors before approval.".into());
+                    CaptainAction::None
+                }
+                _ => {
+                    self.notice = Some("This factory has no files.".into());
+                    CaptainAction::None
+                }
+            },
+            "d" => match review.state.as_str() {
+                "draft" | "changed" | "invalid" => CaptainAction::Act {
+                    op: "factory-deny".into(),
+                    args: json!({"project": review.project, "name": review.name, "digest": review.digest}),
+                    done: format!("Denied {}. Captain notified.", review.name),
+                },
+                "denied" => {
+                    self.notice = Some("This version is already denied.".into());
+                    CaptainAction::None
+                }
+                "approved" => {
+                    self.notice = Some("Already approved. Press c to request changes or D to delete.".into());
                     CaptainAction::None
                 }
                 _ => {
@@ -6046,7 +6119,7 @@ impl CaptainView {
         if archived > 0 {
             summary.push(format!("{archived} archived"));
         }
-        for state in ["needs you", "running", "paused"] {
+        for state in ["needs you", "running", "waiting", "queued", "paused"] {
             let count = projects
                 .iter()
                 .filter(|p| p.summary_state() == state)
@@ -6155,19 +6228,19 @@ impl CaptainView {
                 "↑/↓ scroll · PageUp/PageDown page · Esc back".into()
             }
             Mode::Factory(review) if drift_update(review).is_some() && width < 90 => {
-                "↑/↓ node · Enter files · u update · a approve · c change · Esc back".into()
+                "↑/↓ node · Enter files · u update · a approve · d deny · c change · Esc back".into()
             }
             Mode::Factory(review) if drift_update(review).is_some() => {
-                "↑/↓ node · Enter files · m model · M default · u update · a approve · e edit · c change · D delete · Esc back".into()
+                "↑/↓ node · Enter files · m model · M default · u update · a approve · d deny · e edit · c change · D delete · Esc back".into()
             }
             Mode::Factory(_) if width < 90 => {
-                "↑/↓ node · Enter files · m model · a approve · e edit · c change · Esc back".into()
+                "↑/↓ node · Enter files · m model · a approve · d deny · e edit · c change · Esc back".into()
             }
             Mode::Factory(_) if width < 116 => {
-                "↑/↓ node · Enter files · m/M model · + stage · x remove · b chart · a approve · e edit · c change · D delete · Esc back".into()
+                "↑/↓ node · Enter files · m/M model · + stage · x remove · b chart · a approve · d deny · e edit · c change · D delete · Esc back".into()
             }
             Mode::Factory(_) => {
-                "↑/↓ node · PageUp/PageDown scroll · Enter files · m model · M default model · + add stage · x remove stage · b edit chart · a approve · e edit · c change · D delete · Esc back".into()
+                "↑/↓ node · PageUp/PageDown scroll · Enter files · m model · M default model · + add stage · x remove stage · b edit chart · a approve · d deny · e edit · c change · D delete · Esc back".into()
             }
             Mode::Browse => self.browse_footer(width, &f6),
         }
@@ -6315,7 +6388,14 @@ impl CaptainView {
             let selected = index == self.project;
             let state = project.summary_state();
             let (needs, running, done) = project.counts();
-            let counts = [(needs, "!"), (running, "●"), (done, "✓")]
+            let (waiting, queued) = project.waiting_and_queued_counts();
+            let counts = [
+                (needs, "!"),
+                (running, "●"),
+                (waiting, "◎"),
+                (queued, "◷"),
+                (done, "✓"),
+            ]
                 .iter()
                 .filter(|(n, _)| *n > 0)
                 .map(|(n, g)| format!("{g}{n}"))
@@ -6895,6 +6975,7 @@ impl CaptainView {
                         "rules" => &project.rules,
                         "crew_rules" => &project.crew_rules,
                         "plan" => &project.plan,
+                        "memory" => &project.memory,
                         _ => &project.digest,
                     };
                     let lines = text.trim().lines().count();
@@ -6933,6 +7014,7 @@ impl CaptainView {
                     "rules" => &project.rules,
                     "crew_rules" => &project.crew_rules,
                     "plan" => &project.plan,
+                    "memory" => &project.memory,
                     _ => &project.digest,
                 };
                 if text.trim().is_empty() {
@@ -7982,8 +8064,12 @@ impl CrewPicker {
             trailing.push(match status {
                 "needs_you" => MenuSegment::themed(ThemeColor::Warning, "needs you"),
                 "working" => MenuSegment::themed(ThemeColor::Accent, "working"),
+                "waiting" => MenuSegment::themed(ThemeColor::Warning, "waiting"),
+                "queued" => MenuSegment::muted("queued"),
                 "paused" => MenuSegment::themed(ThemeColor::Warning, "paused"),
+                "retrying" => MenuSegment::themed(ThemeColor::Warning, "retrying"),
                 "failed" => MenuSegment::themed(ThemeColor::Error, "failed"),
+                "done" => MenuSegment::themed(ThemeColor::Success, "done"),
                 _ => MenuSegment::muted("idle"),
             });
             let mut left = vec![theme.fg_span(color, glyph), Span::raw(" ")];

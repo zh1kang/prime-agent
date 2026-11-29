@@ -53,6 +53,14 @@ impl ClientSettings for CliClientSettings {
         self.manager().get_harness_refinements()
     }
 
+    fn concise_responses(&self) -> bool {
+        self.manager().get_concise_responses()
+    }
+
+    fn set_concise_responses(&self, enabled: bool) -> Result<()> {
+        self.manager().set_concise_responses(enabled)
+    }
+
     fn set_harness_refinements(&self, enabled: bool) -> Result<()> {
         let mut manager = self.manager();
         manager.set_harness_refinements(enabled)?;

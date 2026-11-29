@@ -11,6 +11,26 @@ impl super::AgentSession {
     pub(crate) fn harness_refinements_enabled(&self) -> bool {
         enabled(self.refinement_settings.as_ref())
     }
+
+    pub(crate) fn set_concise_prompt_variants(&mut self, variants: Option<(String, String)>) {
+        self.concise_prompt_variants = variants;
+    }
+
+    /// Refresh the live agent's system prompt before dispatching a turn when `conciseResponses`
+    /// changed on disk or in settings.
+    pub(crate) async fn sync_concise_response_prompt(&self) {
+        let Some((on_prompt, off_prompt)) = &self.concise_prompt_variants else {
+            return;
+        };
+        let concise = self
+            .refinement_settings
+            .as_ref()
+            .is_none_or(|settings| settings.reopen().get_concise_responses());
+        let desired = if concise { on_prompt } else { off_prompt };
+        if self.agent.state().await.system_prompt != *desired {
+            self.agent.set_system_prompt(desired.clone()).await;
+        }
+    }
 }
 
 /// Remove only typed harness rows; never interpret a user's quoted text as metadata.

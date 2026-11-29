@@ -154,7 +154,6 @@ class ModelCandidate:
 # can sit at more than one tier when only the thinking effort changes.
 CATALOG: tuple[ModelCandidate, ...] = (
     ModelCandidate("anthropic/claude-opus-5-5", "frontier", "claude", "claude", 25.0, "high"),
-    ModelCandidate("openai-codex/gpt-5.5", "frontier", "codex", "codex", 15.0, "high"),
     ModelCandidate("openai-codex/gpt-6.1-sol", "frontier", "codex", "codex", 16.0, "high"),
     ModelCandidate("antigravity/gemini-4-neon", "frontier", "antigravity-gemini", "antigravity", 15.0, "high"),
     ModelCandidate("antigravity/claude-opus-5-5", "frontier", "antigravity-claude-gpt", "antigravity", 25.0, "high"),
@@ -163,7 +162,6 @@ CATALOG: tuple[ModelCandidate, ...] = (
     ModelCandidate("openai-codex/gpt-5.3-codex", "strong", "codex", "codex", 15.0, "high"),
     ModelCandidate("antigravity/gemini-4-neon", "strong", "antigravity-gemini", "antigravity", 15.0, "high"),
     ModelCandidate("antigravity/claude-sonnet-5-5", "strong", "antigravity-claude-gpt", "antigravity", 15.0, "high"),
-    ModelCandidate("cursor/gpt-5.5", "strong", "cursor-third-party", "cursor", 15.0, "high"),
     ModelCandidate("cursor/grok-4.7", "strong", "cursor-third-party", "cursor", 12.0, "high"),
     ModelCandidate("anthropic/claude-sonnet-5-5", "balanced", "claude", "claude", 15.0, "medium"),
     ModelCandidate("openai-codex/gpt-5.3-codex", "balanced", "codex", "codex", 15.0, "medium"),

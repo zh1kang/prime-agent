@@ -105,9 +105,27 @@ pub fn build_system_prompt(options: &BuildSystemPromptOptions) -> String {
     system_prompt_breakdown(options).assembled
 }
 
+/// Build the system prompt with an explicit `conciseResponses` override so a live
+/// session can swap `# Response Style` on or off between turns without rebuilding
+/// resources or losing `--append-system-prompt` ordering.
+#[must_use]
+pub fn build_system_prompt_with_concise_override(
+    options: &BuildSystemPromptOptions,
+    concise_override: Option<bool>,
+) -> String {
+    system_prompt_breakdown_inner(options, concise_override).assembled
+}
+
 /// Build the system prompt with its per-layer breakdown.
 #[must_use]
 pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemPromptBreakdown {
+    system_prompt_breakdown_inner(options, None)
+}
+
+fn system_prompt_breakdown_inner(
+    options: &BuildSystemPromptOptions,
+    concise_override: Option<bool>,
+) -> SystemPromptBreakdown {
     let mut segments: Vec<PromptSegment> = Vec::new();
 
     // The static prefix: the user's replacement prompt, or the layered files.
@@ -209,6 +227,15 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
             "session-role",
             "RLM recursion state",
             role,
+        ));
+    }
+
+    let concise_enabled = concise_override.unwrap_or_else(|| options.settings.get_concise_responses());
+    if concise_enabled && !options.factory_child {
+        segments.push(PromptSegment::dynamic_segment(
+            "response-style",
+            "conciseResponses setting",
+            response_style_section(),
         ));
     }
 
@@ -345,6 +372,17 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
         }
     }
     lines.join("\n")
+}
+
+fn response_style_section() -> String {
+    [
+        "# Response Style",
+        "Be concise and get straight to the point.",
+        "- Lead with the direct answer, result, or decision in 1-2 sentences.",
+        "- Skip filler preambles, restating the prompt, and recapping obvious tool output.",
+        "- Use short bullets only when comparing multiple items; avoid long tables or essays unless the user explicitly asks for depth.",
+    ]
+    .join("\n")
 }
 
 fn today() -> String {
@@ -612,5 +650,28 @@ mod tests {
             ["core", "usage", "opinionated", "model-prompts", "packages"],
             "extras are the last static segment, directly before the dynamic tail"
         );
+    }
+
+    #[test]
+    fn concise_responses_adds_dynamic_response_style_segment_and_respects_toggle() {
+        let mut fixture = Fixture::new();
+        let on = system_prompt_breakdown(&fixture.options());
+        assert!(on.segments.iter().any(|s| s.name == "response-style"));
+        assert!(on.assembled[on.cached_prefix_len..].contains("# Response Style"));
+
+        fixture.settings.set_concise_responses(false).unwrap();
+        let off = system_prompt_breakdown(&fixture.options());
+        assert!(!off.segments.iter().any(|s| s.name == "response-style"));
+        assert!(!off.assembled.contains("# Response Style"));
+        assert_eq!(
+            on.assembled[..on.cached_prefix_len],
+            off.assembled[..off.cached_prefix_len]
+        );
+
+        fixture.settings.set_concise_responses(true).unwrap();
+        let mut factory_opts = fixture.options();
+        factory_opts.factory_child = true;
+        let factory = system_prompt_breakdown(&factory_opts);
+        assert!(!factory.segments.iter().any(|s| s.name == "response-style"));
     }
 }

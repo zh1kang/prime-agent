@@ -53,7 +53,8 @@ fn tabs_partition_the_settings_rows() {
                     "follow-up-mode",
                     "quiet-startup",
                     "warnings",
-                    "autocompact-threshold"
+                    "autocompact-threshold",
+                    "concise-responses"
                 ]
             ),
             (

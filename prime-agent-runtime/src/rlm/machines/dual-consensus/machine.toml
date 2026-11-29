@@ -1,0 +1,72 @@
+format = 1
+name = "dual-consensus"
+version = 1
+description = "Two independent frontier models challenge one another and vote on a single architectural or plan decision."
+
+[params]
+task = { type = "text", description = "Question, plan, or design trade-off to decide" }
+
+[run]
+budget = "45m"
+max_parallel = 2
+max_transitions = 32
+failure_policy = "escalate"
+
+[roles]
+opus = { model = "anthropic/claude-opus-5-5", thinking = "high" }
+challenger = { model = "openai-codex/gpt-5.3-codex", thinking = "high" }
+
+[types.vote]
+approve = "bool"
+reason = "text"
+
+[states.propose]
+entry = true
+max_entries = 3
+agent = { role = "opus", prompt = "prompts/propose.md" }
+inputs = { feedback = "tally.feedback?" }
+outputs = { proposal = "text" }
+next = "challenge"
+
+[states.challenge]
+max_entries = 3
+agent = { role = "challenger", prompt = "prompts/challenge.md" }
+inputs = { proposal = "propose.proposal" }
+outputs = { critique = "text" }
+next = "reconcile"
+
+[states.reconcile]
+max_entries = 3
+agent = { role = "opus", prompt = "prompts/reconcile.md" }
+inputs = { proposal = "propose.proposal", critique = "challenge.critique" }
+outputs = { candidate = "text" }
+next = ["opus-vote", "challenger-vote"]
+
+[states.opus-vote]
+max_entries = 3
+agent = { role = "opus", prompt = "prompts/vote.md" }
+inputs = { candidate = "reconcile.candidate", critique = "challenge.critique" }
+outputs = { vote = "vote" }
+next = "tally"
+
+[states.challenger-vote]
+max_entries = 3
+agent = { role = "challenger", prompt = "prompts/vote.md" }
+inputs = { candidate = "reconcile.candidate", critique = "challenge.critique" }
+outputs = { vote = "vote" }
+next = "tally"
+
+[states.tally]
+max_entries = 3
+kind = "python"
+run = "nodes/decision.py:tally"
+join = ["opus-vote", "challenger-vote"]
+inputs = { candidate = "reconcile.candidate", opus = "opus-vote.vote", challenger = "challenger-vote.vote" }
+outputs = { agreed = "bool", feedback = "text" }
+route = { on = "agreed", true = "consensus", false = "propose" }
+
+[states.consensus]
+kind = "python"
+run = "nodes/decision.py:publish"
+inputs = { decision = "reconcile.candidate" }
+outputs = { decision = "text" }

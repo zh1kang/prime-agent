@@ -10,7 +10,7 @@ use std::path::Path;
 
 /// The live holder of a refused session file, as the lease record names it:
 /// the pid and, when recorded, the active session id.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HoldIdentity {
     pub pid: Option<u32>,
     pub active_session_id: Option<String>,
@@ -157,8 +157,23 @@ fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
 /// with the session's identity.
 #[must_use]
 pub fn refusal_message(hold: &HoldIdentity, session_path: Option<&Path>) -> String {
+    refusal_message_with_socket(hold, session_path, None)
+}
+
+#[must_use]
+pub fn refusal_message_with_socket(
+    hold: &HoldIdentity,
+    session_path: Option<&Path>,
+    daemon_socket: Option<&str>,
+) -> String {
     let (flavor, holder_exe) = holder_process(hold.pid);
-    refusal_for_flavor(flavor, hold, session_path, holder_exe.as_deref())
+    refusal_for_flavor_with_socket(
+        flavor,
+        hold,
+        session_path,
+        holder_exe.as_deref(),
+        daemon_socket,
+    )
 }
 
 /// The holder's recorded identity for the footer: its active session id,
@@ -277,6 +292,16 @@ pub fn refusal_for_flavor(
     session_path: Option<&Path>,
     holder_exe: Option<&Path>,
 ) -> String {
+    refusal_for_flavor_with_socket(flavor, hold, session_path, holder_exe, None)
+}
+
+pub fn refusal_for_flavor_with_socket(
+    flavor: HolderFlavor,
+    hold: &HoldIdentity,
+    session_path: Option<&Path>,
+    holder_exe: Option<&Path>,
+    daemon_socket: Option<&str>,
+) -> String {
     let holder_id = hold.holder_id();
     let id = hold
         .active_session_id
@@ -326,6 +351,9 @@ the same daemon, so this build cannot open the file while that process holds it.
             lines.extend(take_over_lines(hold, "prime-agent", holder_exe));
         }
         HolderFlavor::ThisBuild => {
+            let socket_arg = daemon_socket
+                .filter(|socket| !socket.is_empty())
+                .map(|socket| shell_quote(&single_line(socket)));
             lines.push(format!(
                 "This session is currently open in another Rust build of Prime Agent \
 (active in {holder_id}) — another daemon or window of this product holds the file's \
@@ -334,22 +362,34 @@ runtime lease."
             lines.push(String::new());
             lines.push("• Continue where you left off:".to_string());
             if let Some(id) = id {
+                let quoted_id = shell_quote(&single_line(id));
+                let sock_display = socket_arg.as_deref().unwrap_or("<socket>");
                 lines.push(format!(
-                    "  prime-agent --daemon-socket <socket> --resume {}",
-                    shell_quote(&single_line(id))
+                    "  prime-agent --daemon-socket {sock_display} --resume {quoted_id}"
                 ));
-                lines.push(
-                    "  (<socket> is that instance's daemon socket, from the shell where \
-you started it — that daemon owns this session)"
-                        .to_string(),
-                );
+                lines.push(format!(
+                    "  prime-agent send --socket {sock_display} {quoted_id} \"<message>\""
+                ));
+                if socket_arg.is_some() {
+                    lines.push(
+                        "  (that daemon owns this live session; --resume attaches interactively, \
+and `send` delivers a message without restarting the worker)"
+                            .to_string(),
+                    );
+                } else {
+                    lines.push(
+                        "  (<socket> is that instance's daemon socket, from the shell where \
+you started it — that daemon owns this live session; use `send` for headless delivery)"
+                            .to_string(),
+                    );
+                }
             } else {
                 lines.push("  prime-agent --resume".to_string());
                 lines.push(
                     "  (switch to the window or shell where that instance is running — its \
 daemon owns this session)"
                         .to_string(),
-                );
+                    );
             }
             lines.push(String::new());
             lines.extend(take_over_lines(hold, "prime-agent", holder_exe));
@@ -376,9 +416,10 @@ pub(crate) fn create_failure_response(error: &anyhow::Error) -> DaemonResponse {
         Some(active) => response_failure(
             None,
             "create",
-            &refusal_message(
+            &refusal_message_with_socket(
                 &HoldIdentity::from_error(active),
                 Some(Path::new(&active.session_path)),
+                active.daemon_socket.as_deref(),
             ),
             Some(active.error_info()),
         ),
@@ -512,12 +553,40 @@ Session: ts01ab";
             "the attach command names the flag and the session: {message}"
         );
         assert!(
+            message.contains("prime-agent send --socket <socket> 'rs01cd'"),
+            "the headless send command names the live runtime id: {message}"
+        );
+        assert!(
             message.contains("  kill 4300"),
             "the take-over names the holder pid: {message}"
         );
         assert!(
             message.contains("Session: rs01cd"),
             "the footer names the session: {message}"
+        );
+
+        let with_socket = HoldIdentity {
+            pid: Some(88312),
+            active_session_id: Some("91464ddf59b4".to_string()),
+        };
+        let socket_msg = refusal_for_flavor_with_socket(
+            HolderFlavor::ThisBuild,
+            &with_socket,
+            None,
+            None,
+            Some("/tmp/prime-agent-501/daemon.sock"),
+        );
+        assert!(
+            socket_msg.contains(
+                "prime-agent --daemon-socket '/tmp/prime-agent-501/daemon.sock' --resume '91464ddf59b4'"
+            ),
+            "known daemon socket replaces <socket> placeholder: {socket_msg}"
+        );
+        assert!(
+            socket_msg.contains(
+                "prime-agent send --socket '/tmp/prime-agent-501/daemon.sock' '91464ddf59b4'"
+            ),
+            "known daemon socket rides in the headless send hint too: {socket_msg}"
         );
 
         let hold = HoldIdentity {
@@ -727,6 +796,7 @@ Session: ts01ab";
             active_session_id: Some("ts01ab".to_string()),
             owner: "ts01ab".to_string(),
             holder_pid: Some(4242),
+            daemon_socket: None,
         };
         let response = create_failure_response(&hold.into());
         assert!(!response.success);

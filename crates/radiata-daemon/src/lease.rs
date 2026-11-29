@@ -23,6 +23,8 @@ struct LeaseOwner {
     process_start_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daemon_socket: Option<String>,
     session_path: String,
     created_at: String,
 }
@@ -39,6 +41,8 @@ pub struct SessionAlreadyActiveError {
     /// The live holder's pid: what the refusal's holder classification
     /// resolves into a product flavor.
     pub holder_pid: Option<u32>,
+    /// The live holder's daemon socket path, when recorded by the worker.
+    pub daemon_socket: Option<String>,
 }
 
 impl SessionAlreadyActiveError {
@@ -65,6 +69,9 @@ impl SessionAlreadyActiveError {
                 .or_else(|| owner.map(|o| format!("another process (pid {})", o.pid)))
                 .unwrap_or_else(|| "another process".to_string()),
             holder_pid: owner.map(|o| o.pid),
+            daemon_socket: owner
+                .and_then(|o| o.daemon_socket.clone())
+                .filter(|socket| !socket.is_empty()),
         }
     }
 }
@@ -459,6 +466,8 @@ pub struct LiveLeaseOwner {
     /// The owner's recorded active session id: the holder identity the
     /// session-hold refusal names.
     pub active_session_id: Option<String>,
+    /// The owner's recorded daemon socket path, when known.
+    pub daemon_socket: Option<String>,
 }
 
 /// Whether a live process holds the session file's runtime lease: read
@@ -474,6 +483,7 @@ pub fn live_lease_owner(agent_dir: &Path, session_path: &Path) -> Option<LiveLea
     Some(LiveLeaseOwner {
         pid: owner.pid,
         active_session_id: owner.active_session_id.filter(|id| !id.is_empty()),
+        daemon_socket: owner.daemon_socket.filter(|socket| !socket.is_empty()),
     })
 }
 
@@ -531,6 +541,9 @@ pub fn acquire_runtime_session_lease(
                 pid: std::process::id(),
                 process_start_id: get_process_start_id(std::process::id()),
                 active_session_id: std::env::var(SESSION_LEASE_OWNER_ID_ENV).ok(),
+                daemon_socket: std::env::var(crate::worker::WORKER_SUPERVISOR_SOCKET_ENV)
+                    .ok()
+                    .filter(|socket| !socket.is_empty()),
                 session_path: canonical.to_string_lossy().to_string(),
                 created_at: crate::util::now_iso(),
             };
@@ -684,6 +697,7 @@ mod tests {
                 pid: 0,
                 process_start_id: get_process_start_id(0),
                 active_session_id: None,
+                daemon_socket: None,
                 session_path: canonical_session_path(&dead_path)
                     .to_string_lossy()
                     .to_string(),
@@ -738,6 +752,7 @@ mod tests {
             pid: 0,
             process_start_id: get_process_start_id(0),
             active_session_id: None,
+            daemon_socket: None,
             session_path: canonical_session_path(&path).to_string_lossy().to_string(),
             created_at: crate::util::now_iso(),
         };
@@ -824,6 +839,7 @@ mod tests {
             pid: 0,
             process_start_id: get_process_start_id(0),
             active_session_id: None,
+            daemon_socket: None,
             session_path: canonical_session_path(&path).to_string_lossy().to_string(),
             created_at: crate::util::now_iso(),
         };

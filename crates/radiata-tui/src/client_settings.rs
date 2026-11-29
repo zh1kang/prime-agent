@@ -18,6 +18,18 @@ pub trait ClientSettings: Send + Sync {
         anyhow::bail!("Harness refinement settings are unavailable")
     }
 
+    /// Keep model replies concise and straight to the point, enabled by default.
+    fn concise_responses(&self) -> bool {
+        true
+    }
+    /// Persist the concise-responses preference globally.
+    ///
+    /// # Errors
+    /// Returns an error if the settings store fails or is unavailable.
+    fn set_concise_responses(&self, _enabled: bool) -> Result<()> {
+        anyhow::bail!("Concise response settings are unavailable")
+    }
+
     /// `webSearchProvider` (`serper`/`eco`; default `serper`): the service the
     /// websearch skill queries in new sessions.
     fn web_search_provider(&self) -> String {

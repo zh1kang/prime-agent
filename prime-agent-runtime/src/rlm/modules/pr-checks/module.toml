@@ -1,0 +1,20 @@
+name = "pr-checks"
+version = 1
+description = "Zero-token branch and pull-request readiness gate: verifies clean working tree, conflict-free state, and passing GitHub PR CI checks and review status when a PR is open."
+entry = ["check"]
+exit = "check"
+
+[wire]
+pass = { description = "The state after branch and PR checks are green." }
+fail = { description = "The state when dirty files, conflicts, failing CI checks, or requested changes need fixes." }
+
+[params]
+require_open_pr = { type = "bool", default = false, description = "Fail when no open GitHub PR exists for the current branch" }
+
+[states.check]
+max_entries = 6
+budget = "15m"
+kind = "python"
+run = "nodes/pr_checks.py:run"
+outputs = { passed = "bool", summary = "text" }
+route = { on = "passed", true = "@pass", false = "@fail" }

@@ -64,6 +64,7 @@ pub enum DaemonClientEvent {
         active_session_id: String,
         event: Value,
         meta_sequence: u64,
+        meta_generation: Option<String>,
     },
     SessionClosed {
         active_session_id: String,
@@ -131,6 +132,15 @@ pub(crate) fn client_event_from_value(value: &Value) -> Option<DaemonClientEvent
                 })
                 .and_then(Value::as_u64)
                 .unwrap_or_default(),
+            meta_generation: value
+                .get("meta")
+                .and_then(|meta| {
+                    meta.get("generation")
+                        .or_else(|| meta.get("cursor").and_then(|cursor| cursor.get("generation")))
+                })
+                .and_then(Value::as_str)
+                .filter(|gen| !gen.is_empty())
+                .map(str::to_string),
         }),
         "session_closed" => Some(DaemonClientEvent::SessionClosed {
             active_session_id: value

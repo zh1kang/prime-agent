@@ -578,6 +578,71 @@ pub(crate) fn settle_daemon_turn_error(
 /// the session while the turn runs and shows it live, and a prompt sent from either side queues
 /// behind the running turn instead of starting a second one. A stop signal sends
 /// `session/cancel`, which aborts the turn and its subagents in the daemon.
+/// Find the live daemon socket that already hosts `session` (via its session-lease owner record
+/// or by probing candidate interactive daemon sockets), so Captain turns route to the owning
+/// daemon instead of spawning a second daemon that hits a session-lease conflict.
+fn resolve_owning_daemon_socket(native_home: &Path, session: &Path) -> Option<PathBuf> {
+    let canonical = radiata_daemon::lease::canonical_session_path(session);
+    if let Some(owner) = radiata_daemon::lease::live_lease_owner(native_home, &canonical) {
+        if let Some(sock) = owner.daemon_socket.filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(sock);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(configured) = std::env::var_os("PA_CAPTAIN_NATIVE_SOCKET").filter(|s| !s.is_empty()) {
+        candidates.push(PathBuf::from(configured));
+    }
+    let default_sock = radiata_daemon::socket::default_daemon_socket_path();
+    if !candidates.contains(&default_sock) {
+        candidates.push(default_sock);
+    }
+    let legacy_sock = native_home.join("harness-daemon.sock");
+    if !candidates.contains(&legacy_sock) {
+        candidates.push(legacy_sock);
+    }
+    for sock in &candidates {
+        if !sock.exists() {
+            continue;
+        }
+        let Ok(mut client) = crate::daemon_client::DaemonClient::connect(sock) else {
+            continue;
+        };
+        let Ok(list) = client.request(radiata_types::daemon::DaemonCommand::List {
+            id: None,
+            all: None,
+            cwd: None,
+            session_dir: None,
+            include_client_owned: Some(true),
+            rest: serde_json::Map::default(),
+        }) else {
+            continue;
+        };
+        if !list.success {
+            continue;
+        }
+        let hosts_session = list
+            .data
+            .as_ref()
+            .and_then(|data| data.get("sessions"))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    ["sessionFile", "sessionPath", "path"]
+                        .iter()
+                        .filter_map(|key| row.get(*key).and_then(Value::as_str))
+                        .any(|path| radiata_daemon::lease::canonical_session_path(Path::new(path)) == canonical)
+                })
+            });
+        if hosts_session {
+            return Some(sock.clone());
+        }
+    }
+    None
+}
+
 fn prime_daemon_turn(
     mut cmd: Command,
     cwd: &Path,
@@ -901,6 +966,13 @@ pub(crate) fn turn(
                         Some(value) => daemon.env(key, value),
                         None => daemon.env_remove(key),
                     };
+                }
+                if let Some(native_home) = std::env::var_os("PA_CAPTAIN_NATIVE_HOME") {
+                    if let Some(owner_socket) =
+                        resolve_owning_daemon_socket(Path::new(&native_home), &session)
+                    {
+                        daemon.env("PRIME_AGENT_DAEMON_SOCKET", owner_socket);
+                    }
                 }
                 daemon
                     .args(["--mode", "acp", "--append-system-prompt", &hint, "--cwd"])

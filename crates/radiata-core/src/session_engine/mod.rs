@@ -200,6 +200,9 @@ pub struct AgentSession {
     /// resolves it (verification harnesses building the session directly
     /// keep `None`, which reads as the fail-closed disabled default).
     agent_dir: Option<std::path::PathBuf>,
+    /// Prebuilt `(concise_on, concise_off)` system prompts for non-factory sessions so
+    /// toggling `conciseResponses` updates the live agent at the next turn boundary.
+    concise_prompt_variants: Option<(String, String)>,
     /// Where the session's own model calls outside the agent loop record
     /// their `model_usage` rows: the session file unless the host binds
     /// its durable store (the daemon worker's).
@@ -273,6 +276,7 @@ impl AgentSession {
             semantic_edges: std::sync::Mutex::new(None),
             side_question_stream_fn: std::sync::Mutex::new(None),
             agent_dir: None,
+            concise_prompt_variants: None,
             compaction_flight: Arc::new(tokio::sync::Mutex::new(())),
             refinements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             refinement_cancel: std::sync::Mutex::default(),

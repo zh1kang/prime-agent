@@ -251,8 +251,20 @@ impl SessionUi {
                 active_session_id,
                 event,
                 meta_sequence,
+                meta_generation,
             } => {
                 if active_session_id != self.active_session_id {
+                    return;
+                }
+                // Discard sequenced frames already represented in the attach snapshot for this
+                // worker generation so buffered pre-attach events never double-apply.
+                if self.attach_cursor_present
+                    && meta_sequence > 0
+                    && meta_sequence <= self.attach_event_sequence
+                    && meta_generation
+                        .as_deref()
+                        .is_none_or(|gen| gen == self.attach_event_generation)
+                {
                     return;
                 }
                 // The run's stash keys the LATEST sequence the worker has reported: a turn during
@@ -279,6 +291,7 @@ impl SessionUi {
             } => {
                 if active_session_id == self.active_session_id {
                     self.turn_active = false;
+                    self.live_turn_cache.remove(&self.session_id);
                     self.run_open = false;
                     self.optimistic_user_echo = None;
                     self.outcome_after_compaction = None;
@@ -549,6 +562,7 @@ impl SessionUi {
                 // One LLM turn ended; the run, and with it the busy state, lasts until
                 // `agent_end` (#3998). The OSC outcome tracks the run separately below.
                 self.streaming_index = None;
+                self.live_turn_cache.remove(&self.session_id);
                 self.optimistic_user_echo = None;
                 self.turn_ends_seen += 1;
                 // An aborted settle ends the run (the abort fallback frame
@@ -814,6 +828,7 @@ impl SessionUi {
     /// and the retry loop's own frames close it.
     fn end_run(&mut self, view: &mut AgentView) {
         self.turn_active = false;
+        self.live_turn_cache.remove(&self.session_id);
         view.working = None;
         view.working_since = None;
         // A run that ends without its `turn_end` (a pre-run abort, a detach) still
@@ -872,12 +887,14 @@ impl SessionUi {
                     Some(MessageBlock::Text(_)) => {
                         working.activity = "Writing";
                         working.download = true;
-                        view.stream_output_at = Some(std::time::Instant::now());
+                        view.stream_output_at
+                            .get_or_insert_with(std::time::Instant::now);
                     }
                     Some(MessageBlock::Thinking(_)) => {
                         working.activity = "Thinking";
                         working.download = true;
-                        view.stream_output_at = Some(std::time::Instant::now());
+                        view.stream_output_at
+                            .get_or_insert_with(std::time::Instant::now);
                     }
                     None => {}
                 }
@@ -939,6 +956,7 @@ impl SessionUi {
         } else {
             self.working_tokens.settle(usage_output);
             self.record_speed_sample(message, view);
+            self.live_turn_cache.remove(&self.session_id);
         }
         if let Some(text) = blocks.iter().rev().find_map(|block| match block {
             MessageBlock::Text(text) => Some(text.clone()),

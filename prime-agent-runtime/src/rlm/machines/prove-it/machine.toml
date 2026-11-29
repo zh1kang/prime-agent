@@ -1,0 +1,30 @@
+format = 1
+name = "prove-it"
+version = 1
+description = "Skeptic verification gate: auto-runs project lint/build/test checks and audits whether empirical evidence proves the claimed fix and edge cases."
+
+[params]
+claim = { type = "text", description = "Claimed fix, feature, or invariant to verify empirically" }
+
+[run]
+budget = "30m"
+max_parallel = 2
+max_transitions = 12
+failure_policy = "escalate"
+
+[roles]
+skeptic = { model = "router", thinking = "high" }
+
+[states.probe]
+entry = true
+max_entries = 1
+kind = "python"
+run = "nodes/runner.py:probe"
+outputs = { changed_files = "text", check_log = "text", checks_passed = "bool" }
+next = "verify"
+
+[states.verify]
+max_entries = 1
+agent = { role = "skeptic", prompt = "prompts/verify.md" }
+inputs = { changed_files = "probe.changed_files", check_log = "probe.check_log", checks_passed = "probe.checks_passed" }
+outputs = { proven = "bool", report = "text" }

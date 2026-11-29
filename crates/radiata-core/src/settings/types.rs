@@ -327,6 +327,8 @@ pub struct Settings {
     pub auto_refine: Option<AutoRefineSettings>,
     /// Master switch for harness creation and context loading; unset preserves enabled behavior.
     pub harness_refinements: Option<bool>,
+    /// Keep model replies concise and straight to the point (default true).
+    pub concise_responses: Option<bool>,
     pub agent_traces: Option<AgentTracesSettings>,
     pub factory: Option<FactorySettings>,
     pub agent_inbox: Option<AgentInboxSettings>,

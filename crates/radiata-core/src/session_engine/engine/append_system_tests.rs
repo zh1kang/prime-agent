@@ -177,3 +177,58 @@ async fn append_system_preserves_default_system_layers() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn toggling_concise_responses_updates_live_engine_prompt_on_next_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    let agent_dir = tmp.path().join("agent");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("APPEND_SYSTEM.md"), "TAIL_SENTINEL").unwrap();
+
+    let model = Model {
+        id: "m".into(),
+        name: "m".into(),
+        api: "test".into(),
+        provider: "test".into(),
+        base_url: "http://localhost".into(),
+        reasoning: false,
+        cost: radiata_agent::types::UsageCost::default(),
+        context_window: 100_000,
+        max_tokens: 100,
+        max_tokens_explicit: false,
+    };
+    let provider = Arc::new(ScriptedProvider::new(model.clone()));
+    provider.push_text_turn("turn 1");
+    provider.push_text_turn("turn 2");
+
+    let engine = create_session(SessionEngineConfig {
+        cwd: cwd.clone(),
+        agent_dir: agent_dir.clone(),
+        model: Some(model),
+        stream_fn: Some(provider.stream_fn()),
+        prewarm_ipython_kernel: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    engine.prompt("first", PromptOptions::default()).await.unwrap();
+    engine.session.agent().wait_for_idle().await;
+
+    let mut manager = crate::settings::SettingsManager::create(&cwd, &agent_dir);
+    manager.set_concise_responses(false).unwrap();
+
+    engine.prompt("second", PromptOptions::default()).await.unwrap();
+    engine.session.agent().wait_for_idle().await;
+
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 2);
+    let first_prompt = calls[0].system_prompt.as_deref().unwrap();
+    let second_prompt = calls[1].system_prompt.as_deref().unwrap();
+    assert!(first_prompt.contains("# Response Style"));
+    assert!(first_prompt.ends_with("TAIL_SENTINEL"));
+    assert!(!second_prompt.contains("# Response Style"));
+    assert!(second_prompt.ends_with("TAIL_SENTINEL"));
+}

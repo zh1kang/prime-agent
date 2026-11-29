@@ -1,12 +1,30 @@
 #!/bin/sh
 # Durable threads use their own store. Interactive Prime uses its usual settings.
+default_interactive_socket() {
+    uid="$(id -u 2>/dev/null || echo 0)"
+    runtime_sock="/tmp/prime-agent-${uid}/daemon.sock"
+    legacy_sock="$HOME/.prime/agent/harness-daemon.sock"
+    if [ -S "$runtime_sock" ]; then
+        printf '%s' "$runtime_sock"
+    elif [ -S "$legacy_sock" ]; then
+        printf '%s' "$legacy_sock"
+    else
+        printf '%s' "$runtime_sock"
+    fi
+}
 if [ "$1" = thread ]; then
+    # Captain jobs return to the interactive daemon after entering the thread store.
+    native_socket="${PRIME_AGENT_DAEMON_SOCKET:-${PRIME_AGENT_CODING_AGENT_DIR:+$PRIME_AGENT_CODING_AGENT_DIR/daemon.sock}}"
+    if [ -z "$native_socket" ] || [ "$native_socket" = "$HOME/.prime/harness/daemon.sock" ]; then
+        native_socket="$(default_interactive_socket)"
+    fi
+    export PA_CAPTAIN_NATIVE_SOCKET="${PA_CAPTAIN_NATIVE_SOCKET:-$native_socket}"
     export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/harness}"
 fi
 if [ -n "$PRIME_AGENT_CODING_AGENT_DIR" ]; then
     socket="$PRIME_AGENT_CODING_AGENT_DIR/daemon.sock"
 else
-    socket="$HOME/.prime/agent/harness-daemon.sock"
+    socket="$(default_interactive_socket)"
 fi
 export PRIME_AGENT_DAEMON_SOCKET="${PRIME_AGENT_DAEMON_SOCKET:-$socket}"
 exec "$HOME/.local/share/pa-harness/prime-agent" "$@"
