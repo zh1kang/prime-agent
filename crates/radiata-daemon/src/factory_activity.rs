@@ -37,11 +37,17 @@ pub(crate) fn factory_lane_enabled(agent_dir: &Path) -> bool {
 /// from disk without a kernel. The global store and the runtime's shared library machines are
 /// every session's, so they never count.
 pub(crate) fn stored_factory_spec_count(session_artifact_dir: &Path) -> usize {
-    radiata_core::refinement::get_local_harness_state_dir(Some(session_artifact_dir)).map_or(0, |dir| {
-        radiata_core::refinement::load_harness_state(&dir, radiata_core::refinement::HarnessScope::Local)
+    radiata_core::refinement::get_local_harness_state_dir(Some(session_artifact_dir)).map_or(
+        0,
+        |dir| {
+            radiata_core::refinement::load_harness_state(
+                &dir,
+                radiata_core::refinement::HarnessScope::Local,
+            )
             .entries[&radiata_core::refinement::RefinementKind::Factory]
-            .len()
-    })
+                .len()
+        },
+    )
 }
 
 /// The capabilities a hello advertises: the default set, minus the
@@ -558,8 +564,9 @@ mod tests {
         );
         #[cfg(unix)]
         {
-            let harness = radiata_core::refinement::get_local_harness_state_dir(artifacts.as_deref())
-                .expect("local harness dir");
+            let harness =
+                radiata_core::refinement::get_local_harness_state_dir(artifacts.as_deref())
+                    .expect("local harness dir");
             let state_path = radiata_core::refinement::get_harness_state_path(&harness);
             let payload = serde_json::json!({ "action": "graph" });
             let slow_graph = crate::test_support::assert_async_file_read(

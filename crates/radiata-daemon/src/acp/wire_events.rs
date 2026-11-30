@@ -646,7 +646,10 @@ mod tests {
             "message": { "role": "assistant", "stopReason": "length" },
         }))
         .expect("assistant message_end");
-        assert_eq!(stop.stop_reason, Some(radiata_types::ai::StopReason::Length));
+        assert_eq!(
+            stop.stop_reason,
+            Some(radiata_types::ai::StopReason::Length)
+        );
         assert!(assistant_stop(&json!({
             "type": "message_end",
             "message": { "role": "user" },

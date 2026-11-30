@@ -277,7 +277,10 @@ fn install_loopback_catalog(agent_dir: &std::path::Path, server: &MockCatalogSer
         &server.url("/catalog"),
         &server.url("/api/v1"),
     );
-    radiata_core::models::install_catalog(&agent_dir.join("models.json"), std::sync::Arc::new(catalog));
+    radiata_core::models::install_catalog(
+        &agent_dir.join("models.json"),
+        std::sync::Arc::new(catalog),
+    );
 }
 
 /// A session file whose last `model_change` row pins the private team

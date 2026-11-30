@@ -695,7 +695,9 @@ impl Worker {
         let timeout = std::time::Duration::from_millis(crate::messaging::WORKER_REQUEST_TIMEOUT_MS);
         tokio::spawn(async move {
             if let Err(error) = link.request_success(command, timeout).await {
-                eprintln!("radiata-daemon: cleared agent-message bounce to {sender} failed: {error:#}");
+                eprintln!(
+                    "radiata-daemon: cleared agent-message bounce to {sender} failed: {error:#}"
+                );
             }
         });
     }

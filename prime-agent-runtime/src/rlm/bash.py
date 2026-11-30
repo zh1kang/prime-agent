@@ -1646,7 +1646,7 @@ def _persistent_file(home: str, shell_id: str, kind: str) -> str:
 
 def _remove_shell_files(home: str, shell_id: str) -> None:
     # The record goes last: until then, the next boot still finds and removes the rest.
-    for kind in ("rc", "out", "json"):
+    for kind in ("rc", "out", "woke", "json"):
         try:
             os.remove(_persistent_file(home, shell_id, kind))
         except OSError:

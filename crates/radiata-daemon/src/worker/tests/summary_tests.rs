@@ -137,8 +137,9 @@ fn running_subagents_keep_an_idle_session_working() {
         ))
         .unwrap()
     };
-    let classify =
-        |summary: &Value| radiata_types::daemon::agent_roster::classify_summary_value(summary, false);
+    let classify = |summary: &Value| {
+        radiata_types::daemon::agent_roster::classify_summary_value(summary, false)
+    };
     let waiting = summary(true);
     assert_eq!(waiting["activity"], "working");
     assert_eq!(waiting["hasRunningSubagents"], true);

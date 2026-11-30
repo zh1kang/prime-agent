@@ -43,7 +43,8 @@ impl AgentSessionEngine {
                 cwd: binding.cwd.clone(),
                 source: Some("quota_resume".to_string()),
                 label: Some(
-                    radiata_core::session_engine::provider_park::QUOTA_RESUME_CRON_LABEL.to_string(),
+                    radiata_core::session_engine::provider_park::QUOTA_RESUME_CRON_LABEL
+                        .to_string(),
                 ),
                 prompt: radiata_core::session_engine::provider_park::QUOTA_RESUME_MARKER_TEXT
                     .to_string(),
@@ -368,7 +369,8 @@ impl AgentSessionEngine {
 
     async fn installed_persistence(
         &self,
-    ) -> Option<std::sync::Arc<tokio::sync::Mutex<radiata_core::session::manager::SessionManager>>> {
+    ) -> Option<std::sync::Arc<tokio::sync::Mutex<radiata_core::session::manager::SessionManager>>>
+    {
         self.session
             .lock()
             .await
@@ -426,8 +428,9 @@ impl AgentSessionEngine {
             sink(crate::engine::GoalTurnEndWork::Continuation(
                 crate::engine::GoalContinuation {
                     request: crate::engine::PromptRequest {
-                        message: radiata_core::session_engine::provider_park::QUOTA_RESUME_MARKER_TEXT
-                            .to_string(),
+                        message:
+                            radiata_core::session_engine::provider_park::QUOTA_RESUME_MARKER_TEXT
+                                .to_string(),
                         images: Vec::new(),
                         source: "user".to_string(),
                         agent_message_id: None,

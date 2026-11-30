@@ -58,10 +58,12 @@ impl BuiltHandles {
                 Box::pin(async move {
                     if let Some(provisioner) = provisioner.upgrade() {
                         provisioner
-                            .stop_kernel(Some(radiata_core::kernel::shared::KernelShutdownOptions {
-                                snapshot: true,
-                                drain_host_requests: true,
-                            }))
+                            .stop_kernel(Some(
+                                radiata_core::kernel::shared::KernelShutdownOptions {
+                                    snapshot: true,
+                                    drain_host_requests: true,
+                                },
+                            ))
                             .await;
                     }
                 })

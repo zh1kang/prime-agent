@@ -298,9 +298,8 @@ fn the_turn_loop_is_driven_by_the_driver_trait() {
         ]),
         accounted: std::sync::atomic::AtomicUsize::new(0),
     });
-    engine
-        .set_autonomous_driver(std::sync::Arc::clone(&driver)
-            as std::sync::Arc<dyn radiata_core::autonomous::AutonomousDriver>);
+    engine.set_autonomous_driver(std::sync::Arc::clone(&driver)
+        as std::sync::Arc<dyn radiata_core::autonomous::AutonomousDriver>);
     let mut events: Vec<EngineEvent> = Vec::new();
     engine.run_prompt(
         0,
@@ -369,9 +368,8 @@ fn a_turn_whose_emit_panics_leaves_no_listener_accounting_later_runs() {
         follow_ups: std::sync::Mutex::new(Vec::new()),
         accounted: std::sync::atomic::AtomicUsize::new(0),
     });
-    engine
-        .set_autonomous_driver(std::sync::Arc::clone(&driver)
-            as std::sync::Arc<dyn radiata_core::autonomous::AutonomousDriver>);
+    engine.set_autonomous_driver(std::sync::Arc::clone(&driver)
+        as std::sync::Arc<dyn radiata_core::autonomous::AutonomousDriver>);
     let request = |message: &str| PromptRequest {
         batch: Vec::new(),
         images: Vec::new(),

@@ -337,10 +337,16 @@ impl Supervisor {
             );
             let env_forced_off = matches!(
                 radiata_core::session_engine::telemetry::telemetry_switch(&settings),
-                radiata_core::session_engine::telemetry::TelemetrySwitch::Env { enabled: false, .. }
+                radiata_core::session_engine::telemetry::TelemetrySwitch::Env {
+                    enabled: false,
+                    ..
+                }
             );
             *self.telemetry.lock().unwrap() = (!env_forced_off).then(|| {
-                radiata_core::session_engine::telemetry::build_client(&settings, &self.options.agent_dir)
+                radiata_core::session_engine::telemetry::build_client(
+                    &settings,
+                    &self.options.agent_dir,
+                )
             });
         }
         // Live model catalog (both fetch layers): the supervisor keeps the disk caches warm
@@ -357,7 +363,8 @@ impl Supervisor {
             let supervisor = Arc::clone(&self);
             tokio::spawn(async move {
                 let agent_dir = &supervisor.options.agent_dir;
-                let catalog = radiata_core::models::catalog_for(Some(&agent_dir.join("models.json")));
+                let catalog =
+                    radiata_core::models::catalog_for(Some(&agent_dir.join("models.json")));
                 let credentials = radiata_core::models::prime_credentials_for_dir(agent_dir);
                 catalog
                     .refresh_with_credentials(false, credentials.as_ref())

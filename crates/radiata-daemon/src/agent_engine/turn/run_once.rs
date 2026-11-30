@@ -36,8 +36,10 @@ impl AgentSessionEngine {
             return Vec::new();
         }
         let auth = radiata_core::auth::AuthStorage::create(&self.config.agent_dir);
-        let registry =
-            radiata_core::models::ModelRegistry::create(auth, self.config.agent_dir.join("models.json"));
+        let registry = radiata_core::models::ModelRegistry::create(
+            auth,
+            self.config.agent_dir.join("models.json"),
+        );
         let available: Vec<radiata_types::ai::Model> =
             registry.get_available().into_iter().cloned().collect();
         let candidates = radiata_core::models::failover_candidates(model, &available);
@@ -468,9 +470,9 @@ impl AgentSessionEngine {
         }
         let state = agent.state().await;
         for message in state.messages.iter().rev() {
-            if let radiata_agent::types::AgentMessage::Standard(radiata_agent::types::Message::Assistant(
-                assistant,
-            )) = message
+            if let radiata_agent::types::AgentMessage::Standard(
+                radiata_agent::types::Message::Assistant(assistant),
+            ) = message
             {
                 // A round-trip failure means no usable outcome.
                 if json_round_trip::<_, radiata_types::ai::AssistantMessage>(assistant).is_none() {

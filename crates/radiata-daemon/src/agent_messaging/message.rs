@@ -251,7 +251,9 @@ impl LinkAgentMessageController {
             .await
         {
             Ok(data) => {
-                match serde_json::from_value::<radiata_types::daemon::DaemonPeerTransportTicket>(data) {
+                match serde_json::from_value::<radiata_types::daemon::DaemonPeerTransportTicket>(
+                    data,
+                ) {
                     Ok(ticket) => ticket,
                     Err(_) => return DirectDelivery::Unavailable,
                 }

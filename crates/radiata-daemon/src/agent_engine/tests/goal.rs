@@ -1210,19 +1210,23 @@ fn active_goal_survives_an_abort_that_lands_before_the_provider_stream() {
         .map(|handles| handles.turn_agent.clone())
         .expect("the goal start built the session");
     let abort_target = std::sync::Arc::downgrade(&agent);
-    let _abort_at_user_row = engine
-        .runtime
-        .block_on(agent.subscribe(move |event, _signal| {
-            if let radiata_agent::types::AgentEvent::MessageEnd {
-                message: radiata_agent::types::AgentMessage::Standard(radiata_agent::types::Message::User(_)),
-            } = &event
-            {
-                if let Some(agent) = abort_target.upgrade() {
-                    agent.abort();
+    let _abort_at_user_row =
+        engine.runtime.block_on(
+            agent.subscribe(move |event, _signal| {
+                if let radiata_agent::types::AgentEvent::MessageEnd {
+                    message:
+                        radiata_agent::types::AgentMessage::Standard(
+                            radiata_agent::types::Message::User(_),
+                        ),
+                } = &event
+                {
+                    if let Some(agent) = abort_target.upgrade() {
+                        agent.abort();
+                    }
                 }
-            }
-            Box::pin(async { Ok(()) })
-        }));
+                Box::pin(async { Ok(()) })
+            }),
+        );
     let mut events: Vec<EngineEvent> = Vec::new();
     admit(
         &engine,

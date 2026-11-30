@@ -84,7 +84,8 @@ impl AgentSessionEngine {
                 cwd: binding.cwd.clone(),
                 source: Some("goal_backoff_wake".to_string()),
                 label: Some(
-                    radiata_core::session_engine::goal_driver::GOAL_BACKOFF_WAKE_CRON_LABEL.to_string(),
+                    radiata_core::session_engine::goal_driver::GOAL_BACKOFF_WAKE_CRON_LABEL
+                        .to_string(),
                 ),
                 prompt: radiata_core::session_engine::goal_driver::GOAL_BACKOFF_WAKE_MARKER_TEXT
                     .to_string(),

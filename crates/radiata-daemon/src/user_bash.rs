@@ -605,9 +605,9 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
     // Only this run kills its tree, and only before it reaps the child: a
     // reaped pid can be reused. A failed tree kill still stops the shell.
     let kill_tree = |child: &mut tokio::process::Child| {
-        let killed = child
-            .id()
-            .is_some_and(|pid| radiata_core::platform::process::kill_process_group_or_pid(pid as i32));
+        let killed = child.id().is_some_and(|pid| {
+            radiata_core::platform::process::kill_process_group_or_pid(pid as i32)
+        });
         if !killed {
             let _ = child.start_kill();
         }
@@ -1412,8 +1412,10 @@ mod tests {
             .ok()
             .and_then(|pid| pid.trim().parse().ok())
         {
-            let _ =
-                radiata_core::platform::process::kill_pid(pid, radiata_core::platform::process::Signal::Kill);
+            let _ = radiata_core::platform::process::kill_pid(
+                pid,
+                radiata_core::platform::process::Signal::Kill,
+            );
         }
         let response = settled.expect("the run waited on the backgrounded process");
         assert!(response.success, "failed: {response:?}");

@@ -49,7 +49,10 @@ impl AgentSessionEngine {
         }));
     }
 
-    pub(crate) fn set_late_agent_message_sink(&self, sink: radiata_core::LateSentAgentMessageHandler) {
+    pub(crate) fn set_late_agent_message_sink(
+        &self,
+        sink: radiata_core::LateSentAgentMessageHandler,
+    ) {
         *self
             .late_agent_message_sink
             .lock()

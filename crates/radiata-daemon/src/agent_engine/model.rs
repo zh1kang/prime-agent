@@ -28,17 +28,18 @@ impl AgentSessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .unwrap_or_default();
-        let resolved = radiata_core::models::find_initial_model(&radiata_core::models::InitialModelOptions {
-            cli_provider: None,
-            cli_model: None,
-            scoped_models: &scope.scoped_models,
-            is_continuing: scope.is_continuing,
-            default_provider: default.as_ref().map(|(provider, _)| provider.as_str()),
-            default_model_id: default.as_ref().map(|(_, model)| model.as_str()),
-            all_models: &all,
-            available_models: &available,
-        })
-        .or_else(|| all.first().cloned());
+        let resolved =
+            radiata_core::models::find_initial_model(&radiata_core::models::InitialModelOptions {
+                cli_provider: None,
+                cli_model: None,
+                scoped_models: &scope.scoped_models,
+                is_continuing: scope.is_continuing,
+                default_provider: default.as_ref().map(|(provider, _)| provider.as_str()),
+                default_model_id: default.as_ref().map(|(_, model)| model.as_str()),
+                all_models: &all,
+                available_models: &available,
+            })
+            .or_else(|| all.first().cloned());
         if let (Some(model), Some(default)) = (&resolved, &default) {
             self.record_startup_default_fallback(model, default, &scope, &available, &all);
         }
@@ -176,8 +177,10 @@ impl AgentSessionEngine {
             return;
         };
         let auth = radiata_core::auth::AuthStorage::create(&self.config.agent_dir);
-        let mut registry =
-            radiata_core::models::ModelRegistry::create(auth, self.config.agent_dir.join("models.json"));
+        let mut registry = radiata_core::models::ModelRegistry::create(
+            auth,
+            self.config.agent_dir.join("models.json"),
+        );
         let restored = radiata_core::models::find_session_model_with_readiness_wait(
             &mut registry,
             &provider,
@@ -240,7 +243,8 @@ impl AgentSessionEngine {
         if decision.session_file != current {
             return None;
         }
-        radiata_core::models::resolve_cli_model(Some(&provider), &model_id, registry.get_all()).model
+        radiata_core::models::resolve_cli_model(Some(&provider), &model_id, registry.get_all())
+            .model
     }
 
     /// Emit the daemon model-allowlist refusal's adoption event (schema v1
@@ -258,7 +262,8 @@ impl AgentSessionEngine {
         let selector = format!("{}/{}", model.provider, model.id);
         let allowlist = crate::model_allowlist::load(&self.cwd(), &self.config.agent_dir);
         if let Err(refusal) = crate::model_allowlist::assert_allowed(&allowlist, &selector) {
-            if let Some(refusal) = refusal.downcast_ref::<radiata_core::models::ModelAllowlistRefusal>()
+            if let Some(refusal) =
+                refusal.downcast_ref::<radiata_core::models::ModelAllowlistRefusal>()
             {
                 self.note_model_refused("session_start", &refusal.selector);
             }
@@ -271,8 +276,10 @@ impl AgentSessionEngine {
     /// arm or the startup chain.
     fn resolve_registry_model_unchecked(&self) -> anyhow::Result<Model> {
         let auth = radiata_core::auth::AuthStorage::create(&self.config.agent_dir);
-        let registry =
-            radiata_core::models::ModelRegistry::create(auth, self.config.agent_dir.join("models.json"));
+        let registry = radiata_core::models::ModelRegistry::create(
+            auth,
+            self.config.agent_dir.join("models.json"),
+        );
         let selection = self.current_selection();
         let Some(model_name) = selection.model.as_deref() else {
             if let Some(model) = self.restored_model_resolution(&registry) {
@@ -289,8 +296,11 @@ impl AgentSessionEngine {
         // model keeps resolving when no credential is visible; run-start auth
         // validation reports it.
         let all: Vec<Model> = registry.get_all().to_vec();
-        let resolved =
-            radiata_core::models::resolve_cli_model(selection.provider.as_deref(), model_name, &all);
+        let resolved = radiata_core::models::resolve_cli_model(
+            selection.provider.as_deref(),
+            model_name,
+            &all,
+        );
         if let Some(error) = resolved.error {
             anyhow::bail!("{error}");
         }
@@ -424,8 +434,10 @@ impl AgentSessionEngine {
                     })
             })
             .or_else(|| {
-                let settings =
-                    radiata_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir);
+                let settings = radiata_core::settings::SettingsManager::create(
+                    self.cwd(),
+                    &self.config.agent_dir,
+                );
                 settings
                     .get_default_thinking_level()
                     .map(radiata_core::settings::ThinkingLevelSetting::model_level)
@@ -620,7 +632,8 @@ pub(crate) fn saved_session_context_from_parts(
 /// calls) so harnesses can script full turns. Verification harness only.
 fn faux_model_from_script(script: &str) -> anyhow::Result<Model> {
     let script: serde_json::Value = serde_json::from_str(script)?;
-    let parsed = radiata_ai::faux::script::parse_faux_script(&script).map_err(anyhow::Error::msg)?;
+    let parsed =
+        radiata_ai::faux::script::parse_faux_script(&script).map_err(anyhow::Error::msg)?;
     let registration = radiata_ai::faux::script::register_faux_provider_from_script(&parsed);
     Ok(registration.get_model())
 }

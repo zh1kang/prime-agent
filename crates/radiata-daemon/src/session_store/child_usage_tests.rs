@@ -436,11 +436,12 @@ fn nonzero_cost_hydration_confirms_the_complete_wire_decoded_owned_row() {
         .is_err());
     let before = std::fs::read(&live.path).unwrap();
     let full = SessionFile::open(&live.path).unwrap();
-    let wire_expected = serde_json::from_value::<radiata_types::session::ChildUsageAttributionEntry>(
-        full.entry("cost-a").unwrap().fields.clone(),
-    )
-    .unwrap()
-    .aggregate_usage;
+    let wire_expected =
+        serde_json::from_value::<radiata_types::session::ChildUsageAttributionEntry>(
+            full.entry("cost-a").unwrap().fields.clone(),
+        )
+        .unwrap()
+        .aggregate_usage;
     live.install_full_history(full);
     let confirmed = live
         .append_child_usage_once("cost-a", &target, spend, None)

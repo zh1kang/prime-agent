@@ -1065,8 +1065,8 @@ fn a_mid_session_xai_login_switches_the_request_model_live() {
             ..Default::default()
         });
     adapted_registration.set_repeat_last_response(true);
-    adapted_registration.set_responses(vec![radiata_ai::faux::FauxResponseStep::Factory(Arc::new(
-        move |_, options, _, model| {
+    adapted_registration.set_responses(vec![radiata_ai::faux::FauxResponseStep::Factory(
+        Arc::new(move |_, options, _, model| {
             captured.lock().unwrap().push((
                 model.id.clone(),
                 model.api.clone(),
@@ -1077,8 +1077,8 @@ fn a_mid_session_xai_login_switches_the_request_model_live() {
                 "ok",
                 radiata_ai::faux::FauxAssistantMessageOptions::default(),
             ))
-        },
-    ))]);
+        }),
+    )]);
     let engine = live_auth_engine(dir.path(), None, "xai", "grok-test");
     let model = engine.resolve_model().expect("the custom model resolves");
     assert_eq!(model.api, "faux", "the session builds on the API-key shape");
@@ -1197,8 +1197,8 @@ fn a_mid_session_xai_logout_serves_the_api_key_shape_never_the_captured_token() 
             ..Default::default()
         });
     adapted_registration.set_repeat_last_response(true);
-    adapted_registration.set_responses(vec![radiata_ai::faux::FauxResponseStep::Factory(Arc::new(
-        move |_, options, _, model| {
+    adapted_registration.set_responses(vec![radiata_ai::faux::FauxResponseStep::Factory(
+        Arc::new(move |_, options, _, model| {
             captured.lock().unwrap().push((
                 model.id.clone(),
                 model.api.clone(),
@@ -1209,8 +1209,8 @@ fn a_mid_session_xai_logout_serves_the_api_key_shape_never_the_captured_token() 
                 "ok",
                 radiata_ai::faux::FauxAssistantMessageOptions::default(),
             ))
-        },
-    ))]);
+        }),
+    )]);
     let engine = live_auth_engine(dir.path(), None, "xai", "grok-test");
     let model = engine.resolve_model().expect("the custom model resolves");
     assert_eq!(
@@ -1295,8 +1295,8 @@ fn a_mid_session_xai_login_never_switches_a_create_config_key_session() {
             ..Default::default()
         });
     adapted_registration.set_repeat_last_response(true);
-    adapted_registration.set_responses(vec![radiata_ai::faux::FauxResponseStep::Factory(Arc::new(
-        move |_, options, _, model| {
+    adapted_registration.set_responses(vec![radiata_ai::faux::FauxResponseStep::Factory(
+        Arc::new(move |_, options, _, model| {
             captured.lock().unwrap().push((
                 model.id.clone(),
                 model.api.clone(),
@@ -1307,8 +1307,8 @@ fn a_mid_session_xai_login_never_switches_a_create_config_key_session() {
                 "ok",
                 radiata_ai::faux::FauxAssistantMessageOptions::default(),
             ))
-        },
-    ))]);
+        }),
+    )]);
     let engine = live_auth_engine(dir.path(), Some("sk-create-config"), "xai", "grok-test");
     let model = engine.resolve_model().expect("the custom model resolves");
     assert_eq!(model.api, "faux", "the session builds on the API-key shape");

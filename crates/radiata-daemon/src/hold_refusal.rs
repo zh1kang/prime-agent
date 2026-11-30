@@ -389,7 +389,7 @@ you started it — that daemon owns this live session; use `send` for headless d
                     "  (switch to the window or shell where that instance is running — its \
 daemon owns this session)"
                         .to_string(),
-                    );
+                );
             }
             lines.push(String::new());
             lines.extend(take_over_lines(hold, "prime-agent", holder_exe));

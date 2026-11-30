@@ -69,8 +69,10 @@ impl Worker {
             let mut trigger = trigger;
             loop {
                 let auth = radiata_core::auth::AuthStorage::create(&agent_dir);
-                let mut registry =
-                    radiata_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
+                let mut registry = radiata_core::models::ModelRegistry::create(
+                    auth,
+                    agent_dir.join("models.json"),
+                );
                 let available = registry
                     .refresh_available_models_with_trigger(trigger)
                     .await;

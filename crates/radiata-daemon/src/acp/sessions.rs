@@ -254,10 +254,11 @@ pub(super) fn history_updates(
     for message in messages {
         let events = match message["role"].as_str() {
             Some("user") => {
-                let text =
-                    serde_json::from_value::<radiata_types::ai::UserContent>(message["content"].clone())
-                        .map(|content| content.text())
-                        .unwrap_or_default();
+                let text = serde_json::from_value::<radiata_types::ai::UserContent>(
+                    message["content"].clone(),
+                )
+                .map(|content| content.text())
+                .unwrap_or_default();
                 if !text.is_empty() {
                     updates.push(AcpSessionUpdate::UserMessageChunk {
                         content: TextBlock::new(text),

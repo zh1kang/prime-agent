@@ -26,7 +26,10 @@ fn worker_with_journal() -> Arc<Worker> {
     worker
 }
 
-fn inbox_notice(class: &'static str, text: &str) -> radiata_core::session_engine::inbox::InboxNotice {
+fn inbox_notice(
+    class: &'static str,
+    text: &str,
+) -> radiata_core::session_engine::inbox::InboxNotice {
     radiata_core::session_engine::inbox::InboxNotice {
         class,
         sender: Some(format!("sender-{class}")),
@@ -66,9 +69,9 @@ fn routing_state() -> InboxRoutingState {
     let notify = Arc::new(Notify::new());
     (
         worker,
-        Arc::new(radiata_core::session_engine::inbox::SessionInbox::open(Some(
-            &session_dir,
-        ))),
+        Arc::new(radiata_core::session_engine::inbox::SessionInbox::open(
+            Some(&session_dir),
+        )),
         Arc::new(Mutex::new(Vec::new())),
         notify,
     )
@@ -161,7 +164,10 @@ async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
     );
     let (count, _, classes) = inbox.count();
     assert_eq!(count, 1);
-    assert_eq!(classes[radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE], 1);
+    assert_eq!(
+        classes[radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE],
+        1
+    );
     // The arrival is journal busy evidence.
     assert!(
         WorkerRecoveryJournal::read_interrupted(&worker.config.recovery_journal_path),
@@ -294,7 +300,10 @@ async fn the_reminder_repeats_while_the_inbox_stays_unread() {
         "an empty inbox never reminds"
     );
     inbox.push(
-        inbox_notice(radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE, "waiting"),
+        inbox_notice(
+            radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            "waiting",
+        ),
         1_000,
     );
     admit_inbox_reminder(
@@ -1593,7 +1602,10 @@ async fn a_reminder_row_moved_to_follow_up_still_coalesces() {
     let (worker, inbox, _arrivals, notify) = routing_state();
     worker.dispatch("clear_queue", &json!({})).await;
     inbox.push(
-        inbox_notice(radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE, "waiting"),
+        inbox_notice(
+            radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            "waiting",
+        ),
         1_000,
     );
     admit_inbox_reminder(
@@ -1664,7 +1676,10 @@ async fn the_disabled_interval_reminder_never_admits_but_keeps_polling() {
     );
     engine.set_inbox(std::sync::Arc::clone(&inbox));
     inbox.push(
-        inbox_notice(radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE, "waiting"),
+        inbox_notice(
+            radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            "waiting",
+        ),
         1_000,
     );
     crate::agent_inbox::spawn_inbox_reminder(
@@ -1723,7 +1738,10 @@ async fn the_disabled_inbox_never_admits_a_reminder() {
     );
     engine.set_inbox(std::sync::Arc::clone(&inbox));
     inbox.push(
-        inbox_notice(radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE, "waiting"),
+        inbox_notice(
+            radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            "waiting",
+        ),
         1_000,
     );
     crate::agent_inbox::spawn_inbox_reminder(
@@ -1778,7 +1796,10 @@ async fn a_closed_session_keeps_the_reminder_polling_for_the_next_session() {
     );
     engine.set_inbox(std::sync::Arc::clone(&inbox));
     inbox.push(
-        inbox_notice(radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE, "waiting"),
+        inbox_notice(
+            radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            "waiting",
+        ),
         1_000,
     );
     crate::agent_inbox::spawn_inbox_reminder(
@@ -1840,7 +1861,10 @@ async fn an_interval_flip_to_zero_during_the_wait_never_admits() {
     );
     engine.set_inbox(std::sync::Arc::clone(&inbox));
     inbox.push(
-        inbox_notice(radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE, "waiting"),
+        inbox_notice(
+            radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            "waiting",
+        ),
         1_000,
     );
     crate::agent_inbox::spawn_inbox_reminder(
@@ -1942,7 +1966,9 @@ fn faux_worker_with_inbox() -> (Arc<Worker>, Arc<SessionInbox>, std::path::PathB
 
 /// The wrapped wire row of one child-status notice (the daemon's
 /// reserved-kind delivery form).
-fn child_notice_wire(message: radiata_types::session::CustomMessage) -> (String, serde_json::Value) {
+fn child_notice_wire(
+    message: radiata_types::session::CustomMessage,
+) -> (String, serde_json::Value) {
     let text = message.content.text();
     let wire = serde_json::to_value(radiata_types::session::AgentMessage::Custom(message)).unwrap();
     (text, wire)
@@ -2384,7 +2410,10 @@ async fn a_follow_up_arrival_keeps_a_queued_steering_notice() {
         &notify,
         &inbox,
         &arrivals,
-        inbox_notice(radiata_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE, "second"),
+        inbox_notice(
+            radiata_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            "second",
+        ),
         Lane::FollowUp,
         || false,
         None,
@@ -2725,7 +2754,10 @@ async fn a_drained_live_batch_drops_its_row_without_rebuilding() {
         &notify,
         &inbox,
         &arrivals,
-        inbox_notice(radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE, "covered"),
+        inbox_notice(
+            radiata_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+            "covered",
+        ),
         Lane::Steering,
         || false,
         None,

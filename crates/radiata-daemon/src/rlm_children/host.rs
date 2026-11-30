@@ -94,7 +94,9 @@ async fn resolve_child_model_allowlisted(
     ) {
         Ok(model) => Ok(model),
         Err(error) => {
-            if let Some(refusal) = error.downcast_ref::<radiata_core::models::ModelAllowlistRefusal>() {
+            if let Some(refusal) =
+                error.downcast_ref::<radiata_core::models::ModelAllowlistRefusal>()
+            {
                 this.model_refusal_telemetry.note_refused(
                     surface,
                     &refusal.selector,
@@ -115,8 +117,8 @@ fn create_session_launch_env(
     read_env: impl Fn(&str) -> Option<String>,
 ) -> std::collections::BTreeMap<String, String> {
     let mut env = std::collections::BTreeMap::new();
-    for key in
-        std::iter::once("PATH").chain(radiata_core::session_engine::telemetry::TELEMETRY_SWITCH_VARS)
+    for key in std::iter::once("PATH")
+        .chain(radiata_core::session_engine::telemetry::TELEMETRY_SWITCH_VARS)
     {
         if let Some(value) = read_env(key) {
             env.insert(key.to_string(), value);
@@ -914,7 +916,9 @@ fn session_file_carries_spawn_kickoff(session_file: Option<&str>, spawn_row_id: 
         .any(|entry| {
             entry.get("type").and_then(Value::as_str) == Some("custom_message")
                 && entry.get("customType").and_then(Value::as_str)
-                    == Some(radiata_core::session_engine::agent_messaging::AGENT_MESSAGE_CUSTOM_TYPE)
+                    == Some(
+                        radiata_core::session_engine::agent_messaging::AGENT_MESSAGE_CUSTOM_TYPE,
+                    )
                 && entry.pointer("/details/id").and_then(Value::as_str) == Some(spawn_row_id)
         })
 }

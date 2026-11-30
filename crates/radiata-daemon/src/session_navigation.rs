@@ -988,8 +988,10 @@ mod trace_replacement_tests {
         std::fs::write(&blocked, "synthetic blocker").unwrap();
         let old_path = blocked.join("old.jsonl");
         let agent_dir = dir.path().join("agent");
-        let (_, consent) =
-            radiata_core::agent_traces::ContinuousTraceUpload::load_settings(dir.path(), &agent_dir);
+        let (_, consent) = radiata_core::agent_traces::ContinuousTraceUpload::load_settings(
+            dir.path(),
+            &agent_dir,
+        );
         let controller = radiata_core::agent_traces::ContinuousTraceUpload::install(
             dir.path(),
             &agent_dir,

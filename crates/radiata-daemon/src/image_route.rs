@@ -43,8 +43,10 @@ impl AgentSessionEngine {
         let image_model_reference = settings.get_image_model();
         let block_images = settings.get_block_images();
         let auth = radiata_core::auth::AuthStorage::create(&self.config.agent_dir);
-        let mut registry =
-            radiata_core::models::ModelRegistry::create(auth, self.config.agent_dir.join("models.json"));
+        let mut registry = radiata_core::models::ModelRegistry::create(
+            auth,
+            self.config.agent_dir.join("models.json"),
+        );
         let available: Vec<radiata_types::ai::Model> =
             registry.get_available().into_iter().cloned().collect();
         // Route acceptance uses the same resolved-auth result the arm
@@ -167,7 +169,10 @@ impl AgentSessionEngine {
     /// The route lock is held through the slot write: the capture and
     /// its install are one critical section, never overtaken by an older
     /// clone of this route installing itself after the capture.
-    pub(crate) fn apply_armed_image_route(&self, agent: &std::sync::Arc<radiata_agent::agent::Agent>) {
+    pub(crate) fn apply_armed_image_route(
+        &self,
+        agent: &std::sync::Arc<radiata_agent::agent::Agent>,
+    ) {
         // The lock spans the session-target capture AND the route
         // install, fencing them against the clear's take-and-restore:
         // both run under the same lock, so whichever runs last leaves
@@ -439,8 +444,8 @@ mod tests {
     /// next dispatch re-evaluates the routing).
     #[test]
     fn image_turn_serves_on_the_image_model_and_restores() {
-        let registration =
-            radiata_ai::faux::register_faux_provider(radiata_ai::faux::RegisterFauxProviderOptions {
+        let registration = radiata_ai::faux::register_faux_provider(
+            radiata_ai::faux::RegisterFauxProviderOptions {
                 provider: Some("battery".to_string()),
                 models: Some(vec![
                     radiata_ai::faux::FauxModelDefinition {
@@ -466,7 +471,8 @@ mod tests {
                     },
                 ]),
                 ..Default::default()
-            });
+            },
+        );
         registration.set_responses(vec![radiata_ai::faux::FauxResponseStep::Message(
             radiata_ai::faux::faux_assistant_text_message(
                 "vision reply",
@@ -520,8 +526,8 @@ mod tests {
 
     #[test]
     fn image_turn_without_image_model_fails_with_the_refusal() {
-        let registration =
-            radiata_ai::faux::register_faux_provider(radiata_ai::faux::RegisterFauxProviderOptions {
+        let registration = radiata_ai::faux::register_faux_provider(
+            radiata_ai::faux::RegisterFauxProviderOptions {
                 provider: Some("battery".to_string()),
                 models: Some(vec![radiata_ai::faux::FauxModelDefinition {
                     id: "mock-1".to_string(),
@@ -533,7 +539,8 @@ mod tests {
                     max_tokens: Some(4096),
                 }]),
                 ..Default::default()
-            });
+            },
+        );
         registration.set_responses(vec![radiata_ai::faux::FauxResponseStep::Message(
             radiata_ai::faux::faux_assistant_text_message(
                 "should not run",

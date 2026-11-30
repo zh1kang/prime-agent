@@ -37,7 +37,8 @@ fn internal_error(id: &Value, details: &str) -> Value {
 /// balance, or a lost supervisor link must not be marked retryable. The
 /// flag is advisory: the host's own retry policy decides.
 fn turn_failure_error(id: &Value, failure: &str, details: &str) -> Value {
-    let classification = radiata_core::session_engine::error_classify::classify_error_message(failure);
+    let classification =
+        radiata_core::session_engine::error_classify::classify_error_message(failure);
     let context_overflow = radiata_ai::utils::overflow::error_message_has_overflow(failure);
     let kind = if context_overflow {
         "context_limit"

@@ -33,7 +33,9 @@ async fn engine_handle(
         max_tokens: 100,
         max_tokens_explicit: false,
     };
-    let provider = Arc::new(radiata_agent::scripted::ScriptedProvider::new(model.clone()));
+    let provider = Arc::new(radiata_agent::scripted::ScriptedProvider::new(
+        model.clone(),
+    ));
     let engine = create_session(SessionEngineConfig {
         cwd: cwd.to_path_buf(),
         agent_dir: agent_dir.to_path_buf(),

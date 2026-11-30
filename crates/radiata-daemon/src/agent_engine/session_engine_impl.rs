@@ -177,8 +177,9 @@ impl SessionEngine for AgentSessionEngine {
         &self,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Option<radiata_core::autonomous::AgentAutonomousStatus>>
-                + Send
+            dyn std::future::Future<
+                    Output = Option<radiata_core::autonomous::AgentAutonomousStatus>,
+                > + Send
                 + '_,
         >,
     > {
@@ -927,13 +928,16 @@ impl SessionEngine for AgentSessionEngine {
                 .session_file
                 .as_deref()
                 .map(std::path::Path::new)
-                .and_then(radiata_core::session_engine::harness_digest::session_artifact_dir_for_log);
+                .and_then(
+                    radiata_core::session_engine::harness_digest::session_artifact_dir_for_log,
+                );
             radiata_core::session_engine::semantic_edges::SemanticEdgeIdentity {
                 session_id,
-                ledger_path: radiata_core::session_engine::semantic_edges::semantic_edge_ledger_path(
-                    rlm_session_dir,
-                    artifact_dir.as_deref(),
-                ),
+                ledger_path:
+                    radiata_core::session_engine::semantic_edges::semantic_edge_ledger_path(
+                        rlm_session_dir,
+                        artifact_dir.as_deref(),
+                    ),
                 parent_session_id: identity
                     .semantic_spawn
                     .as_ref()
@@ -1030,7 +1034,8 @@ impl SessionEngine for AgentSessionEngine {
         };
         let question = request.question.clone();
         let previous_turns = request.previous_turns;
-        let retry_policy = radiata_core::session_engine::provider_retry::DEFAULT_PROVIDER_RETRY_POLICY;
+        let retry_policy =
+            radiata_core::session_engine::provider_retry::DEFAULT_PROVIDER_RETRY_POLICY;
         // TS `unwrapSemanticEdgeStreamFn`: the side call runs on the
         // session's pre-semantic stream fn, so it carries no request id
         // and the ledger records nothing. The engine build always wires
@@ -1048,17 +1053,17 @@ impl SessionEngine for AgentSessionEngine {
                 error: "Select a model before asking a side question".to_string(),
             };
         };
-        let result =
-            self.runtime
-                .block_on(radiata_core::session_engine::side_question::run_side_question(
-                    &agent,
-                    side_stream_fn,
-                    &question,
-                    &previous_turns,
-                    &retry_policy,
-                    signal,
-                    sink,
-                ));
+        let result = self.runtime.block_on(
+            radiata_core::session_engine::side_question::run_side_question(
+                &agent,
+                side_stream_fn,
+                &question,
+                &previous_turns,
+                &retry_policy,
+                signal,
+                sink,
+            ),
+        );
         // The answer never enters the history, but the run's model calls bill the session.
         self.runtime
             .block_on(built.session.record_model_usage(result.usage.clone()));
@@ -1414,7 +1419,8 @@ impl SessionEngine for AgentSessionEngine {
                 // default at this parse, so the accepted row below can BE
                 // the parsed row: the frames and the model context carry
                 // one normalized representation.
-                match serde_json::from_value::<radiata_types::session::AgentMessage>(custom.clone()) {
+                match serde_json::from_value::<radiata_types::session::AgentMessage>(custom.clone())
+                {
                     Ok(radiata_types::session::AgentMessage::Custom(parsed)) => Some(parsed),
                     Ok(_) => {
                         emit(EngineEvent::Done(Err(

@@ -34,7 +34,8 @@ impl AgentSessionEngine {
             }
         };
         if let Some(warning) = self.unshown_model_resolution_warning() {
-            let row = radiata_core::session_engine::model_resolution_notice::notice_message(&warning);
+            let row =
+                radiata_core::session_engine::model_resolution_notice::notice_message(&warning);
             if !emit(EngineEvent::CustomMessage(
                 crate::session_commands::custom_message_value(&row),
             )) {
@@ -555,8 +556,10 @@ impl AgentSessionEngine {
                         // Clamp the level to the switched-to model (TS
                         // `clampThinkingLevel`); the primary restores with
                         // the primary.
-                        let clamped =
-                            radiata_ai::models::clamp_thinking_level(&next, self.effective_thinking());
+                        let clamped = radiata_ai::models::clamp_thinking_level(
+                            &next,
+                            self.effective_thinking(),
+                        );
                         // The stream's provider target follows the switch (the same slot
                         // `set_model` swaps).
                         {

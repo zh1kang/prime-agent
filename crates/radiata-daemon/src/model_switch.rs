@@ -147,7 +147,8 @@ impl Worker {
             // TS `session.setModel` persists the default provider/model so
             // the next session starts on the switched model.
             if !session_only {
-                let mut settings = radiata_core::settings::SettingsManager::create(&cwd, &agent_dir);
+                let mut settings =
+                    radiata_core::settings::SettingsManager::create(&cwd, &agent_dir);
                 let _ = settings.set_default_model_and_provider(&provider, &model_id);
             }
             Some(())
@@ -243,7 +244,8 @@ impl Worker {
             if !session_only && (reasoning || effective != "off") {
                 let effective_level = radiata_ai::models::thinking_level_from_str(&effective)
                     .expect("the engine reports a valid wire level");
-                let mut settings = radiata_core::settings::SettingsManager::create(&cwd, &agent_dir);
+                let mut settings =
+                    radiata_core::settings::SettingsManager::create(&cwd, &agent_dir);
                 let _ = settings.set_default_thinking_level(
                     radiata_core::settings::ThinkingLevelSetting::from_model_level(effective_level),
                 );
@@ -595,7 +597,8 @@ mod tests {
             auth.mark_auth_stale("anthropic"),
             "the stored credential marks stale"
         );
-        let registry = radiata_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
+        let registry =
+            radiata_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
         let (provider, model_id) = first_built_in_anthropic_model();
         let model = registry
             .resolve_set_model_selection(&provider, &model_id)

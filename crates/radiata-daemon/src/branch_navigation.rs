@@ -647,8 +647,10 @@ mod trace_fork_tests {
         let mut settings = radiata_core::settings::SettingsManager::create(dir.path(), &agent_dir);
         settings.set_agent_traces_enabled(true).unwrap();
         let old_path = session_dir.join("old.jsonl");
-        let (_, consent) =
-            radiata_core::agent_traces::ContinuousTraceUpload::load_settings(dir.path(), &agent_dir);
+        let (_, consent) = radiata_core::agent_traces::ContinuousTraceUpload::load_settings(
+            dir.path(),
+            &agent_dir,
+        );
         let controller = radiata_core::agent_traces::ContinuousTraceUpload::install(
             dir.path(),
             &agent_dir,
@@ -670,8 +672,10 @@ mod trace_fork_tests {
         );
         // A spare registry slot admits the fork's distinct controller at prepare
         // time; publication must keep it attached for later writes.
-        let (_, fork_consent) =
-            radiata_core::agent_traces::ContinuousTraceUpload::load_settings(dir.path(), &agent_dir);
+        let (_, fork_consent) = radiata_core::agent_traces::ContinuousTraceUpload::load_settings(
+            dir.path(),
+            &agent_dir,
+        );
         let prepared = radiata_core::agent_traces::ContinuousTraceUpload::install(
             dir.path(),
             &agent_dir,
@@ -714,8 +718,10 @@ mod trace_fork_tests {
         let mut settings = radiata_core::settings::SettingsManager::create(dir.path(), &agent_dir);
         settings.set_agent_traces_enabled(true).unwrap();
         let old_path = session_dir.join("old.jsonl");
-        let (_, consent) =
-            radiata_core::agent_traces::ContinuousTraceUpload::load_settings(dir.path(), &agent_dir);
+        let (_, consent) = radiata_core::agent_traces::ContinuousTraceUpload::load_settings(
+            dir.path(),
+            &agent_dir,
+        );
         let controller = radiata_core::agent_traces::ContinuousTraceUpload::install(
             dir.path(),
             &agent_dir,

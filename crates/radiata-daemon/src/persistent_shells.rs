@@ -139,6 +139,79 @@ pub(crate) fn shell_rows(agent_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Whether a persistent shell assigned to `session_id` still runs.
+pub(crate) fn session_has_live_shell(agent_dir: &Path, session_id: &str) -> bool {
+    registered_shells(agent_dir)
+        .iter()
+        .any(|shell| shell.session_id == session_id && runs_as_registered(shell))
+}
+
+/// One persistent shell that has exited and recorded an exit code. The
+/// turn runner admits it as a bash-completion wake when the kernel did not.
+pub(crate) struct FinishedPersistentShell {
+    pub id: String,
+    pub pid: u32,
+    pub command: String,
+    pub exit_code: i64,
+}
+
+/// Finished shells assigned to `session_id`. A still-running or unverified
+/// group is not finished work.
+pub(crate) fn finished_persistent_shells(
+    agent_dir: &Path,
+    session_id: &str,
+) -> Vec<FinishedPersistentShell> {
+    shell_rows(agent_dir)
+        .into_iter()
+        .filter_map(|row| {
+            if row.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+                return None;
+            }
+            if row.get("status").and_then(Value::as_str) != Some("finished") {
+                return None;
+            }
+            let id = row.get("id")?.as_str()?;
+            if shell_file(agent_dir, id, "woke").is_file() {
+                return None;
+            }
+            Some(FinishedPersistentShell {
+                id: id.to_string(),
+                pid: u32::try_from(row.get("pid")?.as_u64()?).ok()?,
+                command: row.get("command")?.as_str()?.to_string(),
+                exit_code: row.get("exitCode")?.as_i64()?,
+            })
+        })
+        .collect()
+}
+
+/// Record that this exit already woke the session. A later daemon reads the
+/// marker and does not admit the same exit again.
+pub(crate) fn mark_shell_wake(agent_dir: &Path, id: &str, pid: u32, command: &str) {
+    let body = json!({"pid": pid, "command": command}).to_string();
+    let _ = std::fs::write(shell_file(agent_dir, id, "woke"), body);
+}
+
+/// Wake keys already delivered, including after the shell record is gone.
+pub(crate) fn delivered_shell_wakes(agent_dir: &Path) -> Vec<(u32, String)> {
+    let Ok(entries) = std::fs::read_dir(agent_dir.join(HOME_DIR)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("woke") {
+                return None;
+            }
+            let text = std::fs::read_to_string(&path).ok()?;
+            let value: Value = serde_json::from_str(&text).ok()?;
+            let pid = u32::try_from(value.get("pid")?.as_u64()?).ok()?;
+            let command = value.get("command")?.as_str()?.to_string();
+            Some((pid, command))
+        })
+        .collect()
+}
+
 /// The newest `lines` lines of the shell's output (read from its last
 /// [`TAIL_BYTES`]); `None` for an unknown shell. The kernel creates the `.out`
 /// before it writes the record, so a failed read is an error, never an empty tail.
@@ -316,6 +389,18 @@ mod tests {
             .spawn()
             .unwrap();
         (leader, member, id)
+    }
+
+    #[test]
+    fn a_running_shell_is_live_only_for_its_own_session() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!session_has_live_shell(root.path(), "s1"));
+        let mut sleeper = registered_sleeper(root.path(), "s1", None);
+        assert!(session_has_live_shell(root.path(), "s1"));
+        assert!(!session_has_live_shell(root.path(), "s2"));
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert!(!session_has_live_shell(root.path(), "s1"));
     }
 
     #[test]
@@ -500,6 +585,21 @@ mod tests {
             output_tail(root.path(), &finished, 2),
             Ok(Some("two\nthree".to_string()))
         );
+        let finished_shells = finished_persistent_shells(root.path(), "gone");
+        assert_eq!(finished_shells.len(), 1);
+        assert_eq!(finished_shells[0].id, finished);
+        assert_eq!(finished_shells[0].exit_code, 3);
+        mark_shell_wake(
+            root.path(),
+            &finished,
+            finished_shells[0].pid,
+            &finished_shells[0].command,
+        );
+        assert!(finished_persistent_shells(root.path(), "gone").is_empty());
+        let wakes = delivered_shell_wakes(root.path());
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].1, finished_shells[0].command);
+        assert!(finished_persistent_shells(root.path(), "s1").is_empty());
         assert_eq!(output_tail(root.path(), "unknown", 2), Ok(None));
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();

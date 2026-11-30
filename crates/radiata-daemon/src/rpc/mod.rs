@@ -155,8 +155,10 @@ pub async fn run_rpc_mode(options: RpcOptions) -> anyhow::Result<i32> {
     // the whole awaited refresh chain; this spawn warms the caches early.
     tokio::spawn(async move {
         let auth = radiata_core::auth::AuthStorage::create(&options.agent_dir);
-        let mut registry =
-            radiata_core::models::ModelRegistry::create(auth, options.agent_dir.join("models.json"));
+        let mut registry = radiata_core::models::ModelRegistry::create(
+            auth,
+            options.agent_dir.join("models.json"),
+        );
         let _ = registry.refresh_available_models().await;
     });
     spawn_signal_handlers(&session, writer.clone());

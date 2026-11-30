@@ -351,9 +351,10 @@ mod tests {
         // The local half: the session's own artifact store, the one the
         // conversation log implies.
         let committed = run_refinement(&engine, "Record the local seam", false);
-        let local_store =
-            radiata_core::session_engine::harness_digest::local_harness_dir_for_log(&conversation_log)
-                .expect("the conversation log implies the artifact store");
+        let local_store = radiata_core::session_engine::harness_digest::local_harness_dir_for_log(
+            &conversation_log,
+        )
+        .expect("the conversation log implies the artifact store");
         assert_eq!(
             std::path::Path::new(&committed.result.harness_state_path),
             radiata_core::refinement::get_harness_state_path(&local_store),
@@ -364,7 +365,8 @@ mod tests {
             radiata_core::refinement::HarnessScope::Local,
         );
         assert!(
-            local_state.entries[&radiata_core::refinement::RefinementKind::Memory].contains_key("l1"),
+            local_state.entries[&radiata_core::refinement::RefinementKind::Memory]
+                .contains_key("l1"),
             "the local edit lands in the session's own harness store"
         );
         // The global half: the agent dir's harness store, the one the
@@ -377,7 +379,8 @@ mod tests {
             radiata_core::refinement::HarnessScope::Global,
         );
         assert!(
-            global_state.entries[&radiata_core::refinement::RefinementKind::Memory].contains_key("g1"),
+            global_state.entries[&radiata_core::refinement::RefinementKind::Memory]
+                .contains_key("g1"),
             "the global edit lands in the agent dir's harness store"
         );
         assert_eq!(

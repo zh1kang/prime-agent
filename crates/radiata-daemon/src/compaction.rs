@@ -235,13 +235,16 @@ impl CompactionManager {
                 .map(|entry| entry.id.clone())
                 .unwrap_or_default()
         } else {
-            let keep_recent = radiata_core::settings::SettingsManager::create(&cwd, &self.agent_dir)
-                .settings()
-                .compaction
-                .clone()
-                .unwrap_or_default()
-                .keep_recent_tokens
-                .unwrap_or(radiata_core::session_engine::compaction::DEFAULT_KEEP_RECENT_TOKENS);
+            let keep_recent =
+                radiata_core::settings::SettingsManager::create(&cwd, &self.agent_dir)
+                    .settings()
+                    .compaction
+                    .clone()
+                    .unwrap_or_default()
+                    .keep_recent_tokens
+                    .unwrap_or(
+                        radiata_core::session_engine::compaction::DEFAULT_KEEP_RECENT_TOKENS,
+                    );
             store
                 .durable_first_kept_entry_id(keep_recent)
                 .unwrap_or(first_kept_entry_id)

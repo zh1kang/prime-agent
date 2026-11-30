@@ -271,8 +271,9 @@ impl Worker {
             });
             (restored, core.cwd.clone())
         };
-        let default_tier = radiata_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir)
-            .get_default_service_tier();
+        let default_tier =
+            radiata_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir)
+                .get_default_service_tier();
         {
             let mut core = self.core.lock().unwrap();
             core.service_tier = restored.unwrap_or(Some(default_tier));
@@ -456,7 +457,8 @@ impl Worker {
                 radiata_core::settings::TransportSetting::WebSocket
             }
         };
-        let mut settings = radiata_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
+        let mut settings =
+            radiata_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
         if let Err(error) = settings.set_transport(setting) {
             return response_failure(None, "set_transport", &error.to_string(), None);
         }
@@ -500,7 +502,8 @@ impl Worker {
         let core = self.core.lock().unwrap();
         let cwd = core.cwd.clone();
         drop(core);
-        let mut settings = radiata_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
+        let mut settings =
+            radiata_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
         let persisted = if command == "set_steering_mode" {
             settings.set_steering_mode(setting)
         } else {
@@ -535,7 +538,8 @@ impl Worker {
         let core = self.core.lock().unwrap();
         let cwd = core.cwd.clone();
         drop(core);
-        let mut settings = radiata_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
+        let mut settings =
+            radiata_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
         if let Err(error) = settings.set_retry_enabled(enabled) {
             return response_failure(None, "set_auto_retry", &error.to_string(), None);
         }
@@ -554,7 +558,8 @@ impl Worker {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let cwd = self.core.lock().unwrap().cwd.clone();
-        let mut settings = radiata_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
+        let mut settings =
+            radiata_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
         if let Err(error) = settings.set_compaction_enabled(enabled) {
             return response_failure(None, "set_auto_compaction", &error.to_string(), None);
         }

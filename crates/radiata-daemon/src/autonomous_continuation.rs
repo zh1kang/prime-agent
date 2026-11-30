@@ -60,7 +60,10 @@ impl AgentSessionEngine {
                 }
                 Ok(engine.autonomous_continuation_rows(&context.message).await)
             })
-                as radiata_agent::BoxFut<'static, anyhow::Result<Vec<radiata_agent::types::AgentMessage>>>
+                as radiata_agent::BoxFut<
+                    'static,
+                    anyhow::Result<Vec<radiata_agent::types::AgentMessage>>,
+                >
         })));
     }
 
@@ -274,9 +277,9 @@ impl AgentSessionEngine {
             .iter()
             .rev()
             .find_map(|message| match message {
-                radiata_agent::types::AgentMessage::Standard(radiata_agent::types::Message::Assistant(
-                    assistant,
-                )) => Some(assistant.clone()),
+                radiata_agent::types::AgentMessage::Standard(
+                    radiata_agent::types::Message::Assistant(assistant),
+                ) => Some(assistant.clone()),
                 _ => None,
             })
     }

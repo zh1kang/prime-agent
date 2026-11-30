@@ -222,7 +222,8 @@ async fn stop_target_within(
                 target,
                 |signal| {
                     if identity_current(target) {
-                        let _ = radiata_core::platform::process::kill_pid(target.pid as i32, signal);
+                        let _ =
+                            radiata_core::platform::process::kill_pid(target.pid as i32, signal);
                     }
                     true
                 },
@@ -262,7 +263,8 @@ async fn escalate(
         if await_gone(target, term_grace).await {
             return ReapOutcome::Term;
         }
-        if signal(radiata_core::platform::process::Signal::Kill) && await_gone(target, kill_verify).await
+        if signal(radiata_core::platform::process::Signal::Kill)
+            && await_gone(target, kill_verify).await
         {
             return ReapOutcome::Kill;
         }

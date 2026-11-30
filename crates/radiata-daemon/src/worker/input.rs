@@ -302,7 +302,8 @@ impl Worker {
         if !crate::agent_inbox::inbox_enabled(&engine.cwd(), &self.config.agent_dir) {
             return false;
         }
-        let Some(fields) = radiata_core::session_engine::inbox::child_status_notice_fields(row) else {
+        let Some(fields) = radiata_core::session_engine::inbox::child_status_notice_fields(row)
+        else {
             return false;
         };
         let Some(inbox) = engine.inbox() else {
@@ -396,13 +397,14 @@ impl Worker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             sender_is_child_of(&sender, &core).then_some(AgentFamilyRelationship::Child)
         };
-        let prompt = radiata_core::session_engine::agent_messaging::create_agent_session_message_prompt(
-            &AgentMessagePromptPayload {
-                message: message.to_string(),
-                sender_name: sender_name.clone(),
-                from_relationship,
-            },
-        );
+        let prompt =
+            radiata_core::session_engine::agent_messaging::create_agent_session_message_prompt(
+                &AgentMessagePromptPayload {
+                    message: message.to_string(),
+                    sender_name: sender_name.clone(),
+                    from_relationship,
+                },
+            );
         let lane = if payload.get("deliveryMode").and_then(Value::as_str) == Some("follow_up") {
             Lane::FollowUp
         } else {
@@ -448,7 +450,8 @@ impl Worker {
             let (id, target) = {
                 let (core, inputs) = self.summary_inputs();
                 let id =
-                    radiata_core::session_engine::agent_messaging::create_agent_session_message_id();
+                    radiata_core::session_engine::agent_messaging::create_agent_session_message_id(
+                    );
                 let summary = self.summary_locked(&core, inputs);
                 // The receiving session's endpoint for the receipt's `target`.
                 let mut target = json!({
@@ -519,7 +522,8 @@ impl Worker {
                 drop(core);
                 return response_failure(None, "worker_deliver_message", &error.to_string(), None);
             }
-            let id = radiata_core::session_engine::agent_messaging::create_agent_session_message_id();
+            let id =
+                radiata_core::session_engine::agent_messaging::create_agent_session_message_id();
             let queued = core.busy;
             let summary = self.summary_locked(&core, inputs);
             // The receiving session's endpoint: the receipt's `target`

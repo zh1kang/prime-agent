@@ -52,7 +52,10 @@ impl AgentSessionEngine {
     /// # Panics
     ///
     /// Panics when the read-hook slot lock is poisoned.
-    pub(crate) fn set_inbox_read_hook(&self, hook: radiata_core::session_engine::inbox::InboxReadHook) {
+    pub(crate) fn set_inbox_read_hook(
+        &self,
+        hook: radiata_core::session_engine::inbox::InboxReadHook,
+    ) {
         *self
             .inbox_read_hook
             .lock()
@@ -64,7 +67,9 @@ impl AgentSessionEngine {
     /// # Panics
     ///
     /// Panics when the read-hook slot lock is poisoned.
-    pub(crate) fn inbox_read_hook(&self) -> Option<radiata_core::session_engine::inbox::InboxReadHook> {
+    pub(crate) fn inbox_read_hook(
+        &self,
+    ) -> Option<radiata_core::session_engine::inbox::InboxReadHook> {
         self.inbox_read_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

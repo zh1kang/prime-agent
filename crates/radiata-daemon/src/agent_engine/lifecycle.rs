@@ -76,7 +76,8 @@ impl AgentSessionEngine {
             // The live cwd slot, not the construction-time cwd: the rebind must reach the MCP
             // settings discovery.
             let mcp_cwd = mcp_cwd.read().expect("engine cwd lock").clone();
-            let settings = radiata_core::settings::SettingsManager::create(&mcp_cwd, &mcp_agent_dir);
+            let settings =
+                radiata_core::settings::SettingsManager::create(&mcp_cwd, &mcp_agent_dir);
             Some(
                 settings
                     .global_settings()
@@ -104,8 +105,10 @@ impl AgentSessionEngine {
             get_catalog_sources: Some(Box::new(move || {
                 // Declared local service-catalog sources, re-read per resolve.
                 let catalog_cwd = catalog_cwd.read().expect("engine cwd lock").clone();
-                let settings =
-                    radiata_core::settings::SettingsManager::create(&catalog_cwd, &catalog_agent_dir);
+                let settings = radiata_core::settings::SettingsManager::create(
+                    &catalog_cwd,
+                    &catalog_agent_dir,
+                );
                 settings
                     .global_settings()
                     .mcp_catalog_sources
@@ -333,11 +336,15 @@ impl AgentSessionEngine {
                     .map(|_| ())
                     .and_then(|()| session.flush_now());
                 if let Err(persist_error) = appended {
-                    eprintln!("radiata-daemon: stale goal terminal persist failed: {persist_error:#}");
+                    eprintln!(
+                        "radiata-daemon: stale goal terminal persist failed: {persist_error:#}"
+                    );
                 }
             }
             Err(serialize_error) => {
-                eprintln!("radiata-daemon: stale goal terminal serialize failed: {serialize_error:#}");
+                eprintln!(
+                    "radiata-daemon: stale goal terminal serialize failed: {serialize_error:#}"
+                );
             }
         }
     }
@@ -596,7 +603,9 @@ impl AgentSessionEngine {
                 .shared_persistence()
                 .lock()
                 .await
-                .set_append_ownership(radiata_core::session::window::AppendOwnership::SessionLeaseHeld);
+                .set_append_ownership(
+                    radiata_core::session::window::AppendOwnership::SessionLeaseHeld,
+                );
             self.flush_pending_stale_goal_terminal().await;
         } else if let Some(entries) = shared_branch.take().filter(|entries| !entries.is_empty()) {
             built.session.rebuild_branch_context(entries).await?;
@@ -777,12 +786,10 @@ impl AgentSessionEngine {
         entry: Option<u64>,
         instance: Option<u64>,
     ) -> anyhow::Result<Value> {
-        let engine = self
-            .session
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!(radiata_types::daemon::KERNEL_NOT_RUNNING_MESSAGE))?;
+        let engine =
+            self.session.lock().await.clone().ok_or_else(|| {
+                anyhow::anyhow!(radiata_types::daemon::KERNEL_NOT_RUNNING_MESSAGE)
+            })?;
         engine
             .factory_activity(action, run_id, spec_id, timeout_ms, entry, instance)
             .await
@@ -858,12 +865,10 @@ impl AgentSessionEngine {
     > {
         let model = self.resolve_model()?;
         self.ensure_core_session_async(&model).await?;
-        let engine = self
-            .session
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!(radiata_types::daemon::KERNEL_NOT_RUNNING_MESSAGE))?;
+        let engine =
+            self.session.lock().await.clone().ok_or_else(|| {
+                anyhow::anyhow!(radiata_types::daemon::KERNEL_NOT_RUNNING_MESSAGE)
+            })?;
         let provisioner = engine
             .kernel_provisioner_weak()
             .upgrade()
@@ -884,7 +889,10 @@ impl AgentSessionEngine {
         }
         Ok(tokio::spawn(async move {
             let result = manager
-                .execute(&cell, radiata_core::kernel::shared::ExecuteOptions::default())
+                .execute(
+                    &cell,
+                    radiata_core::kernel::shared::ExecuteOptions::default(),
+                )
                 .await;
             cells.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             result
@@ -991,12 +999,14 @@ impl AgentSessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()?;
         let header = radiata_core::session::manager::read_session_header(&file)?;
-        Some(radiata_core::session_engine::runtime_wiring::KernelCronBinding {
-            active_session_id,
-            session_id: header.id,
-            session_file: file.display().to_string(),
-            cwd: self.cwd().display().to_string(),
-        })
+        Some(
+            radiata_core::session_engine::runtime_wiring::KernelCronBinding {
+                active_session_id,
+                session_id: header.id,
+                session_file: file.display().to_string(),
+                cwd: self.cwd().display().to_string(),
+            },
+        )
     }
 
     async fn build_session(&self, model: &Model) -> anyhow::Result<CoreSessionEngine> {

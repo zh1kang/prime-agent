@@ -57,6 +57,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         running_admission_ids: std::collections::HashSet::new(),
         tool_use_count: 0,
         streaming_message: None,
+        admitted_bash_wakes: std::collections::HashSet::new(),
     }));
     TurnRunner {
         core,

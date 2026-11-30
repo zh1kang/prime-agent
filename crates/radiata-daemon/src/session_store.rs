@@ -225,7 +225,8 @@ pub struct SessionFile {
     /// by [`Self::set_leaf`], `None` while stale (the next read recounts).
     branch_roles: Option<HashMap<String, usize>>,
     pub(crate) window: Option<SessionWindow>,
-    pub(crate) trace_upload: Option<std::sync::Arc<radiata_core::agent_traces::ContinuousTraceUpload>>,
+    pub(crate) trace_upload:
+        Option<std::sync::Arc<radiata_core::agent_traces::ContinuousTraceUpload>>,
     pub(crate) lease: Option<std::sync::Arc<crate::lease::SessionLease>>,
     child_usage_recovery: child_usage::ChildUsageRecovery,
     /// Rows the full reader skipped as unparsable (the TS loader's
@@ -248,7 +249,9 @@ pub struct SessionFile {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct BilledRowSinkSlot(pub(crate) Option<radiata_core::session::billed_row::BilledRowSink>);
+pub(crate) struct BilledRowSinkSlot(
+    pub(crate) Option<radiata_core::session::billed_row::BilledRowSink>,
+);
 
 impl std::fmt::Debug for BilledRowSinkSlot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

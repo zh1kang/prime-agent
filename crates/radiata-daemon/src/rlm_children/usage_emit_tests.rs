@@ -1111,7 +1111,10 @@ async fn close_preserves_final_usage_across_a_transient_child_file_read_failure(
                 .collect::<Vec<_>>(),
             vec![(
                 "sub-transient-read".into(),
-                vec![(radiata_types::session::ChildUsageOrigin::SpawnTask, expected)]
+                vec![(
+                    radiata_types::session::ChildUsageOrigin::SpawnTask,
+                    expected
+                )]
             )]
         );
     }

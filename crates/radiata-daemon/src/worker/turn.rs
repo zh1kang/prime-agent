@@ -49,6 +49,10 @@ pub(super) struct PassivationContext {
     pub(super) worker_token: String,
 }
 
+/// How often a parked session checks for a persistent shell that exited
+/// while its kernel was gone.
+const PERSISTENT_SHELL_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl TurnRunner {
     pub(super) async fn run(self) {
         loop {
@@ -64,7 +68,17 @@ impl TurnRunner {
                 }
                 // A cleared suspension alone must not admit: a manual
                 // compaction is a busy state the resume sites do NOT clear.
-                if core.queued_input_parked(&self.input_pauses) {
+                // A finished background command resumes a session an abort
+                // suspended: the suspension holds user prompts, not a CLI the
+                // agent is watching, and a prompt queued ahead of that notice
+                // moves behind it. An input pause (an update restoring its
+                // turn, an ACP stop) and a manual compaction hold the notice
+                // too: nothing may overtake the work they protect.
+                let hard_hold = core.compacting || self.input_pauses.paused();
+                let command_finished = !hard_hold
+                    && core.queued_input_suspended
+                    && super::promote_bash_completion(&mut core);
+                if core.queued_input_parked(&self.input_pauses) && !command_finished {
                     core.busy = false;
                     None
                 } else if core.steering.front().is_some() {
@@ -135,19 +149,121 @@ impl TurnRunner {
                 // window arms for any idle unattached session under a live
                 // threshold; the select's notified arm is the wake path — a
                 // queued delivery wins the race and the next park re-arms.
-                match self.idle_passivation_window() {
-                    Some(remaining) => {
-                        tokio::select! {
-                            () = self.work_notify.notified() => {}
-                            () = tokio::time::sleep(remaining) => {
-                                self.maybe_request_idle_passivation().await;
+                //
+                // The persistent-shell poll stays inside this park: a poll tick
+                // is not activity, so it must not re-enter the park and re-stamp
+                // the idle clock. An admitted shell exit stores a `work_notify`
+                // permit, which ends the park on the next pass.
+                let idle_deadline = self
+                    .idle_passivation_window()
+                    .map(|remaining| tokio::time::Instant::now() + remaining);
+                // A running persistent shell holds the idle window open. When
+                // the last one ends, the park starts over so the window arms.
+                let watching_shell = idle_deadline.is_none() && self.has_live_persistent_shell();
+                loop {
+                    let idle_elapsed = async {
+                        match idle_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        () = self.work_notify.notified() => break,
+                        () = idle_elapsed => {
+                            self.maybe_request_idle_passivation().await;
+                            break;
+                        }
+                        () = tokio::time::sleep(PERSISTENT_SHELL_POLL) => {
+                            self.admit_finished_persistent_shells();
+                            if watching_shell && !self.has_live_persistent_shell() {
+                                break;
+                            }
+                            // A wake that fired between two passes of this
+                            // loop found no waiter. Work the runner can take
+                            // now ends the park; parked work does not.
+                            if self.has_deliverable_work() {
+                                break;
                             }
                         }
                     }
-                    None => {
-                        self.work_notify.notified().await;
-                    }
                 }
+            }
+        }
+    }
+
+    /// Whether the next pass of `run` would start a turn or stop the runner.
+    fn has_deliverable_work(&self) -> bool {
+        let core = self.core.lock().unwrap();
+        core.shutdown_requested
+            || ((!core.steering.is_empty() || !core.follow_up.is_empty())
+                && !core.queued_input_parked(&self.input_pauses))
+    }
+
+    /// Whether a persistent shell assigned to this session still runs. Its
+    /// exit is this worker's to report, so the worker stays resident for it.
+    fn has_live_persistent_shell(&self) -> bool {
+        let session_id = {
+            let core = self.core.lock().unwrap();
+            core.store
+                .as_ref()
+                .map(|store| store.session_id().to_string())
+        };
+        session_id.is_some_and(|id| {
+            !id.is_empty()
+                && crate::persistent_shells::session_has_live_shell(
+                    &self.passivation.agent_dir,
+                    &id,
+                )
+        })
+    }
+
+    /// A persistent shell that exited while its kernel was gone still wakes
+    /// the session. The kernel's own `bash.completed` notice wins when both
+    /// see the same pid and command.
+    fn admit_finished_persistent_shells(&self) {
+        let (session_id, closed) = {
+            let core = self.core.lock().unwrap();
+            (
+                core.store.as_ref().and_then(|store| {
+                    let id = store.session_id();
+                    (!id.is_empty()).then(|| id.to_string())
+                }),
+                core.shutdown_requested,
+            )
+        };
+        if closed {
+            return;
+        }
+        let Some(session_id) = session_id else {
+            return;
+        };
+        for shell in crate::persistent_shells::finished_persistent_shells(
+            &self.passivation.agent_dir,
+            &session_id,
+        ) {
+            let output =
+                crate::persistent_shells::output_tail(&self.passivation.agent_dir, &shell.id, 40)
+                    .ok()
+                    .flatten();
+            let admitted = super::admit_kernel_notice(
+                &self.recovery,
+                &self.core,
+                &self.work_notify,
+                crate::engine::KernelNotice::bash_completion(
+                    shell.pid,
+                    &shell.command,
+                    shell.exit_code,
+                    output.as_deref(),
+                ),
+                || false,
+            );
+            if admitted {
+                crate::persistent_shells::mark_shell_wake(
+                    &self.passivation.agent_dir,
+                    &shell.id,
+                    shell.pid,
+                    &shell.command,
+                );
             }
         }
     }
@@ -206,7 +322,7 @@ impl TurnRunner {
         }
         // A live background bash keeps the worker resident (a snapshot
         // cannot resurrect a live process).
-        if self.user_bash.is_running() {
+        if self.user_bash.is_running() || self.has_live_persistent_shell() {
             return None;
         }
         let settings =
@@ -246,7 +362,7 @@ impl TurnRunner {
         if !attached || compacting || shutdown || queued {
             return;
         }
-        if self.user_bash.is_running() {
+        if self.user_bash.is_running() || self.has_live_persistent_shell() {
             return;
         }
         let settings =
@@ -292,7 +408,7 @@ impl TurnRunner {
         if self.input_pauses.paused() {
             return;
         }
-        if self.user_bash.is_running() {
+        if self.user_bash.is_running() || self.has_live_persistent_shell() {
             return;
         }
         let command = serde_json::json!({
@@ -1342,7 +1458,9 @@ impl TurnRunner {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        eprintln!("radiata-daemon: auto-refinement after compaction failed: {error:#}");
+                        eprintln!(
+                            "radiata-daemon: auto-refinement after compaction failed: {error:#}"
+                        );
                         emit_refinement_event_for_session(
                             &core,
                             &events,

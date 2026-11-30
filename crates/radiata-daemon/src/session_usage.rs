@@ -11,7 +11,9 @@ use radiata_types::JsNumber;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use radiata_core::session::billed_row::{billed_line, BilledRow, ScanUsage};
-use radiata_core::session_engine::compaction_exec::{add_assistant_usage, subtract_assistant_usage};
+use radiata_core::session_engine::compaction_exec::{
+    add_assistant_usage, subtract_assistant_usage,
+};
 
 /// The token/cost summary the rows publish: `inputTokens` folds cache reads
 /// and writes into the input total; `cost` is the provider-billed total.

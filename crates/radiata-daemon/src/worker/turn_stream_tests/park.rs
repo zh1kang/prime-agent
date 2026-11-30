@@ -324,6 +324,39 @@ async fn idle_passivation_window_arms_only_for_idle_unattached_sessions() {
     assert!(runner.idle_passivation_window().is_none());
 }
 
+/// The persistent-shell poll runs inside the park. A poll tick that re-entered
+/// the park would re-stamp the idle clock every second, and the idle window
+/// would never elapse.
+#[tokio::test]
+async fn the_shell_poll_does_not_restamp_the_idle_clock() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    passivation_settings(&agent_dir, &serde_json::json!(90));
+    let engine = Arc::new(ScriptedEngine::default());
+    let mut runner = burst_runner(Arc::clone(&engine) as Arc<dyn SessionEngine>);
+    runner.passivation.agent_dir = agent_dir;
+    runner.core.lock().unwrap().cwd = dir.path().to_string_lossy().to_string();
+    let core = Arc::clone(&runner.core);
+    let running = tokio::spawn(runner.run());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while core.lock().unwrap().last_activity_ms == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the runner never parked"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let parked_at = core.lock().unwrap().last_activity_ms;
+    // Two poll ticks pass with no work and no client.
+    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    assert_eq!(
+        core.lock().unwrap().last_activity_ms,
+        parked_at,
+        "a poll tick must not count as activity"
+    );
+    running.abort();
+}
+
 #[tokio::test]
 async fn idle_passivation_refuses_while_the_lanes_hold_undelivered_input() {
     // A parked steer or follow-up lives only on the resident worker, so neither

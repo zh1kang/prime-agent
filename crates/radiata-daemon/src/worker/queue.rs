@@ -548,10 +548,17 @@ pub(crate) fn admit_kernel_notice(
     // A notice that raced past the sink's first check is refused here or wiped
     // by the close's clear — never a completion turn for a closed session.
     if session_is_closed()
-        || (row.custom_type == radiata_core::session_engine::messages::BASH_WAITING_NOTICE_CUSTOM_TYPE
+        || (row.custom_type
+            == radiata_core::session_engine::messages::BASH_WAITING_NOTICE_CUSTOM_TYPE
             && (core_guard.busy || core_guard.compacting))
     {
         return false;
+    }
+    // The kernel and the persistent-shell poll can both see one exit.
+    if let Some(key) = bash_wake_key(&row) {
+        if !core_guard.admitted_bash_wakes.insert(key) {
+            return true;
+        }
     }
     let (policy, queue_visible) = if core_guard.busy {
         (TurnPolicy::Queued, true)
@@ -888,8 +895,9 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             .retain(|item| item.queue_key.as_deref() != Some(INBOX_REMINDER_QUEUE_KEY));
         changed |= core_guard.steering.len() + core_guard.follow_up.len() != before;
     } else {
-        let reminder = inbox
-            .with_persistence_error_clause(radiata_core::session_engine::inbox::reminder_notice(count));
+        let reminder = inbox.with_persistence_error_clause(
+            radiata_core::session_engine::inbox::reminder_notice(count),
+        );
         let core_guard = &mut *core_guard;
         let (steering, follow_up) = (&mut core_guard.steering, &mut core_guard.follow_up);
         for item in steering
@@ -953,8 +961,8 @@ pub(crate) fn admit_inbox_reminder(
         return;
     }
     let now = radiata_core::autonomous::now_millis();
-    let message =
-        inbox.with_persistence_error_clause(radiata_core::session_engine::inbox::reminder_notice(count));
+    let message = inbox
+        .with_persistence_error_clause(radiata_core::session_engine::inbox::reminder_notice(count));
     // The custom twin rides the turn: the reminder delivers as the inbox
     // system's attributed custom row, its content the model-visible text.
     let custom_message = radiata_core::session_engine::inbox::create_inbox_notice_row(
@@ -1173,6 +1181,86 @@ fn is_bash_completion_row(row: &Value) -> bool {
         == Some(radiata_core::session_engine::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE)
 }
 
+/// Pid and command of a queued bash-completion value. `None` for every other row.
+fn bash_wake_key_value(row: &Value) -> Option<(u32, String)> {
+    if !is_bash_completion_row(row) {
+        return None;
+    }
+    let details = row.get("details")?;
+    let pid = u32::try_from(details.get("pid")?.as_u64()?).ok()?;
+    Some(bash_wake_key_of(pid, details.get("command")?.as_str()?))
+}
+
+/// The identity of one finished command's wake. The kernel and the shell
+/// record cap the command text at different lengths, so the key holds a
+/// prefix both keep whole.
+pub(crate) fn bash_wake_key_of(pid: u32, command: &str) -> (u32, String) {
+    (pid, command.chars().take(BASH_WAKE_KEY_CHARS).collect())
+}
+
+const BASH_WAKE_KEY_CHARS: usize = 256;
+
+/// A restored queue already holds these wakes, so a second admit of the same
+/// exit does not start another turn.
+pub(crate) fn remember_queued_bash_wakes(core: &mut SessionCore) {
+    let keys: Vec<(u32, String)> = core
+        .steering
+        .iter()
+        .chain(core.follow_up.iter())
+        .filter_map(|item| item.custom_message.as_ref().and_then(bash_wake_key_value))
+        .collect();
+    core.admitted_bash_wakes.extend(keys);
+}
+
+/// Pid and command of a bash-completion row. `None` for every other notice.
+fn bash_wake_key(row: &radiata_types::session::CustomMessage) -> Option<(u32, String)> {
+    if row.custom_type != radiata_core::session_engine::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE
+    {
+        return None;
+    }
+    let details = row.details.as_ref()?;
+    let pid = u32::try_from(details.get("pid")?.as_u64()?).ok()?;
+    Some(bash_wake_key_of(pid, details.get("command")?.as_str()?))
+}
+
+/// Whether this finished-command notice already woke the session. The
+/// persistent-shell poll and the kernel can both report one exit, and the
+/// kernel's report may take the inbox route, which `admit_kernel_notice`
+/// never sees.
+pub(crate) fn bash_wake_already_admitted(
+    core: &Mutex<SessionCore>,
+    notice: &crate::engine::KernelNotice,
+) -> bool {
+    bash_wake_key(&notice.row)
+        .is_some_and(|key| core.lock().unwrap().admitted_bash_wakes.contains(&key))
+}
+
+/// Record a finished-command wake that the inbox route admitted.
+pub(crate) fn remember_bash_wake(core: &Mutex<SessionCore>, notice: &crate::engine::KernelNotice) {
+    if let Some(key) = bash_wake_key(&notice.row) {
+        core.lock().unwrap().admitted_bash_wakes.insert(key);
+    }
+}
+
+/// Move a finished-command wake to the front of steering. A parked session
+/// still resumes on it when a user prompt is sitting ahead of the notice.
+pub(crate) fn promote_bash_completion(core: &mut SessionCore) -> bool {
+    let Some(index) = core.steering.iter().position(|item| {
+        item.custom_message
+            .as_ref()
+            .is_some_and(is_bash_completion_row)
+    }) else {
+        return false;
+    };
+    if index == 0 {
+        return true;
+    }
+    if let Some(item) = core.steering.remove(index) {
+        core.steering.push_front(item);
+    }
+    true
+}
+
 /// The `[bash-done]` notices still queued for delivery across the
 /// steering and follow-up lanes: completed bash work the bash lane will
 /// still wake the session for.
@@ -1186,4 +1274,66 @@ pub(crate) fn queued_bash_completion_notices(core: &SessionCore) -> usize {
                 .is_some_and(is_bash_completion_row)
         })
         .count()
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    fn item(custom: Option<Value>) -> QueuedItem {
+        QueuedItem {
+            message: "done".into(),
+            priority: QueuePriority::Background,
+            preview: None,
+            custom_message: custom,
+            agent_message: None,
+            queue_key: None,
+            admission_id: None,
+            images: Vec::new(),
+            done: None,
+            queue_visible: false,
+            policy: TurnPolicy::Injected,
+            forced_batch: false,
+        }
+    }
+
+    #[test]
+    fn one_exit_wakes_once_whichever_route_reports_it() {
+        let core = Mutex::new(SessionCore::test_core(None, "/tmp".into()));
+        let long = "x".repeat(900);
+        // The kernel keeps more of a long command than the shell record does.
+        let from_kernel = crate::engine::KernelNotice::bash_completion(77, &long, 0, None);
+        let from_record =
+            crate::engine::KernelNotice::bash_completion(77, &long[..512], 0, None);
+        assert!(!bash_wake_already_admitted(&core, &from_kernel));
+        remember_bash_wake(&core, &from_record);
+        assert!(bash_wake_already_admitted(&core, &from_kernel));
+        // Another pid running the same command is another exit.
+        let other = crate::engine::KernelNotice::bash_completion(78, &long, 0, None);
+        assert!(!bash_wake_already_admitted(&core, &other));
+    }
+
+    #[test]
+    fn only_a_finished_command_is_a_wake() {
+        let mut core = SessionCore::test_core(None, "/tmp".into());
+        assert!(!promote_bash_completion(&mut core));
+        core.steering
+            .push_back(item(Some(json!({"customType": "bash_waiting_notice"}))));
+        assert!(!promote_bash_completion(&mut core));
+        core.steering
+            .push_back(item(Some(json!({"customType": "async_bash_completion"}))));
+        assert!(promote_bash_completion(&mut core));
+    }
+
+    #[test]
+    fn a_parked_prompt_does_not_hide_a_finished_command() {
+        let mut core = SessionCore::test_core(None, "/tmp".into());
+        core.steering.push_back(item(None));
+        core.steering
+            .push_back(item(Some(json!({"customType": "async_bash_completion"}))));
+        assert!(promote_bash_completion(&mut core));
+        let front = core.steering.front().and_then(|item| item.custom_message.as_ref());
+        assert!(front.is_some_and(is_bash_completion_row));
+        assert_eq!(core.steering.len(), 2, "the prompt stays queued behind it");
+    }
 }

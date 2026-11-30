@@ -301,9 +301,9 @@ fn lazy_build_restores_only_the_pre_admission_prompt_context() {
                 .messages
                 .into_iter()
                 .filter_map(|message| match message {
-                    radiata_agent::types::AgentMessage::Standard(radiata_agent::types::Message::User(
-                        user,
-                    )) => Some(
+                    radiata_agent::types::AgentMessage::Standard(
+                        radiata_agent::types::Message::User(user),
+                    ) => Some(
                         serde_json::to_value(user).expect("user serializes")["content"].clone(),
                     ),
                     _ => None,

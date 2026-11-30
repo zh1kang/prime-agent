@@ -167,7 +167,8 @@ async fn heartbeat_fire_parks_the_labeled_preview_on_its_lane() {
         let hooks = Arc::clone(&hooks);
         let spawned_job = job.clone();
         let run = tokio::spawn(async move {
-            radiata_core::cron::scheduler::AgentCronSchedulerHooks::run_job(&*hooks, &spawned_job).await
+            radiata_core::cron::scheduler::AgentCronSchedulerHooks::run_job(&*hooks, &spawned_job)
+                .await
         });
         // The spawned fire parks its item before its settle wait; the runner is absent,
         // so the item stays parked until this test pops it (releasing the settle).
@@ -498,9 +499,9 @@ async fn a_seam_set_heartbeat_fire_routes_into_the_inbox() {
         &serde_json::json!({ "responses": ["ack"] }),
         0,
     );
-    let inbox = Arc::new(radiata_core::session_engine::inbox::SessionInbox::open(Some(
-        engine_dir.path(),
-    )));
+    let inbox = Arc::new(radiata_core::session_engine::inbox::SessionInbox::open(
+        Some(engine_dir.path()),
+    ));
     engine.set_inbox(Arc::clone(&inbox));
     let events = Arc::new(crate::worker::EventPump::new());
     let mut strip_updates = events.subscribe();
@@ -645,9 +646,9 @@ async fn a_dropped_queued_fire_withdraws_its_inbox_message_and_wake_row() {
         &serde_json::json!({ "responses": ["ack"] }),
         0,
     );
-    let inbox = Arc::new(radiata_core::session_engine::inbox::SessionInbox::open(Some(
-        engine_dir.path(),
-    )));
+    let inbox = Arc::new(radiata_core::session_engine::inbox::SessionInbox::open(
+        Some(engine_dir.path()),
+    ));
     engine.set_inbox(Arc::clone(&inbox));
     let scheduled = Arc::new(ScheduledJobs::new(
         Arc::clone(&core),
@@ -737,22 +738,23 @@ async fn a_retired_slot_refuses_the_heartbeat_withdrawal() {
         &serde_json::json!({ "responses": ["ack"] }),
         0,
     );
-    let inbox = Arc::new(radiata_core::session_engine::inbox::SessionInbox::open(Some(
-        engine_dir.path(),
-    )));
+    let inbox = Arc::new(radiata_core::session_engine::inbox::SessionInbox::open(
+        Some(engine_dir.path()),
+    ));
     engine.set_inbox(Arc::clone(&inbox));
     let job = heartbeat_job("hb-1", "steer the mission", DeliveryMode::Steer, &session);
     let row = radiata_core::session_engine::messages::create_heartbeat_prompt_message(&job, 1);
-    let fields = radiata_core::session_engine::inbox::heartbeat_notice_fields(&job.id, &row).unwrap();
+    let fields =
+        radiata_core::session_engine::inbox::heartbeat_notice_fields(&job.id, &row).unwrap();
     inbox.push(fields, 1);
 
     engine.clear_inbox();
     assert!(engine
         .withdraw_heartbeat_from_live_inbox(&inbox, &job.id)
         .is_none());
-    let replacement = Arc::new(radiata_core::session_engine::inbox::SessionInbox::open(Some(
-        &dir.join("replacement"),
-    )));
+    let replacement = Arc::new(radiata_core::session_engine::inbox::SessionInbox::open(
+        Some(&dir.join("replacement")),
+    ));
     engine.set_inbox(replacement);
     assert!(engine
         .withdraw_heartbeat_from_live_inbox(&inbox, &job.id)

@@ -121,7 +121,9 @@ const FLUSH_CLOSED: u64 = u64::MAX;
 
 impl ConnectionSink {
     pub(crate) fn new(
-        writer: Arc<tokio::sync::Mutex<Box<dyn radiata_types::platform::transport::AsyncWriteHalf>>>,
+        writer: Arc<
+            tokio::sync::Mutex<Box<dyn radiata_types::platform::transport::AsyncWriteHalf>>,
+        >,
         entry_seq: u64,
     ) -> Self {
         let (flushed, flushed_anchor) = tokio::sync::watch::channel(0);
@@ -696,7 +698,9 @@ impl Worker {
 
     pub(crate) async fn write_frame(
         &self,
-        writer: &Arc<tokio::sync::Mutex<Box<dyn radiata_types::platform::transport::AsyncWriteHalf>>>,
+        writer: &Arc<
+            tokio::sync::Mutex<Box<dyn radiata_types::platform::transport::AsyncWriteHalf>>,
+        >,
         header: &Value,
         payload: &[u8],
     ) -> Result<()> {
@@ -710,7 +714,9 @@ impl Worker {
     /// response path serializes its payload once, straight to the socket.
     pub(crate) async fn write_frame_segments(
         &self,
-        writer: &Arc<tokio::sync::Mutex<Box<dyn radiata_types::platform::transport::AsyncWriteHalf>>>,
+        writer: &Arc<
+            tokio::sync::Mutex<Box<dyn radiata_types::platform::transport::AsyncWriteHalf>>,
+        >,
         header: &Value,
         payload: &[u8],
     ) -> Result<()> {

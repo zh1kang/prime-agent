@@ -84,7 +84,8 @@ async fn apply_model_selection(
         // TS `_getThinkingLevelForModelSwitch`: keep the level when the
         // new model supports it, else clamp.
         let current = agent.state().await.thinking_level;
-        let requested = radiata_core::session_engine::provider_adapter::model_thinking_level(current);
+        let requested =
+            radiata_core::session_engine::provider_adapter::model_thinking_level(current);
         let clamped = radiata_ai::models::clamp_thinking_level(model, requested);
         agent
             .set_thinking_level(
@@ -100,8 +101,10 @@ async fn apply_model_selection(
         let mut manager = persistence.lock().await;
         let _ = manager.append_model_change(&model.provider, &model.id);
     }
-    let mut settings =
-        radiata_core::settings::SettingsManager::create(&state.settings_cwd().await, &state.agent_dir);
+    let mut settings = radiata_core::settings::SettingsManager::create(
+        &state.settings_cwd().await,
+        &state.agent_dir,
+    );
     settings
         .set_default_model_and_provider(&model.provider, &model.id)
         .map_err(|error| error.to_string())?;
@@ -213,8 +216,10 @@ async fn apply_thinking_level(
             // is a real reasoning request; the cwd comes off the held
             // manager (re-acquiring either guard here deadlocks).
             if model.reasoning || clamped != ModelThinkingLevel::Off {
-                let mut settings =
-                    radiata_core::settings::SettingsManager::create(manager.get_cwd(), &state.agent_dir);
+                let mut settings = radiata_core::settings::SettingsManager::create(
+                    manager.get_cwd(),
+                    &state.agent_dir,
+                );
                 settings
                     .set_default_thinking_level(
                         radiata_core::settings::ThinkingLevelSetting::from_model_level(clamped),
@@ -292,11 +297,15 @@ pub(crate) async fn set_queue_mode(
     drop(handle);
     // The settings default follows the live mode: a later
     // session/connection loads the selected mode instead of reverting.
-    let mut settings =
-        radiata_core::settings::SettingsManager::create(&state.settings_cwd().await, &state.agent_dir);
+    let mut settings = radiata_core::settings::SettingsManager::create(
+        &state.settings_cwd().await,
+        &state.agent_dir,
+    );
     let setting = match mode {
         radiata_agent::agent::QueueMode::All => radiata_core::settings::QueueModeSetting::All,
-        radiata_agent::agent::QueueMode::OneAtATime => radiata_core::settings::QueueModeSetting::OneAtATime,
+        radiata_agent::agent::QueueMode::OneAtATime => {
+            radiata_core::settings::QueueModeSetting::OneAtATime
+        }
     };
     if name == "set_steering_mode" {
         settings

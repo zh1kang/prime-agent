@@ -101,6 +101,10 @@ pub(crate) struct SessionCore {
     pub(crate) active_action: Option<crate::types::SessionActionActive>,
     /// The in-flight assistant message while a turn streams (mid-turn attach).
     pub(crate) streaming_message: Option<Value>,
+    /// Background-command wakes already admitted this session, keyed by pid
+    /// and command. A kernel notice and a persistent-shell poll can both see
+    /// the same exit; the second one does not start another turn.
+    pub(crate) admitted_bash_wakes: std::collections::HashSet<(u32, String)>,
 }
 
 impl SessionCore {
@@ -194,6 +198,7 @@ impl SessionCore {
             pending_next_turn: Vec::new(),
             active_action: None,
             streaming_message: None,
+            admitted_bash_wakes: std::collections::HashSet::new(),
         }
     }
 }

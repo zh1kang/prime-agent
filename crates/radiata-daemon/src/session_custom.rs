@@ -88,7 +88,8 @@ impl Worker {
         let agent_dir = self.config.agent_dir.clone();
         if let Some(own) = session_file.as_deref().map(radiata_core::absorb::canonical) {
             for source in &sources {
-                let Ok(resolved) = radiata_core::absorb::sources::resolve(source, &agent_dir) else {
+                let Ok(resolved) = radiata_core::absorb::sources::resolve(source, &agent_dir)
+                else {
                     continue;
                 };
                 if radiata_core::absorb::canonical(&resolved.path) == own {
@@ -113,10 +114,11 @@ impl Worker {
             let mut summarizer = engine.and_then(|engine| {
                 let model = engine.session_model().ok()?;
                 let (model, api_key) = engine.resolve_request_target(model);
-                let context = radiata_core::session_engine::auxiliary_model::AuxiliaryModelContext {
-                    cwd: cwd.clone(),
-                    agent_dir: agent_dir.clone(),
-                };
+                let context =
+                    radiata_core::session_engine::auxiliary_model::AuxiliaryModelContext {
+                        cwd: cwd.clone(),
+                        agent_dir: agent_dir.clone(),
+                    };
                 let target = radiata_core::session_engine::auxiliary_model::resolve_auxiliary_model(
                     &context,
                     "absorb context",
@@ -780,7 +782,10 @@ mod tests {
         .unwrap();
         let llm = radiata_core::session_engine::messages::convert_to_llm(&[message]);
         assert!(
-            matches!(llm.as_slice(), [radiata_types::session::AgentMessage::User(_)]),
+            matches!(
+                llm.as_slice(),
+                [radiata_types::session::AgentMessage::User(_)]
+            ),
             "the absorbed row reaches the model as a user turn: {llm:?}"
         );
     }

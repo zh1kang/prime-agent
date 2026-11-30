@@ -283,7 +283,9 @@ mod tests {
         // stay ahead of the final assistant stop reason (the e2e covers
         // the disabled-status and below-mapping cases).
         use super::super::types::AcpStopReason;
-        use radiata_core::autonomous::{AgentAutonomousStatus, AutonomousLimits, NormalizedGateConfig};
+        use radiata_core::autonomous::{
+            AgentAutonomousStatus, AutonomousLimits, NormalizedGateConfig,
+        };
         use radiata_types::ai::StopReason;
         let status = |enabled: bool, turns_used: u64| AgentAutonomousStatus {
             enabled,

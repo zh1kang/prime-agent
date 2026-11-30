@@ -109,7 +109,10 @@ impl Worker {
         if let Some(agent_engine) = &self.agent_engine {
             if let Some(autonomous) = &resources.autonomous {
                 *agent_engine.autonomous.lock().await =
-                    radiata_core::autonomous::create_autonomous_runtime_state(Some(autonomous), None);
+                    radiata_core::autonomous::create_autonomous_runtime_state(
+                        Some(autonomous),
+                        None,
+                    );
             }
             *agent_engine
                 .create_resources
@@ -204,10 +207,11 @@ impl Worker {
         // The fresh arms defer their creation prefix to after the startup scope
         // registers, so a fresh `--models` session persists the scoped startup pick.
         let mut fresh_prefix = FreshPrefixPlan::None;
-        let (settings, trace_consent) = radiata_core::agent_traces::ContinuousTraceUpload::load_settings(
-            std::path::Path::new(&cwd),
-            &self.config.agent_dir,
-        );
+        let (settings, trace_consent) =
+            radiata_core::agent_traces::ContinuousTraceUpload::load_settings(
+                std::path::Path::new(&cwd),
+                &self.config.agent_dir,
+            );
         let traces = |path: &std::path::Path| {
             radiata_core::agent_traces::ContinuousTraceUpload::install(
                 std::path::Path::new(&cwd),
@@ -499,7 +503,9 @@ impl Worker {
             let queue_mode = |mode: radiata_core::settings::QueueModeSetting| -> String {
                 match mode {
                     radiata_core::settings::QueueModeSetting::All => "all".to_string(),
-                    radiata_core::settings::QueueModeSetting::OneAtATime => "one-at-a-time".to_string(),
+                    radiata_core::settings::QueueModeSetting::OneAtATime => {
+                        "one-at-a-time".to_string()
+                    }
                 }
             };
             (
@@ -531,6 +537,13 @@ impl Worker {
             core.cwd = cwd;
             core.steering = steering;
             core.follow_up = follow_up;
+            super::queue::remember_queued_bash_wakes(&mut core);
+            for (pid, command) in
+                crate::persistent_shells::delivered_shell_wakes(&self.config.agent_dir)
+            {
+                core.admitted_bash_wakes
+                    .insert(super::queue::bash_wake_key_of(pid, &command));
+            }
             // The restored lanes carry their suspension: a user-aborted queue
             // revives still parked, never auto-running its prompts.
             core.queued_input_suspended = restored_suspended;

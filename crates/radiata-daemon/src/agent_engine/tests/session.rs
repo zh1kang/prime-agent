@@ -262,12 +262,12 @@ async fn replacement_teardown_retires_the_session_and_the_funnel_adopts_the_bran
         .messages
         .iter()
         .filter_map(|message| match message {
-            radiata_agent::types::AgentMessage::Standard(radiata_agent::types::Message::User(user)) => {
-                match &user.content {
-                    radiata_agent::types::UserContent::Text(text) => Some(text.clone()),
-                    radiata_agent::types::UserContent::Parts(_) => None,
-                }
-            }
+            radiata_agent::types::AgentMessage::Standard(radiata_agent::types::Message::User(
+                user,
+            )) => match &user.content {
+                radiata_agent::types::UserContent::Text(text) => Some(text.clone()),
+                radiata_agent::types::UserContent::Parts(_) => None,
+            },
             _ => None,
         })
         .collect();
@@ -616,11 +616,12 @@ fn an_unbuilt_engine_branch_summary_carries_the_request_session_id() {
     .unwrap();
     let model = engine.resolve_model().expect("faux model");
     assert!(engine.session.blocking_lock().is_none(), "no session built");
-    let recorder = radiata_ai::faux::register_faux_provider(radiata_ai::faux::RegisterFauxProviderOptions {
-        api: Some(model.api),
-        provider: Some("faux".to_string()),
-        ..Default::default()
-    });
+    let recorder =
+        radiata_ai::faux::register_faux_provider(radiata_ai::faux::RegisterFauxProviderOptions {
+            api: Some(model.api),
+            provider: Some("faux".to_string()),
+            ..Default::default()
+        });
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = std::sync::Arc::clone(&seen);
     recorder.set_responses(vec![radiata_ai::faux::FauxResponseStep::Factory(
@@ -642,11 +643,15 @@ fn an_unbuilt_engine_branch_summary_carries_the_request_session_id() {
     let outcome = engine.run_branch_summary(
         crate::engine::BranchSummaryRequest {
             entries: vec![radiata_types::session::FileEntry::Message {
-                message: radiata_types::session::AgentMessage::User(radiata_types::ai::UserMessage {
-                    content: radiata_types::ai::UserContent::Text("explore the widget".to_string()),
-                    timestamp: 0,
-                    rest: Map::default(),
-                }),
+                message: radiata_types::session::AgentMessage::User(
+                    radiata_types::ai::UserMessage {
+                        content: radiata_types::ai::UserContent::Text(
+                            "explore the widget".to_string(),
+                        ),
+                        timestamp: 0,
+                        rest: Map::default(),
+                    },
+                ),
                 base: radiata_types::session::EntryBase {
                     id: Some("e0".to_string()),
                     parent_id: None,

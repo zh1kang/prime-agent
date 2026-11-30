@@ -197,7 +197,8 @@ impl SessionFile {
     /// Returns an error when the windowed load fails or holds no header; a
     /// malformed retained row falls back to [`SessionFile::open`].
     pub fn open_windowed(path: &Path) -> Result<Self> {
-        let Some(mut window) = radiata_core::session::window::WindowedSessionStore::open(path)? else {
+        let Some(mut window) = radiata_core::session::window::WindowedSessionStore::open(path)?
+        else {
             return Self::open(path);
         };
         let header = window

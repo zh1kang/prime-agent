@@ -23,7 +23,10 @@ impl Default for DaemonEventCounts {
     }
 }
 
-fn send_daemon_event_summary(client: &radiata_telemetry::TelemetryClient, counts: &DaemonEventCounts) {
+fn send_daemon_event_summary(
+    client: &radiata_telemetry::TelemetryClient,
+    counts: &DaemonEventCounts,
+) {
     radiata_core::session_engine::telemetry::track_daemon_event_summary(
         client,
         counts.window_started.elapsed().as_millis() as u64,

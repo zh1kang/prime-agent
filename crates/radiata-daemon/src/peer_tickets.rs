@@ -164,10 +164,11 @@ impl Supervisor {
                 "Direct transport worker process identity is not current"
             ));
         }
-        let socket_identity = radiata_types::platform::socket_identity(std::path::Path::new(
-            &socket_path,
-        ))
-        .ok_or_else(|| anyhow!("Direct transport requires an exact worker socket identity"))?;
+        let socket_identity =
+            radiata_types::platform::socket_identity(std::path::Path::new(&socket_path))
+                .ok_or_else(|| {
+                    anyhow!("Direct transport requires an exact worker socket identity")
+                })?;
         let grant = mint_grant(&worker_instance_id, &resident.worker_id, purpose);
         let registration = DaemonWorkerCommand::WorkerRegisterPeerTransport {
             id: None,

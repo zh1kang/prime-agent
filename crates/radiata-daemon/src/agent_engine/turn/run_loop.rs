@@ -8,7 +8,9 @@ use super::{
 impl AgentSessionEngine {
     /// Map a wire/settings queue mode ("all"/"one-at-a-time") onto the
     /// agent's `QueueMode`; an unknown value keeps the default.
-    pub(in crate::agent_engine) fn queue_mode(mode: &str) -> Option<radiata_agent::agent::QueueMode> {
+    pub(in crate::agent_engine) fn queue_mode(
+        mode: &str,
+    ) -> Option<radiata_agent::agent::QueueMode> {
         match mode {
             "all" => Some(radiata_agent::agent::QueueMode::All),
             "one-at-a-time" => Some(radiata_agent::agent::QueueMode::OneAtATime),

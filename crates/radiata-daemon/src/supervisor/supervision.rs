@@ -202,8 +202,10 @@ impl Supervisor {
                 // to watch, and a watch on pid 0 would report a phantom
                 // exit; fall straight to the failure/backoff/relaunch arm
                 // instead.
-                let exited = match radiata_core::platform::process::wait_for_exit(adopted_pid as u32)
-                    .await
+                let exited = match radiata_core::platform::process::wait_for_exit(
+                    adopted_pid as u32,
+                )
+                .await
                 {
                     Ok(()) => true,
                     Err(error) => {

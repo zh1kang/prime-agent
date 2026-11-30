@@ -83,7 +83,8 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
                 // `rlm.inbox.read` drained the store and fired the sweep
                 // while the queued wake row was the session's last work —
                 // the clear belongs to that sweep, at the drain.
-                let inbox = Arc::new(radiata_core::session_engine::inbox::SessionInbox::in_memory());
+                let inbox =
+                    Arc::new(radiata_core::session_engine::inbox::SessionInbox::in_memory());
                 let arrivals: radiata_core::session_engine::inbox::InboxArrivals =
                     Arc::new(Mutex::new(Vec::new()));
                 let _ = admit_inbox_notice(

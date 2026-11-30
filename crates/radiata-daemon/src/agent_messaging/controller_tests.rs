@@ -6,7 +6,9 @@ use super::*;
 use crate::protocol::{response_failure, response_success};
 use crate::rlm_children::RlmChildIdentity;
 use crate::supervisor_link::SupervisorLink;
-use radiata_core::session_engine::agent_messaging::{AgentMessageController, AgentObserveController};
+use radiata_core::session_engine::agent_messaging::{
+    AgentMessageController, AgentObserveController,
+};
 use radiata_types::platform::transport::bind_transport;
 use serde_json::{json, Value};
 use std::sync::Arc;

@@ -188,7 +188,9 @@ impl AssistantSnapshot {
 }
 
 /// Serialize a radiata-agent message through the session wire shape (adds `role`).
-pub(crate) fn session_wire_value(agent_message: &radiata_agent::types::AgentMessage) -> Option<Value> {
+pub(crate) fn session_wire_value(
+    agent_message: &radiata_agent::types::AgentMessage,
+) -> Option<Value> {
     use radiata_agent::types::Message as LoopMessage;
     let session_message = match agent_message {
         radiata_agent::types::AgentMessage::Standard(LoopMessage::User(user)) => {

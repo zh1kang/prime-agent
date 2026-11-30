@@ -170,7 +170,9 @@ impl Supervisor {
             session_path
                 .as_deref()
                 .filter(|path| Path::new(path).is_file())
-                .and_then(|path| radiata_core::session::manager::read_session_header(Path::new(path)))
+                .and_then(|path| {
+                    radiata_core::session::manager::read_session_header(Path::new(path))
+                })
                 .map(|header| header.cwd)
                 .filter(|cwd| !cwd.is_empty())
         } else {

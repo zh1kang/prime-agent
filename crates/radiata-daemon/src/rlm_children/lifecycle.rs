@@ -1085,27 +1085,28 @@ pub(super) mod exit_capture_tests {
         stop_reason: radiata_types::ai::StopReason,
         error_message: Option<&str>,
     ) -> String {
-        let message = radiata_types::session::AgentMessage::Assistant(radiata_types::ai::AssistantMessage {
-            content: vec![radiata_types::ai::AssistantContentBlock::Text(
-                radiata_types::ai::TextContent {
-                    text: text.to_string(),
-                    text_signature: None,
-                    rest: Map::default(),
-                },
-            )],
-            api: "faux".to_string(),
-            provider: "faux".to_string(),
-            model: "faux-1".to_string(),
-            response_model: None,
-            response_id: None,
-            diagnostics: None,
-            usage: radiata_types::ai::Usage::default(),
-            stop_reason,
-            stop_reason_raw: None,
-            error_message: error_message.map(str::to_string),
-            timestamp: 2,
-            rest: Map::default(),
-        });
+        let message =
+            radiata_types::session::AgentMessage::Assistant(radiata_types::ai::AssistantMessage {
+                content: vec![radiata_types::ai::AssistantContentBlock::Text(
+                    radiata_types::ai::TextContent {
+                        text: text.to_string(),
+                        text_signature: None,
+                        rest: Map::default(),
+                    },
+                )],
+                api: "faux".to_string(),
+                provider: "faux".to_string(),
+                model: "faux-1".to_string(),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: radiata_types::ai::Usage::default(),
+                stop_reason,
+                stop_reason_raw: None,
+                error_message: error_message.map(str::to_string),
+                timestamp: 2,
+                rest: Map::default(),
+            });
         let entry = radiata_types::session::FileEntry::Message {
             message,
             base: radiata_types::session::EntryBase {

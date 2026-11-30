@@ -218,7 +218,8 @@ mod tests {
     use std::time::SystemTime;
 
     fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("radiata-daemon-scan-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("radiata-daemon-scan-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

@@ -16,7 +16,9 @@ use radiata_core::kernel::shared::HostRequestHandlers;
 use radiata_core::session_engine::agent_messaging::{
     register_agent_message_host_handlers, register_agent_observe_host_handlers,
 };
-use radiata_core::session_engine::engine::{SessionEngine as CoreSessionEngine, SessionEngineConfig};
+use radiata_core::session_engine::engine::{
+    SessionEngine as CoreSessionEngine, SessionEngineConfig,
+};
 use radiata_core::session_engine::provider_adapter::{
     json_round_trip, map_thinking_level, switchable_stream_fn_with_live_auth, ProviderTarget,
 };
@@ -151,7 +153,8 @@ pub struct AgentSessionEngine {
     pub(crate) goal_backoff_wake_job_id: std::sync::Mutex<Option<String>>,
     /// The stale-row guard's DURABLE terminal row, deferred until after the
     /// context adoption; `Some` between the seed and the flush.
-    pub(crate) stale_goal_terminal_pending: std::sync::Mutex<Option<radiata_core::goals::GoalState>>,
+    pub(crate) stale_goal_terminal_pending:
+        std::sync::Mutex<Option<radiata_core::goals::GoalState>>,
     /// The kernel-notice queue seams: `bash.completed` and `factory.progress`
     /// admit through the steering lane, `bash.consumed` withdraws a completion
     /// row. `None` outside a daemon worker.
@@ -328,6 +331,7 @@ pub struct AgentSessionEngine {
     /// from the create's semantic spawn origin and read once per session
     /// build, so every build's recorder reopens the same ledger and
     /// re-registration stays idempotent.
-    pub(crate) semantic_identity:
-        std::sync::Mutex<Option<radiata_core::session_engine::semantic_edges::SemanticEdgeIdentity>>,
+    pub(crate) semantic_identity: std::sync::Mutex<
+        Option<radiata_core::session_engine::semantic_edges::SemanticEdgeIdentity>,
+    >,
 }

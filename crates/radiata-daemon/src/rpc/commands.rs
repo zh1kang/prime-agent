@@ -533,8 +533,10 @@ async fn set_auto_compaction(
         .ok_or_else(|| "set_auto_compaction requires enabled".to_string())?;
     // Persist the settings default first: a settings failure must leave
     // the live toggle untouched.
-    let mut settings =
-        radiata_core::settings::SettingsManager::create(&state.settings_cwd().await, &state.agent_dir);
+    let mut settings = radiata_core::settings::SettingsManager::create(
+        &state.settings_cwd().await,
+        &state.agent_dir,
+    );
     settings
         .set_compaction_enabled(enabled)
         .map_err(|error| error.to_string())?;
@@ -549,8 +551,10 @@ async fn set_auto_retry(state: &Arc<RpcState>, payload: &Value) -> Result<Respon
         .get("enabled")
         .and_then(Value::as_bool)
         .ok_or_else(|| "set_auto_retry requires enabled".to_string())?;
-    let mut settings =
-        radiata_core::settings::SettingsManager::create(&state.settings_cwd().await, &state.agent_dir);
+    let mut settings = radiata_core::settings::SettingsManager::create(
+        &state.settings_cwd().await,
+        &state.agent_dir,
+    );
     settings
         .set_retry_enabled(enabled)
         .map_err(|error| error.to_string())?;

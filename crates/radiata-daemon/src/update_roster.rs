@@ -222,7 +222,9 @@ fn heartbeat_rows(agent_dir: &Path) -> Vec<UpdateRosterHeartbeat> {
         let status = match job.status {
             radiata_core::cron::JobStatus::Active => UpdateHeartbeatStatus::Active,
             radiata_core::cron::JobStatus::Paused => UpdateHeartbeatStatus::Paused,
-            radiata_core::cron::JobStatus::Completed | radiata_core::cron::JobStatus::Cancelled => continue,
+            radiata_core::cron::JobStatus::Completed | radiata_core::cron::JobStatus::Cancelled => {
+                continue
+            }
         };
         let schedule = schedule_text(&job);
         rows.push(UpdateRosterHeartbeat {

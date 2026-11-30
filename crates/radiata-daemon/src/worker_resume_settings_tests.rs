@@ -158,7 +158,11 @@ mod resume_settings_tests {
                             Some(radiata_types::ai::ModelThinkingLevel::Low),
                         )
                     } else {
-                        (None, None, Some(radiata_types::ai::ModelThinkingLevel::High))
+                        (
+                            None,
+                            None,
+                            Some(radiata_types::ai::ModelThinkingLevel::High),
+                        )
                     }
                 );
                 assert_eq!(*capture.tier.lock().unwrap(), None);
@@ -219,7 +223,10 @@ mod resume_settings_tests {
         {
             let core = worker.core.lock().unwrap();
             assert!(core.store.as_ref().unwrap().window.is_some());
-            assert_eq!(core.service_tier, Some(radiata_types::ai::ServiceTier::Default));
+            assert_eq!(
+                core.service_tier,
+                Some(radiata_types::ai::ServiceTier::Default)
+            );
         }
         assert_eq!(
             *capture.tier.lock().unwrap(),

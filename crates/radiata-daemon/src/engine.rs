@@ -384,8 +384,9 @@ pub trait SessionEngine: Send + Sync {
         &self,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Option<radiata_core::autonomous::AgentAutonomousStatus>>
-                + Send
+            dyn std::future::Future<
+                    Output = Option<radiata_core::autonomous::AgentAutonomousStatus>,
+                > + Send
                 + '_,
         >,
     > {

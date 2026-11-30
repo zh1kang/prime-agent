@@ -95,14 +95,18 @@ impl AgentSessionEngine {
     }
 
     /// The last assistant message of the live loop context in the wire shape.
-    pub(crate) fn last_loop_assistant_message(&self) -> Option<radiata_agent::types::AssistantMessage> {
+    pub(crate) fn last_loop_assistant_message(
+        &self,
+    ) -> Option<radiata_agent::types::AssistantMessage> {
         let guard = self.session.blocking_lock();
         let engine = guard.as_deref()?;
         let wire = self
             .runtime
             .block_on(async { engine.session.last_assistant_message().await })?;
         match wire {
-            radiata_types::session::AgentMessage::Assistant(assistant) => json_round_trip(&assistant),
+            radiata_types::session::AgentMessage::Assistant(assistant) => {
+                json_round_trip(&assistant)
+            }
             _ => None,
         }
     }
@@ -117,7 +121,9 @@ impl AgentSessionEngine {
         let engine = guard.as_deref()?;
         let wire = engine.session.last_assistant_message().await?;
         match wire {
-            radiata_types::session::AgentMessage::Assistant(assistant) => json_round_trip(&assistant),
+            radiata_types::session::AgentMessage::Assistant(assistant) => {
+                json_round_trip(&assistant)
+            }
             _ => None,
         }
     }
@@ -160,7 +166,8 @@ impl AgentSessionEngine {
         if assistant.provider != run_model.provider || assistant.model != run_model.id {
             return OverflowAttempt::None;
         }
-        let Some(wire) = json_round_trip::<_, radiata_types::ai::AssistantMessage>(assistant) else {
+        let Some(wire) = json_round_trip::<_, radiata_types::ai::AssistantMessage>(assistant)
+        else {
             return OverflowAttempt::None;
         };
         // Skip the check when the message predates the latest compaction

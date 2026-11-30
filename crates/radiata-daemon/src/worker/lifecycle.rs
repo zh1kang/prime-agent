@@ -369,7 +369,9 @@ impl Worker {
                 factory_contract: None,
             }) {
             Ok(()) => self.reseed_rlm_children().await,
-            Err(error) => eprintln!("radiata-daemon: replacement identity rebind failed: {error:#}"),
+            Err(error) => {
+                eprintln!("radiata-daemon: replacement identity rebind failed: {error:#}")
+            }
         }
         if let Ok(summary_value) = serde_json::to_value(&summary) {
             self.engine.set_session_summary(summary_value);
@@ -640,7 +642,9 @@ impl Worker {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        eprintln!("radiata-daemon: auto-refinement after compaction failed: {error:#}");
+                        eprintln!(
+                            "radiata-daemon: auto-refinement after compaction failed: {error:#}"
+                        );
                         self.emit_worker_event(json!({
                             "type": "refine_failed",
                             "error": format!("{error:#}"),

@@ -1561,8 +1561,8 @@ mod tests {
         let ts_record = radiata_types::daemon::update_flow::update_restarts_dir(&agent_dir)
             .join("3c5dcf39f81bbe22-4e3a8d9e-1f2b-4c5d-9a0b-c1d2e3f4a5b6.json");
         std::fs::write(&ts_record, "{}").unwrap();
-        let other_socket_dir =
-            radiata_types::daemon::update_flow::update_restarts_dir(&agent_dir).join("0f".repeat(32));
+        let other_socket_dir = radiata_types::daemon::update_flow::update_restarts_dir(&agent_dir)
+            .join("0f".repeat(32));
         std::fs::create_dir_all(other_socket_dir.join("prepared")).unwrap();
         boot_sweep(&agent_dir, &socket);
         assert!(!scratch.exists());

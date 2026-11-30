@@ -9,7 +9,9 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use radiata_types::daemon::{DaemonWorkerDescriptor, DaemonWorkerLifecycle, DurableDaemonCreateCommand};
+use radiata_types::daemon::{
+    DaemonWorkerDescriptor, DaemonWorkerLifecycle, DurableDaemonCreateCommand,
+};
 
 /// TS `daemon-supervisor.ts` names this file without a JSON extension
 /// (`supervisor-config`) so descriptor sweeps filtered on `.json` skip it.
