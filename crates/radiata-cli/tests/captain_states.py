@@ -214,7 +214,8 @@ try:
     assert guide.is_file() and "route" in guide.read_text()
     wait(lead_idle, what="idle lead before design")
     design = act("factory-design", project=pid, text="Design a delivery pipeline.", request_id="design-guide")["job"]
-    wait(lambda: db().execute("select 1 from jobs where id=? and status='done'", (design,)).fetchone(), what="design turn")
+    # The scripted Captain writes no machine: the design turn settles as a gate.
+    wait(lambda: db().execute("select 1 from jobs where id=? and status='needs_you'", (design,)).fetchone(), what="design turn")
     designed = hidden()[-1]
     assert f"Read the full FSM authoring & archetype guide at {guide}" in designed, designed[-2500:]
     assert "rlm.factory.help()" in designed and (models_line in designed) == bool(listed), designed[-2500:]

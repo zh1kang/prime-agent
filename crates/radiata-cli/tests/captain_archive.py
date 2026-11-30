@@ -75,7 +75,7 @@ with legacy_store() as c:
     assert "UNIQUE" not in sql.split("lead")[0] and "lead TEXT NOT NULL UNIQUE" in sql, sql
     index = c.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name='projects_active_root'").fetchone()
     assert index and "WHERE state != 'archived'" in index[0], index
-    assert c.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert c.execute("PRAGMA user_version").fetchone()[0] == 4
     cols = [r[1] for r in c.execute("PRAGMA table_info(projects)")]
     after = c.execute(f"SELECT rowid,{','.join(cols[:len(before[0]) - 1])} FROM projects").fetchall()
     assert after == before, (before, after)

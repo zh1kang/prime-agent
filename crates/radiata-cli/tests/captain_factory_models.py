@@ -106,6 +106,18 @@ assert '[roles] default = { model = \\"router\\" }' in json.dumps(rhidden[-1]), 
 print("Verified the router choice reaches the design turn as the router role.", flush=True)
 act("stop", project=rid)
 
+# The Captain plans and a writer implements: a prime writer that names no model runs on the
+# implementation model. A named model and a reader keep their own.
+def job_model(member): return db().execute("select model, thinking from jobs where member=? and purpose='delegate'", (member,)).fetchone()
+writer = act("delegate", project=pid, provider="prime", write=True, task="Implement the plan", request_id="impl-1")
+assert job_model(writer["id"]) == (MODEL, "high"), job_model(writer["id"])
+named = act("delegate", project=pid, provider="prime", write=True, model="anthropic/claude-sonnet-4-6",
+            task="Implement with the named model", request_id="impl-2")
+assert job_model(named["id"])[0] == "anthropic/claude-sonnet-4-6", job_model(named["id"])
+reader = act("delegate", project=pid, provider="prime", task="Review the plan", request_id="impl-3")
+assert not job_model(reader["id"])[0], job_model(reader["id"])
+print("Verified a writer with no model implements on the implementation model.", flush=True)
+
 act("stop", project=pid)
 with db() as c:
     c.execute("delete from watches")

@@ -2213,6 +2213,10 @@ def checked_model(provider, model):
 
 # The role model that hands each factory step to the model router at spawn time.
 ROUTER_MODEL = "router"
+# The Captain plans and a crew writer implements. A prime writer that names no model, and
+# has no specialist, runs on this model at this thinking level.
+IMPLEMENT_MODEL = "anthropic/claude-opus-5-5"
+IMPLEMENT_THINKING = "high"
 # How a designed factory chooses models: one model for every step (the Captain's, or one the
 # user picked), a model per step that the Captain chooses, or a model per step that the
 # router chooses when the step starts.

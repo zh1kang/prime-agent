@@ -48,7 +48,7 @@ with pathlib.Path(os.environ["CAPTURE"]).open("a") as f:
     f.write(json.dumps({"cwd": os.getcwd(), "args": sys.argv[1:], "body": body}) + "\n")
 
 def act(op, **obj):
-    cmd = shlex.split(re.search(r"Use the installed command (.+?) OP, sending", body).group(1))
+    cmd = shlex.split(re.search(r"Use the installed command (.+?) OP via your shell tool", body).group(1))
     obj["project"] = re.search(r"Include project=([0-9a-f-]+) in", body).group(1)
     subprocess.run(cmd + [op], input=json.dumps(obj), text=True, check=True, capture_output=True)
 
@@ -253,7 +253,10 @@ try:
     assert len(history) == 6 and history[2] == ["user", "Brief: Finish the beta API"], history
     assert history[4] == ["user", "Design a factory for this project."], history
     jobs = db().execute("select purpose,status from jobs where project=? and member=? order by created", (q["id"], tid)).fetchall()
-    assert jobs == [("brief", "done"), ("design", "done")], jobs
+    # The scripted Captain writes no machine, so the design turn ends as a gate, not a claim.
+    assert jobs == [("brief", "done"), ("design", "needs_you")], jobs
+    design_result = db().execute("select result from jobs where project=? and purpose='design'", (q["id"],)).fetchone()[0]
+    assert "0 valid project factories" in design_result, design_result
     design_call = next(c for c in captures() if "Design request from the user" in c["body"])
     assert "rlm.factory.help()" in design_call["body"] and "do not start it" in design_call["body"]
     assert not db().execute("select 1 from crew where project=? and kind='factory'", (q["id"],)).fetchone()

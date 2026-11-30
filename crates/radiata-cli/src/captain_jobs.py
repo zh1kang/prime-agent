@@ -372,6 +372,16 @@ def dispatch_action(p, op, m, args):
             write = machine["access"] == "write" if machine else args.get("write", False)
             if not isinstance(write, bool):
                 raise ValueError("Specify write as true or false.")
+            # A model list without the implementation model keeps the project default.
+            if (
+                write
+                and not machine
+                and not model
+                and provider == "prime"
+                and ("prime", IMPLEMENT_MODEL) in model_choices()
+            ):
+                job_model = IMPLEMENT_MODEL
+                job_thinking = job_thinking or IMPLEMENT_THINKING
             parent = None
             if args.get("depends_on") is not None:
                 if machine:
@@ -1892,6 +1902,15 @@ def lead_turn_context(db, p, factories=([], None)):
     }
 
 
+def routing_advice(brief):
+    """The lines of the router brief that change what the Captain should pick: the tier
+    recommendation and the profile. Quota percentages, reset countdowns, and spend move on
+    every turn; while the advice holds, the Captain does not need the brief again."""
+    return "\n".join(
+        line for line in brief.splitlines() if line.startswith(("Recommend ", "Profile:", "Quota snapshot"))
+    )
+
+
 def concise_responses_enabled():
     """Global conciseResponses preference from NATIVE/settings.json (default True)."""
     try:
@@ -1930,7 +1949,8 @@ def leader_prompt(db, p, j, factories=([], None), prepared=None):
     core = (
         "Operations: edit(field,value), field plan, rules, crew_rules, digest, or memory (objective only when the user asks); each edit replaces the whole field. Use memory (MEMORY.md) to save durable repo learnings, test/build commands, and gotchas so future turns and crew do not repeat mistakes. "
         "delegate(provider,task,write,request_id,title?,model?,thinking?,specialist?); title? gives the crew row a short readable name; for a factory run, model? and thinking? set the steps that name no model or role. "
-        "Whenever the user asks for a subagent, worker, advisor, another model (for example opus, codex, or neon), or parallel help, always delegate a Captain crew member (provider prime, concise title?, requested model? or model router for automatic routing, write false for read-only advisory work or write true for isolated edits) — never spawn an ephemeral internal subagent (Agent, rlm.spawn, invoke_subagent); crew members appear in F6/F7, stream in their own chats, and report back through your digest. "
+        "Whenever the user asks for a subagent, worker, advisor, another model (for example opus, codex, or neon), or parallel help, always delegate a Captain crew member (provider prime, concise title?, requested model? or model router for automatic routing, write false for read-only advisory work or write true for isolated edits) — never spawn an ephemeral internal subagent (Agent, rlm.spawn, invoke_subagent, manage_subagents, Task); crew members appear in F6/F7 and in the status dock, stream in their own chats, and report back through your digest. "
+        f"You plan and decide; crew implements. For implementation, first write or update plan (edit plan), then delegate each task with write true and no model: a prime writer with no model runs on {IMPLEMENT_MODEL} at {IMPLEMENT_THINKING} thinking. Name a model only when the user asks for one. "
         "reply(member,text,request_id), adopt(ref), release(member), archive(member) for a finished thread, grant(machine,allow), "
         "factory-design(text,request_id) for a repeatable pipeline (it runs only after the user approves it); on drift from a shared module or specialist, "
         "factory-update-module or factory-update-specialist. Never claim a factory draft exists until factory-list and factory-validate confirm it under .prime/machines/<name>/. Use provider prime with a radiata model (e.g. anthropic/claude-opus-5-5, openai-codex/gpt-5.3-codex, "
@@ -1990,7 +2010,11 @@ def leader_prompt(db, p, j, factories=([], None), prepared=None):
     )
     routing = prepared["routing"]
     if routing:
-        parts.append(routing if routing.endswith("\n") else routing + "\n")
+        shas["routing"] = text_sha(routing_advice(routing))
+        if sent.get("routing") == shas["routing"]:
+            parts.append("Model routing unchanged.\n")
+        else:
+            parts.append(routing if routing.endswith("\n") else routing + "\n")
     task = {
         "brief": "This is your first turn. Write your plan, your own rules, and the crew rules from the brief with edit, then write the digest. Reply with a short summary of the plan.",
         "digest": "Crew event: review the new crew reports. Update the plan if they change it, then rewrite the digest. Identify any decision that needs the user.",
