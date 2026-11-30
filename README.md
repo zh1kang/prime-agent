@@ -18,6 +18,9 @@
 - **Unified Multi-Provider Streaming:** Run native API models alongside CLI-backed agents from one daemon and TUI — **Antigravity (`agy acp`)** with live chain-of-thought and tool telemetry + `session/load` resume, **Cursor (`cursor-agent`)**, official **Claude Code CLI (`claude`)**, **Codex**, and **Prime Inference** — with resume-safe prompt caching across providers.
 - **Persistent Project Captains (`F6` / `F7`):** Durable SQLite WAL (`synchronous=FULL`) project orchestration with a 4-tab hub (`Overview`, `Digest`, `Drive`, `Factories`), `F7` crew switcher, selectable bottom dock, human-readable run naming, live drill-in directly into active factory step subagents, mid-turn steering (`Enter` steer / `Alt+Enter` server-side queue) + image attachments, 1-key structured escalation cards, spend/token budgets, cron schedules, GitHub PR/CI watches, and inline diff review triage (`o`/`r`/`i` + `R` rollback).
 - **Compiled Finite-State Machine (FSM) Factories:** Typed `machine.toml` v1 pipelines with a 3-choice onboarding flow, interactive visual chart composer, deterministic Python gates (`validate`, `sanitize-diff`) before frontier models, cross-family adversarial `review-triad` (Claude + Codex + Gemini), error-signature anti-spin breakers, and dual output binding (`rlm.factory.emit` for native RLM models; fenced `` ```factory-outputs `` JSON / emit-file extraction for CLI-backed agents).
+- **Plan, Then Implement:** The Captain plans and decides, and crew writers implement. A writer crew member that names no model runs on `anthropic/claude-opus-5-5` at `high` thinking; a named model, a specialist, or a factory machine keeps its own. When that quota pool is empty, the model router moves the job to a healthy model of the same tier.
+- **Project Switching Without Lost State:** Each project keeps its own chat, working directory, and model. A chat you return to mid-turn shows its live thinking and tool activity at once, events the snapshot already holds are not applied twice, and a chat whose turn ended while it attached reloads itself instead of staying on "Working".
+- **Waits That Cost No Tokens:** The loader reads `Waiting` after 15 s of a silent stream and names the shell or tool it waits on. A background shell that exits wakes its session once, also when its kernel was released, and a running shell keeps its worker resident. `Ctrl+W` on an empty prompt drops the wait on one shell without stopping it.
 - **Decoupled Code Approval vs. Live Model Policy:** Approval covers code and control flow via SHA-256 snapshots frozen at dispatch (eliminating TOCTOU races), while model and thinking-level overrides live in a SQLite model overlay — letting you or the Captain hot-swap models across every FSM stage live without invalidating approved digests or disturbing in-flight runs.
 - **Untracked-Safe Isolated Git Worktrees:** Writer tasks fork from temporary `GIT_INDEX_FILE` snapshots (`refs/pa/bases/`, excluding `.prime/`) and record pre-turn checkpoints (`refs/pa/checkpoints/`) so uncommitted repositories fork and roll back cleanly without mutating your branch.
 - **Aggressive Token & Prompt-Cache Hygiene:**
@@ -31,16 +34,16 @@ Requires Rust (stable) and Python 3 (`uv` for `prime-agent-runtime` tests):
 ```bash
 git clone https://github.com/zh1kang/prime-agent.git
 cd prime-agent
-cargo build --locked -p radiata-cli
 
-# Install locally (retains `pa` / `prime-agent` compatibility alongside `radiata`)
-mkdir -p ~/.local/share/pa-harness ~/.local/bin
-cp target/debug/prime-agent ~/.local/share/pa-harness/prime-agent.new
-mv -f ~/.local/share/pa-harness/prime-agent.new ~/.local/share/pa-harness/prime-agent
-ln -sf ~/.local/bin/pa ~/.local/bin/radiata
+# Optimized local build (release speed, no LTO, incremental)
+cargo build --profile local -p radiata-cli
+
+# Install the newest build and the Python runtime into ~/.local/share/pa-harness
+./scripts/install-local.sh
 ```
 
-You can also use `./install-rust.sh` to build and wire the launcher scripts and `radiata` symlink automatically.
+`./install-rust.sh` builds and wires the launcher scripts and the `radiata` symlink on a new machine.
+A running daemon keeps the binary it started with. After an install, run `radiata reload` (it installs the newest build and restarts the daemon, which stops running agents) or `radiata shutdown` and start `radiata` again.
 
 ## Getting Started
 
@@ -65,6 +68,10 @@ On first launch, run `/login` to connect your API keys or local provider CLIs (`
 | `Shift+F7` | Jump straight back to the Captain chat |
 | `/fsm` | Open the project FSM review & interactive diagram editor |
 | `/absorb [query] [--focus …]` | Absorb distilled context from one or more prior chats into the current chat |
+| `m` on a paused run (factory page) | Answer list: Resume, Stop, or a typed reviewer note |
+| `/concise [on\|off]` | Short, direct model replies (default on; also in `/settings`) |
+| `Ctrl+O` | Cycle chat detail: overview, details, all thinking |
+| `Ctrl+W` (empty prompt) | Stop waiting on one background shell; the shell keeps running |
 | `Ctrl+L` / `/model` | Floating model + thinking-level picker |
 | `Alt+A` | Expand/focus the bottom activity dock |
 | `radiata --resume [id]` | Resume a native session |
