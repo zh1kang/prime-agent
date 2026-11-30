@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import os
 import subprocess
@@ -383,6 +384,12 @@ RATE_WAIT = model_router.RATE_LIMIT_COOLDOWN_SECONDS
 
 
 class PinnedTierAndQuotaAwareTest(unittest.TestCase):
+    def test_a_model_with_no_thinking_levels_is_routed_with_thinking_off(self) -> None:
+        # A spawn refuses a thinking level its model does not list; Cursor's
+        # composer models list none.
+        levels = {c.model: c.thinking for c in model_router.CATALOG if c.model.startswith("cursor/composer-")}
+        self.assertEqual(levels, {"cursor/composer-2.5": "off", "cursor/composer-2.5-fast": "off"})
+
     def setUp(self) -> None:
         self.available = _providers("claude", "codex", "antigravity", "cursor")
 
@@ -699,19 +706,24 @@ class RouterFactoryTest(_ExecutorTestCase):
         )
 
     def _quota(self, *, gemini: float, claude_gpt: float, codex: float) -> str:
+        # The executor reads the wall clock, so these windows reset after the real now.
+        def later(hours: float) -> str:
+            moment = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=hours)
+            return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
         return json.dumps(
             [
                 {
                     "provider": "antigravity",
                     "extraRateWindows": [
-                        {"label": "Gemini weekly", "usedPercent": gemini, "resetsAt": RESET_SOON},
-                        {"label": "Claude/GPT weekly", "usedPercent": claude_gpt, "resetsAt": RESET_WEEK},
+                        {"label": "Gemini weekly", "usedPercent": gemini, "resetsAt": later(3)},
+                        {"label": "Claude/GPT weekly", "usedPercent": claude_gpt, "resetsAt": later(120)},
                     ],
                 },
                 {
                     "provider": "codex",
                     "rateWindowLabels": {"primary": "Weekly"},
-                    "usage": {"primary": {"usedPercent": codex, "resetsAt": RESET_SOON}},
+                    "usage": {"primary": {"usedPercent": codex, "resetsAt": later(3)}},
                 },
             ]
         )

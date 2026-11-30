@@ -151,7 +151,9 @@ class ModelCandidate:
 
 
 # Relative output prices keep the ladder frugal inside a tier. The same model
-# can sit at more than one tier when only the thinking effort changes.
+# can sit at more than one tier when only the thinking effort changes. The
+# thinking level is one the model accepts: a spawn refuses any other, so a
+# model with no thinking levels carries "off".
 CATALOG: tuple[ModelCandidate, ...] = (
     ModelCandidate("anthropic/claude-opus-5-5", "frontier", "claude", "claude", 25.0, "high"),
     ModelCandidate("openai-codex/gpt-6.1-sol", "frontier", "codex", "codex", 16.0, "high"),
@@ -168,11 +170,11 @@ CATALOG: tuple[ModelCandidate, ...] = (
     ModelCandidate("openai-codex/gpt-6-luna", "balanced", "codex", "codex", 8.0, "medium"),
     ModelCandidate("antigravity/gemini-4-argon", "balanced", "antigravity-gemini", "antigravity", 10.0, "medium"),
     ModelCandidate("antigravity/gpt-oss-120b", "balanced", "antigravity-claude-gpt", "antigravity", 8.0, "medium"),
-    ModelCandidate("cursor/composer-2.5", "balanced", "cursor", "cursor", 6.0, "medium"),
+    ModelCandidate("cursor/composer-2.5", "balanced", "cursor", "cursor", 6.0, "off"),
     ModelCandidate("anthropic/claude-haiku-4-5", "fast", "claude", "claude", 5.0, "low"),
     ModelCandidate("openai-codex/gpt-5.4-mini", "fast", "codex", "codex", 2.0, "low"),
     ModelCandidate("antigravity/gemini-3.8-flash", "fast", "antigravity-gemini", "antigravity", 3.0, "low"),
-    ModelCandidate("cursor/composer-2.5-fast", "fast", "cursor", "cursor", 6.0, "low"),
+    ModelCandidate("cursor/composer-2.5-fast", "fast", "cursor", "cursor", 6.0, "off"),
 )
 
 
