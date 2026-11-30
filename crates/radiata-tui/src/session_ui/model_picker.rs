@@ -84,7 +84,10 @@ fn picked_thinking(effort: Option<&str>, current: &str) -> String {
 impl SessionUi {
     /// The catalog entry for the current model (the `/fast` eligibility check needs the provider
     /// and api): the provider-aware match of [`find_current_model_entry`].
-    pub(super) fn current_model_entry(&self, view: &AgentView) -> Option<&radiata_types::ai::Model> {
+    pub(super) fn current_model_entry(
+        &self,
+        view: &AgentView,
+    ) -> Option<&radiata_types::ai::Model> {
         let model_id = view.chrome.model_id.as_deref()?;
         find_current_model_entry(
             &self.model_catalog,
@@ -639,8 +642,9 @@ impl SessionUi {
                     // The switch succeeded; the state read did not: render the requested
                     // level, never the previous model's stale suffix.
                     Err(_) => {
-                        view.chrome.thinking_suffix = radiata_types::ai::thinking_level_from_str(level)
-                            .map(|parsed| parsed.wire_name().to_string());
+                        view.chrome.thinking_suffix =
+                            radiata_types::ai::thinking_level_from_str(level)
+                                .map(|parsed| parsed.wire_name().to_string());
                     }
                 }
                 self.sync_captain_chat_thinking(level);

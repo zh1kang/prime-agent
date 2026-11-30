@@ -477,6 +477,16 @@ impl InteractiveOptions {
         }
         config
     }
+
+    /// The options for opening another saved chat from a running one. The open
+    /// chat's model, provider, key, and thinking level stay behind: sent on the
+    /// create they read as explicit flags, and an explicit flag skips restoring
+    /// the opened session's own model. A startup `--resume` keeps its flags.
+    #[must_use]
+    pub fn for_chat_swap(mut self) -> Self {
+        self.model_selection = ModelSelection::default();
+        self
+    }
 }
 
 /// Result of an interactive run: session identity plus, in headless mode, the rendered frames.

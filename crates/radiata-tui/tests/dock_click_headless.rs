@@ -223,7 +223,12 @@ fn locate(frames: &[String], needle: &str) -> Option<(usize, usize)> {
 /// multi-byte, so the byte offset a `find` returns would land wide of the marked cell.
 fn visible_col(line: &str, needle: &str) -> Option<usize> {
     let byte = line.find(needle)?;
-    Some(line[..byte].chars().map(radiata_tui::width::char_width).sum())
+    Some(
+        line[..byte]
+            .chars()
+            .map(radiata_tui::width::char_width)
+            .sum(),
+    )
 }
 
 /// The focused Enter's dispatch, arrived at by the mouse.

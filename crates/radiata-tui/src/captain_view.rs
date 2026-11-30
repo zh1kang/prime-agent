@@ -2858,10 +2858,7 @@ impl CaptainView {
         if setup.step == 0 && setup.brief.trim().is_empty() {
             return;
         }
-        let root = setup
-            .root
-            .as_deref()
-            .unwrap_or(&self.snapshot.current_root);
+        let root = setup.root.as_deref().unwrap_or(&self.snapshot.current_root);
         let draft = SavedSetupDraft::from_setup(root, setup);
         if let Err(error) = self.drafts.put(draft) {
             self.error = Some(error);
@@ -3870,7 +3867,11 @@ impl CaptainView {
             self.set_tab(tab);
             return CaptainAction::None;
         }
-        if !on_rail_add && key == "i" && self.tab == Tab::Overview && self.selected_project().is_some() {
+        if !on_rail_add
+            && key == "i"
+            && self.tab == Tab::Overview
+            && self.selected_project().is_some()
+        {
             self.inbox = Some(0);
             self.help = false;
             return CaptainAction::None;
@@ -5659,7 +5660,10 @@ impl CaptainView {
                 "draft" | "changed" | "denied" => CaptainAction::Act {
                     op: "factory-approve".into(),
                     args: json!({"project": review.project, "name": review.name, "digest": review.reviewed}),
-                    done: format!("Approved this version of {}. Captain notified.", review.name),
+                    done: format!(
+                        "Approved this version of {}. Captain notified.",
+                        review.name
+                    ),
                 },
                 "approved" => {
                     self.notice = Some("This version is approved.".into());
@@ -5685,7 +5689,8 @@ impl CaptainView {
                     CaptainAction::None
                 }
                 "approved" => {
-                    self.notice = Some("Already approved. Press c to request changes or D to delete.".into());
+                    self.notice =
+                        Some("Already approved. Press c to request changes or D to delete.".into());
                     CaptainAction::None
                 }
                 _ => {
@@ -6329,11 +6334,9 @@ impl CaptainView {
     fn render_rail(&self, theme: &Theme, width: usize, rows: usize) -> Vec<Line> {
         let archived = self.archived_project_count();
         let header_add = "+ add";
-        let header_gap = width.saturating_sub(3 + str_width("projects") + str_width(header_add) + 1);
-        let mut header = vec![
-            Span::raw("   "),
-            theme.fg_span(ThemeColor::Dim, "projects"),
-        ];
+        let header_gap =
+            width.saturating_sub(3 + str_width("projects") + str_width(header_add) + 1);
+        let mut header = vec![Span::raw("   "), theme.fg_span(ThemeColor::Dim, "projects")];
         if header_gap >= 1 {
             header.push(Span::raw(" ".repeat(header_gap)));
             header.push(theme.fg_span(ThemeColor::Dim, header_add));
@@ -6396,11 +6399,11 @@ impl CaptainView {
                 (queued, "◷"),
                 (done, "✓"),
             ]
-                .iter()
-                .filter(|(n, _)| *n > 0)
-                .map(|(n, g)| format!("{g}{n}"))
-                .collect::<Vec<_>>()
-                .join(" ");
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, g)| format!("{g}{n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
             let marker = if selected && self.focus == Focus::Projects && !self.rail_add_selected {
                 "›"
             } else if selected {
@@ -6440,10 +6443,7 @@ impl CaptainView {
         let add_selected = self.rail_add_selected && self.focus == Focus::Projects;
         let add_row = vec![
             Span::raw(" "),
-            theme.bold(theme.fg_span(
-                ThemeColor::Accent,
-                if add_selected { "›" } else { " " },
-            )),
+            theme.bold(theme.fg_span(ThemeColor::Accent, if add_selected { "›" } else { " " })),
             Span::raw(" "),
             if add_selected {
                 theme.bold(theme.fg_span(ThemeColor::Accent, "+ Add project…"))
@@ -7284,7 +7284,11 @@ impl CaptainView {
             }
             out.push(truncate_line(&steps, width, ""));
             if let Some(root) = &setup.root {
-                let suffix = if setup.create_dir { " (new folder)" } else { "" };
+                let suffix = if setup.create_dir {
+                    " (new folder)"
+                } else {
+                    ""
+                };
                 out.push(truncate_line(
                     &vec![
                         Span::raw(" "),
@@ -7421,7 +7425,11 @@ impl CaptainView {
             Confirm::Create(setup) => {
                 let mut rows = Vec::new();
                 if let Some(root) = &setup.root {
-                    let suffix = if setup.create_dir { " (new folder)" } else { "" };
+                    let suffix = if setup.create_dir {
+                        " (new folder)"
+                    } else {
+                        ""
+                    };
                     rows.push(format!("Folder: {}{suffix}", display_path(root)));
                 }
                 rows.extend([

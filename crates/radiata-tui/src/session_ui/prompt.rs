@@ -409,14 +409,15 @@ impl SessionUi {
         // everything else a follow-up; a reply that merely starts with "/" is not a command.
         if view.side_pane.is_some() {
             let registry = SlashCommandRegistry::builtin();
-            let is_command = radiata_types::slash_commands::parse_slash_command(text)
-                .is_some_and(|(name, _)| {
+            let is_command = radiata_types::slash_commands::parse_slash_command(text).is_some_and(
+                |(name, _)| {
                     registry.is_builtin(&name)
                         || matches!(
                             name.as_str(),
                             "help" | "concise" | "list" | "switch" | "exit"
                         )
-                });
+                },
+            );
             if is_command {
                 self.add_side_notice(
                     text,
@@ -776,7 +777,9 @@ impl SessionUi {
                     images: order.images.clone(),
                     streaming_behavior: Some(match order.behavior {
                         SubmitBehavior::Steer => radiata_types::daemon::StreamingBehavior::Steer,
-                        SubmitBehavior::FollowUp => radiata_types::daemon::StreamingBehavior::FollowUp,
+                        SubmitBehavior::FollowUp => {
+                            radiata_types::daemon::StreamingBehavior::FollowUp
+                        }
                     }),
                     queue_if_busy: Some(true),
                     expand_prompt_templates: None,

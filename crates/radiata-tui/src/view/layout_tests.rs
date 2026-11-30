@@ -1081,6 +1081,36 @@ fn a_silent_open_stream_reads_waiting_until_output_resumes() {
 }
 
 #[test]
+fn a_named_wait_leaves_the_loader_when_output_resumes() {
+    use crate::chat::WorkingState;
+    let mut view = AgentView::new(crate::theme::Theme::builtin(
+        "prime",
+        crate::theme::ColorMode::TrueColor,
+    ));
+    view.working = Some(WorkingState {
+        activity: "Waiting",
+        message: Some("Waiting on `cargo test` \u{b7} ctrl+w stops the wait".into()),
+        download: false,
+        tokens: 0,
+        elapsed_secs: 0,
+    });
+    crate::session_ui::SessionUi::track_stream_activity(
+        &serde_json::json!({"type": "thinking_delta"}),
+        &mut view,
+    );
+    let working = view.working.as_ref().expect("loader");
+    assert_eq!(working.activity, "Thinking");
+    assert_eq!(working.message, None, "the wait name must not outlive the wait");
+    // A tool's own message is not a wait name and stays.
+    view.working.as_mut().unwrap().message = Some("\u{25b8} run_command ls \u{b7}".into());
+    crate::session_ui::SessionUi::track_stream_activity(
+        &serde_json::json!({"type": "thinking_delta"}),
+        &mut view,
+    );
+    assert!(view.working.as_ref().unwrap().message.is_some());
+}
+
+#[test]
 fn a_running_tool_label_is_not_rewritten_by_the_quiet_gap() {
     use crate::chat::WorkingState;
     let mut view = AgentView::new(crate::theme::Theme::builtin(

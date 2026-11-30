@@ -135,8 +135,10 @@ pub(crate) fn client_event_from_value(value: &Value) -> Option<DaemonClientEvent
             meta_generation: value
                 .get("meta")
                 .and_then(|meta| {
-                    meta.get("generation")
-                        .or_else(|| meta.get("cursor").and_then(|cursor| cursor.get("generation")))
+                    meta.get("generation").or_else(|| {
+                        meta.get("cursor")
+                            .and_then(|cursor| cursor.get("generation"))
+                    })
                 })
                 .and_then(Value::as_str)
                 .filter(|gen| !gen.is_empty())

@@ -7,10 +7,9 @@ use crate::router_view::{RouterView, RouterViewAction};
 
 impl SessionUi {
     pub(super) fn open_router_view(&mut self, view: &mut AgentView, refresh: bool) {
-        let stale = self
-            .usage_cache
-            .as_ref()
-            .is_none_or(|(_, fetched_at)| fetched_at.elapsed() >= std::time::Duration::from_secs(60));
+        let stale = self.usage_cache.as_ref().is_none_or(|(_, fetched_at)| {
+            fetched_at.elapsed() >= std::time::Duration::from_secs(60)
+        });
         if refresh || (stale && self.usage_fetch.is_none()) {
             self.restart_usage_fetch();
         }

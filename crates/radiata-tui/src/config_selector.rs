@@ -53,6 +53,8 @@ pub enum SelectorKind {
     ResourceConfig,
     /// The `/effort` picker: single-select semantics, Enter applies.
     Effort,
+    /// A question: one option, or a typed answer on the last row.
+    Question,
 }
 
 impl SelectorKind {
@@ -67,6 +69,7 @@ impl SelectorKind {
                 "Thinking Level",
                 &[("enter", "select"), ("escape", "close")],
             ),
+            SelectorKind::Question => ("Question", &[("enter", "answer"), ("escape", "close")]),
         }
     }
 }
@@ -130,6 +133,16 @@ impl ConfigSelector {
     pub fn paste(&mut self, text: &str) {
         self.search.paste(text);
         self.apply_filter();
+    }
+
+    /// The key of the selected item row.
+    #[must_use]
+    pub fn selected_item_key(&self) -> Option<&str> {
+        let row_index = *self.filtered.get(self.selected)?;
+        match self.rows.get(row_index)? {
+            SelectorRow::Item { key, .. } => Some(key.as_str()),
+            SelectorRow::Group(_) | SelectorRow::Subgroup(_) => None,
+        }
     }
 
     /// The checked state of one item row.
@@ -474,6 +487,7 @@ impl ConfigSelector {
         match self.kind {
             SelectorKind::ResourceConfig => "Type to filter resources",
             SelectorKind::Effort => "Type to filter levels",
+            SelectorKind::Question => "Type to filter answers",
         }
     }
 
@@ -482,6 +496,7 @@ impl ConfigSelector {
         match self.kind {
             SelectorKind::ResourceConfig => "No resources found",
             SelectorKind::Effort => "No matching levels",
+            SelectorKind::Question => "No matching answers",
         }
     }
 

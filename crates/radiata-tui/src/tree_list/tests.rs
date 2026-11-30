@@ -25,21 +25,23 @@ fn message_node(id: &str, parent: Option<&str>, timestamp: &str, text: &str) -> 
 fn assistant_node(id: &str, parent: Option<&str>, timestamp: &str) -> TreeNodeData {
     TreeNodeData {
         entry: FileEntry::Message {
-            message: radiata_types::session::AgentMessage::Assistant(radiata_types::ai::AssistantMessage {
-                content: vec![],
-                api: "openai-completions".to_string(),
-                provider: "openai".to_string(),
-                model: "m".to_string(),
-                response_model: None,
-                response_id: None,
-                diagnostics: None,
-                usage: radiata_types::ai::Usage::default(),
-                stop_reason: radiata_types::ai::StopReason::Stop,
-                stop_reason_raw: None,
-                error_message: None,
-                timestamp: 0,
-                rest: Map::default(),
-            }),
+            message: radiata_types::session::AgentMessage::Assistant(
+                radiata_types::ai::AssistantMessage {
+                    content: vec![],
+                    api: "openai-completions".to_string(),
+                    provider: "openai".to_string(),
+                    model: "m".to_string(),
+                    response_model: None,
+                    response_id: None,
+                    diagnostics: None,
+                    usage: radiata_types::ai::Usage::default(),
+                    stop_reason: radiata_types::ai::StopReason::Stop,
+                    stop_reason_raw: None,
+                    error_message: None,
+                    timestamp: 0,
+                    rest: Map::default(),
+                },
+            ),
             base: radiata_types::session::EntryBase {
                 id: Some(id.to_string()),
                 parent_id: parent.map(str::to_string),

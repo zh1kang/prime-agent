@@ -260,11 +260,7 @@ impl FolderPicker {
         out
     }
 
-    pub(super) fn handle_key(
-        &mut self,
-        key: &str,
-        kb: &KeybindingsManager,
-    ) -> FolderPickResult {
+    pub(super) fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> FolderPickResult {
         if kb.matches(key, "tui.select.cancel") || key == "ctrl+c" {
             return FolderPickResult::Cancel;
         }
@@ -346,12 +342,7 @@ impl FolderPicker {
         FolderPickResult::Stay
     }
 
-    pub(super) fn render(
-        &self,
-        theme: &Theme,
-        width: usize,
-        rows_budget: usize,
-    ) -> Vec<Line> {
+    pub(super) fn render(&self, theme: &Theme, width: usize, rows_budget: usize) -> Vec<Line> {
         let mut out: Vec<Line> = Vec::new();
         let visible_dir_count = self
             .entries
@@ -456,7 +447,9 @@ impl FolderPicker {
                         theme.fg_span(ThemeColor::Text, name.clone()),
                         theme.fg_span(ThemeColor::Dim, "/"),
                     ];
-                    let badge = captain.as_ref().map(|(_, cname)| format!("[Captain: {cname}]"));
+                    let badge = captain
+                        .as_ref()
+                        .map(|(_, cname)| format!("[Captain: {cname}]"));
                     let mut trailing: Vec<MenuSegment<'_>> = Vec::new();
                     if *is_git {
                         trailing.push(MenuSegment::themed(ThemeColor::Muted, "git"));

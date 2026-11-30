@@ -108,7 +108,7 @@ fn the_list_renders_columned_rows_and_one_hint() {
         "the close hint appears once: {text:?}"
     );
     assert!(text.iter().any(|row| row
-        .contains("\u{2191}/\u{2193} move \u{b7} Enter/\u{2192} open \u{b7} \u{2190}/Esc close")));
+        .contains("\u{2191}/\u{2193} move \u{b7} Enter/\u{2192} open \u{b7} r reply \u{b7} \u{2190}/Esc close")));
     for line in &frame {
         assert!(crate::width::spans_width(line) <= 70);
     }
@@ -124,8 +124,8 @@ fn the_list_hint_drops_unbound_keys() {
     let frame = view.render(&theme(), 70, &kb);
     let text = frame_text(&frame);
     assert!(
-        text.iter()
-            .any(|row| row.contains("\u{2191}/\u{2193} move \u{b7} Enter open \u{b7} Esc close")),
+        text.iter().any(|row| row
+            .contains("\u{2191}/\u{2193} move \u{b7} Enter open \u{b7} r reply \u{b7} Esc close")),
         "the emptied open and back bindings drop their arrows: {text:?}"
     );
 }
@@ -386,7 +386,7 @@ fn the_detail_is_one_metadata_row_the_command_and_the_output() {
     assert!(!joined.contains('\x1b'));
     assert!(text.iter().any(|row| row.contains("Cancel command")));
     assert!(text.iter().any(|row| row.contains(
-        "\u{2191}/\u{2193} scroll \u{b7} Enter run \u{b7} \u{2190} back \u{b7} Esc close"
+        "\u{2191}/\u{2193} scroll \u{b7} r reply \u{b7} Enter run \u{b7} \u{2190} back \u{b7} Esc close"
     )));
 }
 
@@ -418,9 +418,9 @@ fn the_finished_detail_has_no_action_and_no_run_hint() {
     let text = frame_text(&frame);
     assert!(!text.iter().any(|row| row.contains("Cancel command")));
     assert!(
-        text.iter()
-            .any(|row| row
-                .contains("\u{2191}/\u{2193} scroll \u{b7} \u{2190} back \u{b7} Esc close")),
+        text.iter().any(|row| row.contains(
+            "\u{2191}/\u{2193} scroll \u{b7} r reply \u{b7} \u{2190} back \u{b7} Esc close"
+        )),
         "no run key without an action: {text:?}"
     );
 }
@@ -1246,6 +1246,25 @@ fn running_shell_counts_skip_finished_shells() {
         ShellCounts {
             running: 2,
             persistent: 1,
+        }
+    );
+}
+
+/// `r` opens a composer; Enter sends the typed reply for that shell.
+#[test]
+fn reply_key_names_the_selected_shell() {
+    let mut view = BashView::new(activities(), 24);
+    view.select("a");
+    assert_eq!(view.handle_key("r", &kb()), BashViewAction::None);
+    assert_eq!(view.handle_key("o", &kb()), BashViewAction::None);
+    assert_eq!(view.handle_key("k", &kb()), BashViewAction::None);
+    assert_eq!(
+        view.handle_key("enter", &kb()),
+        BashViewAction::SendReply {
+            id: "a".into(),
+            command: "cargo build --release".into(),
+            text: "ok".into(),
+            output: String::new(),
         }
     );
 }

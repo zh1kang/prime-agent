@@ -106,6 +106,29 @@ pub(crate) fn image_block_bytes(block: &Value) -> usize {
         )
 }
 
+/// A tool that launches crew-style subagents. These show in the status dock
+/// while they run, instead of only as a generic tool row.
+#[must_use]
+pub fn is_subagent_tool(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("subagent")
+        || name == "spawn"
+        || name.ends_with(".spawn")
+        || name == "delegate"
+        || name == "agent"
+        || name == "task"
+}
+
+/// Header label for a tool card. Subagent launches read as crew work.
+#[must_use]
+pub fn tool_display_name(name: &str) -> String {
+    if is_subagent_tool(name) {
+        format!("crew \u{b7} {name}")
+    } else {
+        name.to_string()
+    }
+}
+
 /// The animated working icon glyph.
 #[must_use]
 pub fn working_icon(frame: usize) -> &'static str {
@@ -172,7 +195,7 @@ pub(crate) fn panel_header(card: &ToolCallCard, frame: usize, theme: &Theme) -> 
     use crate::theme::ThemeColor::{BashMode, Dim, Error, Muted, Success};
     let muted = theme.fg_style(Muted);
     let dim = theme.fg_style(Dim);
-    let mut header: Line = vec![Span::styled(card.name.clone(), muted)];
+    let mut header: Line = vec![Span::styled(tool_display_name(&card.name), muted)];
     header.push(Span::styled(" \u{00b7} ".to_string(), dim));
     let status: Line = match panel_status(card) {
         PanelStatus::Error => vec![Span::styled("error".to_string(), theme.fg_style(Error))],

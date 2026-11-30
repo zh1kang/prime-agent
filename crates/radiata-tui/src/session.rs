@@ -162,7 +162,9 @@ pub fn entry_to_items(entry: &FileEntry) -> Vec<TranscriptItem> {
 /// Rebuild the `role: "custom"` wire message shape from a persisted
 /// `custom_message` entry (the same rejoin the daemon session store and
 /// the TS session manager perform on load).
-fn custom_message_wire_value(payload: &radiata_types::session::CustomMessageEntry) -> serde_json::Value {
+fn custom_message_wire_value(
+    payload: &radiata_types::session::CustomMessageEntry,
+) -> serde_json::Value {
     let content = match serde_json::to_value(&payload.content) {
         Ok(value) => value,
         Err(_) => serde_json::Value::Null,
@@ -283,7 +285,9 @@ fn user_display_text(content: &radiata_types::ai::UserContent) -> String {
     }
     match content {
         radiata_types::ai::UserContent::Text(text) if !text.is_empty() => "[image]".to_string(),
-        radiata_types::ai::UserContent::Blocks(blocks) if !blocks.is_empty() => "[image]".to_string(),
+        radiata_types::ai::UserContent::Blocks(blocks) if !blocks.is_empty() => {
+            "[image]".to_string()
+        }
         _ => String::new(),
     }
 }

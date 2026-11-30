@@ -550,6 +550,13 @@ pub(crate) struct SessionUi {
     /// when it lands on the same row without a drag between.
     pub(crate) pressed_click: Option<PressedClick>,
     click_adoption_emitted: bool,
+    /// Shells whose wait the user dismissed. The shell keeps running.
+    stopped_shells: HashSet<String>,
+    /// When the last event of the attached session arrived (the attach counts).
+    last_session_event_at: Option<std::time::Instant>,
+    /// Since when the roster has reported the attached session idle while this
+    /// view still shows a running turn.
+    roster_idle_since: Option<std::time::Instant>,
 }
 
 /// The reattach outcome for `reattach_after_recovery`: the budget expiry (a queued attach waiting
@@ -772,9 +779,9 @@ impl SessionUi {
             );
             return;
         }
-        let Ok(tier) =
-            serde_json::from_value::<radiata_types::ai::ServiceTier>(Value::String(requested.clone()))
-        else {
+        let Ok(tier) = serde_json::from_value::<radiata_types::ai::ServiceTier>(Value::String(
+            requested.clone(),
+        )) else {
             self.error_row(&format!("Unknown service tier: {requested}"), view);
             return;
         };

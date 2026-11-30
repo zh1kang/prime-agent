@@ -372,7 +372,11 @@ impl PaThread {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let message = stderr.trim();
             return Err(if message.is_empty() {
-                format!("radiata thread {} exited with {}", args.join(" "), output.status)
+                format!(
+                    "radiata thread {} exited with {}",
+                    args.join(" "),
+                    output.status
+                )
             } else {
                 message.lines().last().unwrap_or(message).to_owned()
             });

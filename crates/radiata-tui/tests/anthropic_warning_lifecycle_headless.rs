@@ -368,7 +368,9 @@ impl radiata_tui::provider_auth::ProviderAuthCommands for SubscriptionAuth {
         _panel: radiata_tui::auth_panel::AuthPanelHandle,
     ) -> radiata_tui::provider_auth::ProviderAuthFuture {
         Box::pin(async move {
-            radiata_tui::provider_auth::ProviderAuthOutcome::Status("Connected to Anthropic".to_string())
+            radiata_tui::provider_auth::ProviderAuthOutcome::Status(
+                "Connected to Anthropic".to_string(),
+            )
         })
     }
 
@@ -407,9 +409,9 @@ fn run_plan(
         width: 100,
         height: 30,
     };
-    let auth = Some(radiata_tui::provider_auth::ProviderAuthCommandsHandle(Arc::new(
-        SubscriptionAuth,
-    )));
+    let auth = Some(radiata_tui::provider_auth::ProviderAuthCommandsHandle(
+        Arc::new(SubscriptionAuth),
+    ));
     let outcome = runtime
         .block_on(run_interactive(
             InteractiveOptions {

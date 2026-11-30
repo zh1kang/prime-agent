@@ -814,7 +814,7 @@ fn loader_line_shape() {
         .iter()
         .map(|s| s.content.as_str())
         .collect::<String>();
-    assert!(text.contains("\u{283c} Writing \u{00b7} 1s \u{00b7} \u{2193} 72 tokens"));
+    assert!(text.contains("\u{2596} Writing \u{00b7} 1s \u{00b7} \u{2193} 72 tokens"));
 }
 
 /// The gap resets to default fg instead of carrying the label color over the gap.
@@ -835,7 +835,7 @@ fn loader_gap_between_spinner_and_label_is_unstyled() {
         rows[1][..4],
         [
             Span::styled(" ", Style::default()),
-            Span::styled(LOADER_FRAMES[0], accent),
+            Span::styled(PIXEL_GRID_FRAMES[0], accent),
             Span::raw(" "),
             Span::styled("Writing \u{00b7} 1s \u{00b7} \u{2193} 72 tokens", muted),
         ]
@@ -858,7 +858,7 @@ fn loader_working_message_replaces_the_activity_label() {
         .map(|s| s.content.as_str())
         .collect::<String>();
     assert!(
-        text.contains("\u{283c} \u{203a} setting up python kernel (one-time, ~30s)\u{2026} 3s"),
+        text.contains("\u{2581} \u{203a} setting up python kernel (one-time, ~30s)\u{2026} 3s"),
         "got: {text}"
     );
     assert!(!text.contains("Executing"));
@@ -885,11 +885,20 @@ fn waiting_loader_uses_distinct_animation_and_clear_label() {
     };
     let think_rows = render_loader(&thinking, 4, &t, 100);
     let wait_rows = render_loader(&waiting, 4, &t, 100);
-    assert_eq!(think_rows[1][1], Span::styled(LOADER_FRAMES[4], t.fg_style(ThemeColor::Accent)));
-    assert_eq!(wait_rows[1][1], Span::styled(WAITING_FRAMES[1], t.fg_style(ThemeColor::Warning)));
+    assert_eq!(
+        think_rows[1][1],
+        Span::styled(LOADER_FRAMES[4], t.fg_style(ThemeColor::Accent))
+    );
+    assert_eq!(
+        wait_rows[1][1],
+        Span::styled(WAITING_FRAMES[1], t.fg_style(ThemeColor::Warning))
+    );
     assert_ne!(think_rows[1][1].content, wait_rows[1][1].content);
     let wait_text: String = wait_rows[1].iter().map(|s| s.content.as_str()).collect();
-    assert!(wait_text.contains("Waiting for model \u{00b7} 4s"), "got: {wait_text}");
+    assert!(
+        wait_text.contains("Waiting for model \u{00b7} 4s"),
+        "got: {wait_text}"
+    );
 
     let waiting_cli = WorkingState {
         activity: "Waiting",
@@ -899,7 +908,10 @@ fn waiting_loader_uses_distinct_animation_and_clear_label() {
         elapsed_secs: 18,
     };
     let cli_rows = render_loader(&waiting_cli, 8, &t, 100);
-    assert_eq!(cli_rows[1][1], Span::styled(WAITING_FRAMES[2], t.fg_style(ThemeColor::Warning)));
+    assert_eq!(
+        cli_rows[1][1],
+        Span::styled(WAITING_FRAMES[2], t.fg_style(ThemeColor::Warning))
+    );
     let cli_text: String = cli_rows[1].iter().map(|s| s.content.as_str()).collect();
     assert!(
         cli_text.contains("Waiting on \u{25b8} bash cargo test \u{00b7} 18s"),

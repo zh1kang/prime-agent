@@ -313,11 +313,16 @@ impl SessionUi {
                 view.overlay = None;
                 self.dirty = true;
             }
-            Some(ChoicePickerAction::Apply { purpose, key }) => {
+            Some(ChoicePickerAction::Apply {
+                purpose,
+                key,
+                answer,
+            }) => {
                 view.overlay = None;
                 self.dirty = true;
                 match purpose {
                     ChoicePurpose::Effort => self.apply_thinking_level(&key, view).await,
+                    ChoicePurpose::Ask => self.apply_ask(&answer, view)?,
                 }
             }
         }
@@ -377,6 +382,12 @@ impl SessionUi {
                 }
                 if parent {
                     self.open_parent_chat(view);
+                    return Ok(());
+                }
+                if key_id == "ctrl+w" && view.editor.get_text().is_empty() && self.stop_one_watch()
+                {
+                    self.name_the_wait(view);
+                    self.dirty = true;
                     return Ok(());
                 }
                 let step = {

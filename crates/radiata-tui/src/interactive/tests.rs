@@ -179,6 +179,25 @@ fn create_config_names_the_interactive_execution_mode() {
 }
 
 #[test]
+fn a_chat_swap_leaves_the_open_chats_model_behind_and_a_startup_resume_keeps_its_flags() {
+    let opts = options(ModelSelection {
+        provider: Some("cursor".into()),
+        model: Some("grok-4.7".into()),
+        thinking: Some(radiata_types::ai::ModelThinkingLevel::High),
+        ..Default::default()
+    });
+    let startup = opts.create_config();
+    assert_eq!(startup["model"], "grok-4.7");
+    assert_eq!(startup["provider"], "cursor");
+    assert_eq!(startup["thinking"], "high");
+    let swapped = opts.for_chat_swap().create_config();
+    assert!(swapped.get("model").is_none(), "{swapped}");
+    assert!(swapped.get("provider").is_none(), "{swapped}");
+    assert!(swapped.get("apiKey").is_none(), "{swapped}");
+    assert!(swapped.get("thinking").is_none(), "{swapped}");
+}
+
+#[test]
 fn create_config_omits_thinking_when_no_flag_was_given() {
     let config = options(ModelSelection::default()).create_config();
     assert!(config.get("thinking").is_none());

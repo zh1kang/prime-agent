@@ -101,7 +101,7 @@ fn the_panel_renders_projects_details_and_crew_at_110_columns() {
             && all.contains("◐ slow-scan  paused · scan"),
         "the gates lead the Overview:\n{all}"
     );
-    let (first, second) = row("◐ parser-fix");
+    let (first, second) = row("◎ parser-fix");
     assert!(
         first.trim_end().ends_with("! needs you · chat"),
         "orthogonal activity and needs-you badge:\n{first}"
@@ -110,7 +110,7 @@ fn the_panel_renders_projects_details_and_crew_at_110_columns() {
         second.contains("needs you · NEEDS YOU: choose a grammar"),
         "{second}"
     );
-    let (first, second) = row("◐ slow-scan    ");
+    let (first, second) = row("◎ slow-scan    ");
     assert!(first.trim_end().ends_with("factory"), "{first}");
     assert!(
         second.contains("needs you · 1/3 · scan · Scan the tree"),
@@ -2807,7 +2807,7 @@ fn the_drive_lists_and_previews_reports_and_handoffs() {
         screen.contains("reports/c-fix.md") && screen.contains("handoffs/c-fix.json"),
         "the disk fallback lists both:\n{screen}"
     );
-    for _ in 0..4 {
+    for _ in 0..5 {
         view.handle_key("down", &kb());
     }
     let screen = text(&view.render(&theme(), 110, &kb())).join("\n");
@@ -3122,7 +3122,10 @@ fn folder_picker_badges_git_and_existing_captains_and_navigates() {
     assert!(rendered.contains("alpha-repo/"), "{rendered}");
     assert!(rendered.contains("git"), "{rendered}");
     assert!(rendered.contains("[Captain: Beta]"), "{rendered}");
-    assert!(!rendered.contains(".hidden/"), "dotfiles stay hidden until filtered");
+    assert!(
+        !rendered.contains(".hidden/"),
+        "dotfiles stay hidden until filtered"
+    );
 
     // Down to alpha-repo/, Tab descends into it, Left ascends back.
     view.handle_key("down", &kb());
@@ -3137,7 +3140,10 @@ fn folder_picker_badges_git_and_existing_captains_and_navigates() {
     let action = view.handle_key("enter", &kb());
     assert!(matches!(action, CaptainAction::None), "{action:?}");
     assert!(matches!(view.mode, Mode::Browse));
-    assert_eq!(view.selected_project().map(|p| p.id.as_str()), Some("proj-beta"));
+    assert_eq!(
+        view.selected_project().map(|p| p.id.as_str()),
+        Some("proj-beta")
+    );
 }
 
 #[test]
@@ -3169,7 +3175,10 @@ fn folder_picker_selects_existing_or_creates_new_folder_for_init_request() {
         view2.handle_key(ch, &kb());
     }
     let rendered = text(&view2.render(&theme(), 100, &kb())).join("\n");
-    assert!(rendered.contains("Create new folder \"newapp\" here"), "{rendered}");
+    assert!(
+        rendered.contains("Create new folder \"newapp\" here"),
+        "{rendered}"
+    );
     assert!(matches!(
         view2.handle_key("enter", &kb()),
         CaptainAction::LoadChoices { .. }

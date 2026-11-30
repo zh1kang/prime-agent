@@ -100,7 +100,10 @@ pub const PRESETS: &[PresetSpec] = &[
 
 pub const MODES: &[(&str, &str)] = &[
     ("auto", "Auto (reroute on 98%+ quota, errors & retries)"),
-    ("on", "Active (steer proactively on 90%+ quota & Switchyard)"),
+    (
+        "on",
+        "Active (steer proactively on 90%+ quota & Switchyard)",
+    ),
     ("off", "Off (always keep pinned models)"),
 ];
 
@@ -130,26 +133,146 @@ struct CatalogEntry {
 /// Mirrors `CATALOG` in `prime-agent-runtime/src/rlm/model_router.py`: the preview must rank the
 /// same candidates the router launches.
 const CATALOG: &[CatalogEntry] = &[
-    CatalogEntry { model: "anthropic/claude-opus-5-5", tier: "frontier", pool: "claude", cost: 25.0, thinking: "high" },
-    CatalogEntry { model: "openai-codex/gpt-6.1-sol", tier: "frontier", pool: "codex", cost: 16.0, thinking: "high" },
-    CatalogEntry { model: "antigravity/gemini-4-neon", tier: "frontier", pool: "antigravity-gemini", cost: 15.0, thinking: "high" },
-    CatalogEntry { model: "antigravity/claude-opus-5-5", tier: "frontier", pool: "antigravity-claude-gpt", cost: 25.0, thinking: "high" },
-    CatalogEntry { model: "cursor/claude-opus-5-5", tier: "frontier", pool: "cursor-third-party", cost: 25.0, thinking: "high" },
-    CatalogEntry { model: "anthropic/claude-sonnet-5-5", tier: "strong", pool: "claude", cost: 15.0, thinking: "high" },
-    CatalogEntry { model: "openai-codex/gpt-5.3-codex", tier: "strong", pool: "codex", cost: 15.0, thinking: "high" },
-    CatalogEntry { model: "antigravity/gemini-4-neon", tier: "strong", pool: "antigravity-gemini", cost: 15.0, thinking: "high" },
-    CatalogEntry { model: "antigravity/claude-sonnet-5-5", tier: "strong", pool: "antigravity-claude-gpt", cost: 15.0, thinking: "high" },
-    CatalogEntry { model: "cursor/grok-4.7", tier: "strong", pool: "cursor-third-party", cost: 12.0, thinking: "high" },
-    CatalogEntry { model: "anthropic/claude-sonnet-5-5", tier: "balanced", pool: "claude", cost: 15.0, thinking: "medium" },
-    CatalogEntry { model: "openai-codex/gpt-5.3-codex", tier: "balanced", pool: "codex", cost: 15.0, thinking: "medium" },
-    CatalogEntry { model: "openai-codex/gpt-6-luna", tier: "balanced", pool: "codex", cost: 8.0, thinking: "medium" },
-    CatalogEntry { model: "antigravity/gemini-4-argon", tier: "balanced", pool: "antigravity-gemini", cost: 10.0, thinking: "medium" },
-    CatalogEntry { model: "antigravity/gpt-oss-120b", tier: "balanced", pool: "antigravity-claude-gpt", cost: 8.0, thinking: "medium" },
-    CatalogEntry { model: "cursor/composer-2.5", tier: "balanced", pool: "cursor", cost: 6.0, thinking: "medium" },
-    CatalogEntry { model: "anthropic/claude-haiku-4-5", tier: "fast", pool: "claude", cost: 5.0, thinking: "low" },
-    CatalogEntry { model: "openai-codex/gpt-5.4-mini", tier: "fast", pool: "codex", cost: 2.0, thinking: "low" },
-    CatalogEntry { model: "antigravity/gemini-3.8-flash", tier: "fast", pool: "antigravity-gemini", cost: 3.0, thinking: "low" },
-    CatalogEntry { model: "cursor/composer-2.5-fast", tier: "fast", pool: "cursor", cost: 6.0, thinking: "low" },
+    CatalogEntry {
+        model: "anthropic/claude-opus-5-5",
+        tier: "frontier",
+        pool: "claude",
+        cost: 25.0,
+        thinking: "high",
+    },
+    CatalogEntry {
+        model: "openai-codex/gpt-6.1-sol",
+        tier: "frontier",
+        pool: "codex",
+        cost: 16.0,
+        thinking: "high",
+    },
+    CatalogEntry {
+        model: "antigravity/gemini-4-neon",
+        tier: "frontier",
+        pool: "antigravity-gemini",
+        cost: 15.0,
+        thinking: "high",
+    },
+    CatalogEntry {
+        model: "antigravity/claude-opus-5-5",
+        tier: "frontier",
+        pool: "antigravity-claude-gpt",
+        cost: 25.0,
+        thinking: "high",
+    },
+    CatalogEntry {
+        model: "cursor/claude-opus-5-5",
+        tier: "frontier",
+        pool: "cursor-third-party",
+        cost: 25.0,
+        thinking: "high",
+    },
+    CatalogEntry {
+        model: "anthropic/claude-sonnet-5-5",
+        tier: "strong",
+        pool: "claude",
+        cost: 15.0,
+        thinking: "high",
+    },
+    CatalogEntry {
+        model: "openai-codex/gpt-5.3-codex",
+        tier: "strong",
+        pool: "codex",
+        cost: 15.0,
+        thinking: "high",
+    },
+    CatalogEntry {
+        model: "antigravity/gemini-4-neon",
+        tier: "strong",
+        pool: "antigravity-gemini",
+        cost: 15.0,
+        thinking: "high",
+    },
+    CatalogEntry {
+        model: "antigravity/claude-sonnet-5-5",
+        tier: "strong",
+        pool: "antigravity-claude-gpt",
+        cost: 15.0,
+        thinking: "high",
+    },
+    CatalogEntry {
+        model: "cursor/grok-4.7",
+        tier: "strong",
+        pool: "cursor-third-party",
+        cost: 12.0,
+        thinking: "high",
+    },
+    CatalogEntry {
+        model: "anthropic/claude-sonnet-5-5",
+        tier: "balanced",
+        pool: "claude",
+        cost: 15.0,
+        thinking: "medium",
+    },
+    CatalogEntry {
+        model: "openai-codex/gpt-5.3-codex",
+        tier: "balanced",
+        pool: "codex",
+        cost: 15.0,
+        thinking: "medium",
+    },
+    CatalogEntry {
+        model: "openai-codex/gpt-6-luna",
+        tier: "balanced",
+        pool: "codex",
+        cost: 8.0,
+        thinking: "medium",
+    },
+    CatalogEntry {
+        model: "antigravity/gemini-4-argon",
+        tier: "balanced",
+        pool: "antigravity-gemini",
+        cost: 10.0,
+        thinking: "medium",
+    },
+    CatalogEntry {
+        model: "antigravity/gpt-oss-120b",
+        tier: "balanced",
+        pool: "antigravity-claude-gpt",
+        cost: 8.0,
+        thinking: "medium",
+    },
+    CatalogEntry {
+        model: "cursor/composer-2.5",
+        tier: "balanced",
+        pool: "cursor",
+        cost: 6.0,
+        thinking: "medium",
+    },
+    CatalogEntry {
+        model: "anthropic/claude-haiku-4-5",
+        tier: "fast",
+        pool: "claude",
+        cost: 5.0,
+        thinking: "low",
+    },
+    CatalogEntry {
+        model: "openai-codex/gpt-5.4-mini",
+        tier: "fast",
+        pool: "codex",
+        cost: 2.0,
+        thinking: "low",
+    },
+    CatalogEntry {
+        model: "antigravity/gemini-3.8-flash",
+        tier: "fast",
+        pool: "antigravity-gemini",
+        cost: 3.0,
+        thinking: "low",
+    },
+    CatalogEntry {
+        model: "cursor/composer-2.5-fast",
+        tier: "fast",
+        pool: "cursor",
+        cost: 6.0,
+        thinking: "low",
+    },
 ];
 
 const EFFICIENT_CHOICES: &[&str] = &[
@@ -283,7 +406,10 @@ impl RouterProfileDraft {
         {
             draft.cost_efficient = cost_eff;
         }
-        if let Some(sw) = obj.get("switchyard_routing_enabled").and_then(Value::as_bool) {
+        if let Some(sw) = obj
+            .get("switchyard_routing_enabled")
+            .and_then(Value::as_bool)
+        {
             draft.switchyard_enabled = sw;
         }
         if let Some(sw_obj) = obj.get("switchyard_settings").and_then(Value::as_object) {
@@ -634,8 +760,16 @@ impl RouterView {
                     Span::styled(" \u{25b8}", muted),
                 ]
             } else {
-                let label_color = if dimmed { ThemeColor::Dim } else { ThemeColor::Muted };
-                let val_color = if dimmed { ThemeColor::Dim } else { ThemeColor::Text };
+                let label_color = if dimmed {
+                    ThemeColor::Dim
+                } else {
+                    ThemeColor::Muted
+                };
+                let val_color = if dimmed {
+                    ThemeColor::Dim
+                } else {
+                    ThemeColor::Text
+                };
                 vec![
                     Span::raw(prefix),
                     theme.fg_span(label_color, format!("{label}{}", " ".repeat(label_pad))),
@@ -775,7 +909,9 @@ impl RouterView {
 
     fn render_summary_strip(&self, theme: &Theme, width: usize) -> Line {
         let muted = theme.fg_style(ThemeColor::Muted);
-        let value = theme.fg_style(ThemeColor::Text).add_modifier(Modifier::BOLD);
+        let value = theme
+            .fg_style(ThemeColor::Text)
+            .add_modifier(Modifier::BOLD);
         let dim = theme.fg_style(ThemeColor::Dim);
         let mode_short = match self.effective_mode() {
             "on" => "Active",
@@ -1039,11 +1175,7 @@ fn build_pool_snapshots(
             let name = p.provider.to_ascii_lowercase();
             match name.as_str() {
                 "claude" | "codex" => {
-                    if let Some(max_pct) = p
-                        .windows
-                        .iter()
-                        .map(|w| w.used_percent)
-                        .reduce(f64::max)
+                    if let Some(max_pct) = p.windows.iter().map(|w| w.used_percent).reduce(f64::max)
                     {
                         map.insert(name, max_pct);
                     }

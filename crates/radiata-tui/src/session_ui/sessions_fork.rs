@@ -511,7 +511,8 @@ pub(super) async fn create_session(
     // tab the daemon booted in (attach adopts-if-absent instead — never
     // rebinds).
     let client_env = {
-        let env = radiata_types::daemon::herdr_env::collect_client_env(|key| std::env::var(key).ok());
+        let env =
+            radiata_types::daemon::herdr_env::collect_client_env(|key| std::env::var(key).ok());
         (!env.is_empty()).then_some(env)
     };
     // TS main.ts `launchEnv` (:1092): the client's own environment

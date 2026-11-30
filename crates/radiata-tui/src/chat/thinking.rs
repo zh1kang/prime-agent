@@ -287,7 +287,10 @@ fn collapse_steps_summary(raw_markers: &[String]) -> String {
         .collect();
     let total = raw_markers.len();
     if breakdown.is_empty() {
-        format!("\u{25b8} {total} {} \u{b7} Ctrl+O for details", step_plural(total))
+        format!(
+            "\u{25b8} {total} {} \u{b7} Ctrl+O for details",
+            step_plural(total)
+        )
     } else {
         format!(
             "\u{25b8} {total} {} ({}) \u{b7} Ctrl+O for details",
@@ -343,7 +346,10 @@ fn bold_heading(line: &str) -> Option<&str> {
 /// The run's first bold heading (`**…**`), else its first line, as plain text
 /// truncated to `max_cols` display columns.
 fn summary_snippet(run: &[&str], max_cols: usize) -> String {
-    let source = run.iter().find_map(|line| bold_heading(line)).unwrap_or(run[0]);
+    let source = run
+        .iter()
+        .find_map(|line| bold_heading(line))
+        .unwrap_or(run[0]);
     truncate_cols(&strip_markdown(source), max_cols)
 }
 
@@ -414,22 +420,37 @@ mod tests {
 
     #[test]
     fn distinct_long_paths_never_falsely_merge_as_duplicates() {
-        let prefix = "a/very/long/shared/workspace/directory/path/that/exceeds/the/display/budget/by/far";
-        let text = format!("\u{25b8} read_file {prefix}/alpha.rs\n\u{25b8} read_file {prefix}/beta.rs");
+        let prefix =
+            "a/very/long/shared/workspace/directory/path/that/exceeds/the/display/budget/by/far";
+        let text =
+            format!("\u{25b8} read_file {prefix}/alpha.rs\n\u{25b8} read_file {prefix}/beta.rs");
         let overview = fmt(&text, Detail::Overview, false).unwrap();
-        assert!(!overview.contains("\u{00d7}2"), "distinct files must not merge: {overview}");
+        assert!(
+            !overview.contains("\u{00d7}2"),
+            "distinct files must not merge: {overview}"
+        );
         assert_eq!(overview.lines().count(), 2);
 
         let details = fmt(&text, Detail::Details, false).unwrap();
-        assert!(!details.contains("\u{00d7}2"), "distinct files must not merge: {details}");
+        assert!(
+            !details.contains("\u{00d7}2"),
+            "distinct files must not merge: {details}"
+        );
         assert_eq!(details.lines().count(), 2);
     }
 
     #[test]
     fn wide_cjk_and_emoji_truncate_within_display_column_budget() {
-        let cjk = format!("\u{25b8} read_file {}", "\u{65e5}\u{672c}\u{8a9e}".repeat(30));
+        let cjk = format!(
+            "\u{25b8} read_file {}",
+            "\u{65e5}\u{672c}\u{8a9e}".repeat(30)
+        );
         let out = fmt(&cjk, Detail::Overview, false).unwrap();
-        assert!(str_width(&out) <= OVERVIEW_MARKER_COLS, "width={}: {out}", str_width(&out));
+        assert!(
+            str_width(&out) <= OVERVIEW_MARKER_COLS,
+            "width={}: {out}",
+            str_width(&out)
+        );
     }
 
     #[test]

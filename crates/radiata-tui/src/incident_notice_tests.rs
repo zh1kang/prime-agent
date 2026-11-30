@@ -168,14 +168,14 @@ fn the_notice_time_formats_like_the_ts_label_style() {
         format_incident_notice_time(BASE_MS - 120_000, BASE_MS),
         "22:28"
     );
-    let yesterday =
-        radiata_types::incident::timestamp_to_ms("2026-09-15T22:30:00.000Z").expect("the fixture date");
+    let yesterday = radiata_types::incident::timestamp_to_ms("2026-09-15T22:30:00.000Z")
+        .expect("the fixture date");
     assert_eq!(
         format_incident_notice_time(yesterday, BASE_MS),
         "9/15 22:30"
     );
-    let last_year =
-        radiata_types::incident::timestamp_to_ms("2025-03-05T01:02:03.000Z").expect("the fixture date");
+    let last_year = radiata_types::incident::timestamp_to_ms("2025-03-05T01:02:03.000Z")
+        .expect("the fixture date");
     assert_eq!(
         format_incident_notice_time(last_year, BASE_MS),
         "25/3/5 01:02"

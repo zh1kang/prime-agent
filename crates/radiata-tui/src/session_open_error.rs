@@ -285,9 +285,8 @@ mod tests {
             model: None,
         };
         let text = already_active_error(&holder, Path::new("/s/a.jsonl"));
-        assert!(text.contains(
-            "Holder: session live-9\nAttach to it instead: radiata --resume 'live-9'"
-        ));
+        assert!(text
+            .contains("Holder: session live-9\nAttach to it instead: radiata --resume 'live-9'"));
     }
 
     #[test]

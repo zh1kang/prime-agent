@@ -231,9 +231,10 @@ impl Connection {
                 *self = Connection::Recovering(ReconnectLoop::start_lost());
                 ConnectionEffect::Warning(LOST_NOTE.to_string())
             }
-            (Event::SupervisorDied { .. }, Connection::Recovering(_) | Connection::SupervisorLost) => {
-                ConnectionEffect::None
-            }
+            (
+                Event::SupervisorDied { .. },
+                Connection::Recovering(_) | Connection::SupervisorLost,
+            ) => ConnectionEffect::None,
             // A supervisor socket loss while a live direct link still serves the session is not a
             // pane-level loss: retain it until the direct link dies.
             (

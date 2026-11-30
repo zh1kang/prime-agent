@@ -993,7 +993,7 @@ fn tray_left_and_right_labels() {
     let line = render_tray(&state, &theme(), 120);
     let text = line.iter().map(|s| s.content.as_str()).collect::<String>();
     assert!(text.starts_with("\u{2190} manage"));
-    assert!(text.contains("faux-1 \u{00b7} 6.1k (5%)"));
+    assert!(text.contains("faux-1 \u{00b7} 6.1k context (5%)"));
     assert_eq!(str_width(&text), 120);
 }
 
@@ -1106,7 +1106,7 @@ fn tray_never_repeats_the_heartbeat_counts() {
     };
     let line = render_tray(&state, &theme(), 120);
     let text = line.iter().map(|s| s.content.as_str()).collect::<String>();
-    assert!(text.contains("mock-1 \u{b7} 190 (0%)"));
+    assert!(text.contains("mock-1 \u{b7} 190 context (0%)"));
     assert!(!text.contains("Pursuing goal"));
     assert!(!text.contains("goal"));
     assert!(!text.contains("heartbeat"));

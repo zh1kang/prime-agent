@@ -368,9 +368,9 @@ pub fn reconstruct(attach: &AttachData) -> Reconstructed {
     let cursor_present = (snapshot_sequence.is_some() || attach.last_event_sequence.is_some())
         && !event_generation.is_empty()
         && !session_id.is_empty();
-    let goal = state
-        .and_then(|state| state.get("goal"))
-        .and_then(|goal| serde_json::from_value::<radiata_types::goal::GoalState>(goal.clone()).ok());
+    let goal = state.and_then(|state| state.get("goal")).and_then(|goal| {
+        serde_json::from_value::<radiata_types::goal::GoalState>(goal.clone()).ok()
+    });
     let actions = state.and_then(|state| state.get("sessionActions")).cloned();
     let queued = crate::queued::QueuedMessages {
         steering: actions

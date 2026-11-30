@@ -83,7 +83,9 @@ impl super::SessionUi {
                 .roster
                 .iter()
                 .filter_map(|entry| entry.get("summary"))
-                .find(|s| s.get("activeSessionId").and_then(Value::as_str) == Some(target_id.as_str()))
+                .find(|s| {
+                    s.get("activeSessionId").and_then(Value::as_str) == Some(target_id.as_str())
+                })
             {
                 return SessionIdentity::new(
                     Some(target_id.clone()),
@@ -815,13 +817,7 @@ impl super::SessionUi {
                     _ => None,
                 };
                 let expected = self.factory_activity_session_id();
-                let landed = fold_node_delivery(
-                    node,
-                    &expected,
-                    &session,
-                    request_epoch,
-                    result,
-                );
+                let landed = fold_node_delivery(node, &expected, &session, request_epoch, result);
                 self.dirty |= landed;
                 return;
             }

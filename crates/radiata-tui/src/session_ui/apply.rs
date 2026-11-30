@@ -256,6 +256,7 @@ impl SessionUi {
                 if active_session_id != self.active_session_id {
                     return;
                 }
+                self.last_session_event_at = Some(std::time::Instant::now());
                 // Discard sequenced frames already represented in the attach snapshot for this
                 // worker generation so buffered pre-attach events never double-apply.
                 if self.attach_cursor_present
@@ -512,6 +513,17 @@ impl SessionUi {
                 // reticks the settled id on this run's paints, so it lands
                 // on nothing too.
                 if !self.aborted_tools.contains(&tool_call_id) && self.turn_active {
+                    // The question list never opens over a draft: its first
+                    // keys would answer the question instead of the prompt.
+                    if is_ask_tool(&tool_name)
+                        && view.overlay.is_none()
+                        && view.editor.get_text().is_empty()
+                    {
+                        if let Some(picker) = crate::choice_picker::ChoicePicker::from_ask(&args) {
+                            view.overlay = Some(Overlay::ChoicePicker(picker));
+                            self.dirty = true;
+                        }
+                    }
                     crate::snapshot::apply_tool_execution_start(
                         view,
                         &tool_call_id,
@@ -903,7 +915,11 @@ impl SessionUi {
         if streaming && self.pending_tools.is_empty() {
             if let Some(working) = &mut view.working {
                 if let Some(tool_line) = latest_cli_tool_progress(&blocks) {
-                    working.message = Some(format!("{tool_line} \u{00b7}"));
+                    working.message = Some(match crew_progress_parts(&tool_line) {
+                        Some((name, rest)) if rest.is_empty() => format!("crew \u{00b7} {name}"),
+                        Some((name, rest)) => format!("crew \u{00b7} {name} {rest}"),
+                        None => format!("{tool_line} \u{00b7}"),
+                    });
                 } else if matches!(blocks.last(), Some(MessageBlock::Text(_)))
                     && working
                         .message
@@ -1174,6 +1190,19 @@ impl SessionUi {
             working.download = download;
         }
     }
+}
+
+/// `AskUserQuestion` opens the question list. Other names do not.
+fn is_ask_tool(name: &str) -> bool {
+    name.eq_ignore_ascii_case("AskUserQuestion") || name.eq_ignore_ascii_case("ask_user_question")
+}
+
+/// The tool name and the rest of a `▸ name …` progress line, when that
+/// tool is a subagent launch.
+fn crew_progress_parts(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim().strip_prefix("\u{25b8} ")?;
+    let (name, task) = rest.split_once(' ').unwrap_or((rest, ""));
+    crate::tool_card::is_subagent_tool(name).then_some((name, task.trim()))
 }
 
 /// Extract the latest CLI tool progress marker (`▸ ...` or `✗ ...`) from the trailing

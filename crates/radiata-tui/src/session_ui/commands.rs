@@ -110,8 +110,10 @@ impl SessionUi {
                 return self.send_prompt_or_captain(text, behavior, view);
             }
             let candidates = registry.suggestion_candidates();
-            return match radiata_types::slash_commands::find_slash_command_suggestion(&name, &candidates)
-            {
+            return match radiata_types::slash_commands::find_slash_command_suggestion(
+                &name,
+                &candidates,
+            ) {
                 Some(suggestion) => {
                     self.note(
                         &format!("Unknown command: /{name}. Did you mean /{suggestion}?"),

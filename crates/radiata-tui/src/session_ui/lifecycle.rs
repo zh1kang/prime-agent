@@ -14,6 +14,10 @@ use super::{
     UI_REQUEST_TIMEOUT_MS,
 };
 
+/// How long the roster must report the attached session idle, with no session
+/// event, before a turn this view still shows as running counts as stale.
+const STALE_TURN_AFTER: std::time::Duration = std::time::Duration::from_secs(6);
+
 impl SessionUi {
     /// Create/attach per the session selection and return the live state.
     #[allow(clippy::too_many_arguments)]
@@ -252,6 +256,9 @@ impl SessionUi {
             opened_urls: Vec::new(),
             pressed_click: None,
             click_adoption_emitted: false,
+            stopped_shells: std::collections::HashSet::new(),
+            last_session_event_at: None,
+            roster_idle_since: None,
         };
         session
             .attach_session(&active_session_id, DockFold::FirstFrame)
@@ -533,6 +540,9 @@ impl SessionUi {
         // every fold (the poll's serialization makes an immediate
         // request safe — the in-flight slot frees on its own cycle).
         self.spawn_factory_refresh();
+        self.stopped_shells.clear();
+        self.last_session_event_at = Some(std::time::Instant::now());
+        self.roster_idle_since = None;
         self.pending_model = reconstructed.model_id;
         self.pending_model_provider = reconstructed.model_provider;
         self.pending_thinking_suffix = reconstructed.thinking_suffix;
@@ -606,6 +616,61 @@ impl SessionUi {
         std::time::Instant::now().checked_sub(std::time::Duration::from_millis(age))
     }
 
+    /// Whether the roster reports the attached session idle: no stream, no
+    /// running tool, and an idle activity. A missing row is not idle.
+    fn roster_reports_attached_session_idle(&self) -> bool {
+        self.roster
+            .iter()
+            .filter_map(|entry| entry.get("summary"))
+            .find(|summary| {
+                summary.get("activeSessionId").and_then(Value::as_str)
+                    == Some(self.active_session_id.as_str())
+            })
+            .is_some_and(|summary| {
+                summary.get("isStreaming").and_then(Value::as_bool) == Some(false)
+                    && summary.get("isRunningTools").and_then(Value::as_bool) != Some(true)
+                    && summary.get("activity").and_then(Value::as_str) == Some("idle")
+            })
+    }
+
+    /// Whether this view shows a turn the daemon no longer runs. An attach
+    /// can miss the frames that end a turn: the daemon registers the client
+    /// for events after it captures the snapshot. The roster then reports the
+    /// session idle while this view waits on a loader that nothing clears.
+    /// Due once that has held, with no session event, for [`STALE_TURN_AFTER`].
+    /// A Captain turn still queued behind its job is not stale.
+    pub(super) fn stale_turn_due(&mut self, now: std::time::Instant) -> bool {
+        if !self.turn_active
+            || self.captain_lead_sent_at.is_some()
+            || !self.roster_reports_attached_session_idle()
+        {
+            self.roster_idle_since = None;
+            return false;
+        }
+        let since = *self.roster_idle_since.get_or_insert(now);
+        let quiet = self
+            .last_session_event_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= STALE_TURN_AFTER);
+        if quiet && now.saturating_duration_since(since) >= STALE_TURN_AFTER {
+            self.roster_idle_since = None;
+            return true;
+        }
+        false
+    }
+
+    /// Re-attach to the same session when its turn is stale (see
+    /// [`Self::stale_turn_due`]); the snapshot then owns the loader.
+    pub(crate) async fn heal_stale_turn(&mut self, view: &mut AgentView) {
+        if !self.stale_turn_due(std::time::Instant::now()) {
+            return;
+        }
+        let current = self.active_session_id.clone();
+        self.stash_live_turn_for_switch(view);
+        if self.attach_session(&current, DockFold::Held).await.is_ok() {
+            self.rebuild_view(view, &RebuildKind::Rebind);
+        }
+    }
+
     /// Snapshot the outgoing session's live streaming message and loader state before switching
     /// to another session/project, so switching back restores live progress immediately with no
     /// disappear/reappear gap even between coalesced deltas or against older workers.
@@ -617,14 +682,14 @@ impl SessionUi {
             self.live_turn_cache.remove(&self.session_id);
             return;
         }
-        let streaming_message = self.streaming_index.and_then(|index| {
-            match view.chat.get(index) {
+        let streaming_message = self
+            .streaming_index
+            .and_then(|index| match view.chat.get(index) {
                 Some(ChatEntry::Assistant(message)) if message.streaming => {
                     Some((**message).clone())
                 }
                 _ => None,
-            }
-        });
+            });
         if streaming_message.is_none() && view.working.is_none() {
             return;
         }
@@ -799,10 +864,10 @@ impl SessionUi {
             });
             self.last_status_index = None;
         }
-        if let Some(model) = self.pending_model.take() {
-            view.chrome.model_id = Some(model);
-            view.chrome.model_provider = self.pending_model_provider.take();
-        }
+        // The attached session owns the tray. A missing model clears the
+        // previous conversation's label instead of leaving it in place.
+        view.chrome.model_id = self.pending_model.take();
+        view.chrome.model_provider = self.pending_model_provider.take();
         // The tray badge mirrors the session-scoped tier on every rebuild: an
         // attach that reports no tier clears the previous session's badge.
         view.chrome.service_tier.clone_from(&self.service_tier);
@@ -2773,6 +2838,62 @@ mod backfill_tests {
     }
 
     #[tokio::test]
+    async fn a_turn_the_daemon_no_longer_runs_is_stale_after_the_quiet_window() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, server, _requests) = mock_session(
+                &dir.path().join("stale-turn.sock"),
+                mpsc::unbounded_channel().0,
+            )
+            .await;
+            let attached = session.active_session_id.clone();
+            let roster_row = |streaming: bool, activity: &str| {
+                serde_json::json!({
+                    "agentId": "a1",
+                    "summary": {
+                        "activeSessionId": attached.clone(),
+                        "isStreaming": streaming,
+                        "activity": activity,
+                    },
+                })
+            };
+            let start = std::time::Instant::now();
+            let late = start + super::STALE_TURN_AFTER * 2;
+            session.turn_active = true;
+            session.last_session_event_at = Some(start);
+
+            // The daemon still runs the turn: never stale.
+            session.roster = vec![roster_row(true, "working")];
+            assert!(!session.stale_turn_due(start));
+            assert!(!session.stale_turn_due(late));
+
+            // The roster reports idle: the quiet window starts at the first
+            // report, so one late look alone is not enough.
+            session.roster = vec![roster_row(false, "idle")];
+            assert!(!session.stale_turn_due(late));
+            assert!(session.stale_turn_due(late + super::STALE_TURN_AFTER));
+
+            // A session event inside the window keeps the turn.
+            session.last_session_event_at = Some(late + super::STALE_TURN_AFTER * 2);
+            assert!(!session.stale_turn_due(late + super::STALE_TURN_AFTER * 2));
+            assert!(!session.stale_turn_due(late + super::STALE_TURN_AFTER * 2 + super::STALE_TURN_AFTER / 2));
+
+            // A Captain turn queued behind its job is not stale, and a
+            // session with no roster row is unknown, not idle.
+            session.captain_lead_sent_at = Some(start);
+            assert!(!session.stale_turn_due(late + super::STALE_TURN_AFTER * 9));
+            session.captain_lead_sent_at = None;
+            session.roster.clear();
+            assert!(!session.stale_turn_due(late + super::STALE_TURN_AFTER * 9));
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("stale turn test completes within ten seconds");
+    }
+
+    #[tokio::test]
     async fn live_turn_cache_preserves_streaming_thinking_across_project_switches() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
@@ -2933,7 +3054,11 @@ mod backfill_tests {
                 },
                 &mut view,
             );
-            assert_eq!(view.chat.len(), 3, "replayed pre-snapshot message_end must be dropped");
+            assert_eq!(
+                view.chat.len(),
+                3,
+                "replayed pre-snapshot message_end must be dropped"
+            );
 
             drop(session);
             server.abort();

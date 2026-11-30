@@ -675,7 +675,8 @@ pub fn render_splash(state: &ChromeState, theme: &Theme, width: usize) -> Vec<Li
     }
     if !state.splash_hide_cwd {
         let cwd_label = "cwd ";
-        let home = radiata_types::platform::home_dir().map(|home| home.to_string_lossy().into_owned());
+        let home =
+            radiata_types::platform::home_dir().map(|home| home.to_string_lossy().into_owned());
         let cwd = truncate_path_middle(
             &format_splash_cwd(&state.cwd, home.as_deref()),
             meta_width.saturating_sub(str_width(cwd_label)).max(1),
@@ -827,7 +828,7 @@ pub fn render_tray_with_hint(
         }
         right.push(Span::styled(
             format!(
-                "{} ({:.0}%)",
+                "{} context ({:.0}%)",
                 format_token_count(context.tokens),
                 context.percent()
             ),
@@ -1142,7 +1143,10 @@ pub fn render_activity_dock_segments(
                         }
                         if let Some((_, unread)) = captain.name.rsplit_once(" \u{2022}") {
                             if !unread.is_empty() {
-                                line.extend(cluster(&format!("\u{2022}{unread}"), ThemeColor::Accent));
+                                line.extend(cluster(
+                                    &format!("\u{2022}{unread}"),
+                                    ThemeColor::Accent,
+                                ));
                             }
                         }
                     }

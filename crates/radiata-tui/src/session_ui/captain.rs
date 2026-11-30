@@ -434,7 +434,11 @@ pub(crate) fn session_ancestors(roster: &[Value], session_file: &str) -> Vec<(St
 
 impl super::SessionUi {
     /// The Captain context of `file`, through its roster ancestors for a subagent.
-    pub(super) fn context_for(&self, snapshot: &CaptainSnapshot, file: &str) -> Option<CaptainContext> {
+    pub(super) fn context_for(
+        &self,
+        snapshot: &CaptainSnapshot,
+        file: &str,
+    ) -> Option<CaptainContext> {
         captain_context(snapshot, file, &session_ancestors(&self.roster, file))
     }
 
@@ -521,15 +525,11 @@ impl super::SessionUi {
                         .filter(|line| !line.is_empty())
                         .find_map(|line| line.strip_prefix("Captain:").map(str::trim))
                         .or_else(|| {
-                            stderr
-                                .lines()
-                                .rev()
-                                .map(str::trim)
-                                .find(|line| {
-                                    !line.is_empty()
-                                        && !line.starts_with("Error: Captain exited with ")
-                                        && !line.starts_with("Captain exited with ")
-                                })
+                            stderr.lines().rev().map(str::trim).find(|line| {
+                                !line.is_empty()
+                                    && !line.starts_with("Error: Captain exited with ")
+                                    && !line.starts_with("Captain exited with ")
+                            })
                         })
                         .unwrap_or("");
                     return Err(if detail.is_empty() {
@@ -544,6 +544,71 @@ impl super::SessionUi {
             .await;
             let _ = tx.send(map(result));
         });
+    }
+
+    /// `ctrl+w` drops the wait on one running shell. The shell keeps running.
+    pub(super) fn stop_one_watch(&mut self) -> bool {
+        let shells = crate::bash_view::parse_bash_activities(&self.bash_activities);
+        if let Some(shell) = shells
+            .into_iter()
+            .find(|shell| shell.running() && !self.stopped_shells.contains(&shell.id))
+        {
+            self.stopped_shells.insert(shell.id);
+            return true;
+        }
+        false
+    }
+
+    /// The loader names the shell this chat is waiting on.
+    pub(super) fn name_the_wait(&self, view: &mut AgentView) {
+        let Some(working) = view.working.as_mut() else {
+            return;
+        };
+        if !working.is_waiting() {
+            working.clear_wait_name();
+            return;
+        }
+        let Some(name) = self.wait_target() else {
+            working.clear_wait_name();
+            return;
+        };
+        let named = format!("{}{name}", crate::chat::WAIT_NAME_PREFIX);
+        let replace = match working.message.as_deref() {
+            None => true,
+            Some(message) => {
+                message.starts_with(crate::chat::WAIT_NAME_PREFIX) || message.starts_with("crew ·")
+            }
+        };
+        if replace {
+            working.message = Some(named);
+        }
+    }
+
+    fn wait_target(&self) -> Option<String> {
+        let shells = crate::bash_view::parse_bash_activities(&self.bash_activities);
+        let shell = shells
+            .into_iter()
+            .find(|shell| shell.running() && !self.stopped_shells.contains(&shell.id))?;
+        let command: String = shell.command.chars().take(48).collect();
+        Some(format!("`{command}` · ctrl+w stops the wait"))
+    }
+
+    /// The question list's answer steers the open chat.
+    pub(super) fn apply_ask(&mut self, answer: &str, view: &mut AgentView) -> anyhow::Result<()> {
+        let answer = answer.trim();
+        if answer.is_empty() {
+            return Ok(());
+        }
+        self.steer_open_chat(&format!("Answer: {answer}"), view)
+    }
+
+    /// Steer text the interface composed into the open chat. In the Captain's
+    /// own chat it is a Captain turn, like a typed message.
+    pub(super) fn steer_open_chat(&mut self, text: &str, view: &mut AgentView) -> anyhow::Result<()> {
+        if self.send_to_captain(text, super::SubmitBehavior::Steer, view) {
+            return Ok(());
+        }
+        self.send_prompt(text, super::SubmitBehavior::Steer, view)
     }
 
     fn captain_act(&self, op: &str, args: Value, done: String) {
@@ -1983,12 +2048,11 @@ impl super::SessionUi {
             return Ok(());
         }
         let selection = SessionSelection::Resume(path.clone());
-        let mut options = self.create_options();
+        let mut options = self.create_options().for_chat_swap();
         if let Some(target_cwd) = self.resolve_session_cwd(&path) {
             options.cwd = target_cwd;
         }
-        let id = match create_session(&self.client, &options, Some(&selection)).await
-        {
+        let id = match create_session(&self.client, &options, Some(&selection)).await {
             Ok(id) => id,
             Err(error) => {
                 match busy_open_note(&format!("{error:#}"), retry) {
@@ -2260,10 +2324,7 @@ impl super::SessionUi {
                     ) || matches!(m.state.as_str(), "running" | "needs_you")
                 })?,
         };
-        let session_file = chosen
-            .session
-            .clone()
-            .filter(|s| !s.trim().is_empty());
+        let session_file = chosen.session.clone().filter(|s| !s.trim().is_empty());
         let active_session_id = session_file.as_deref().and_then(|file| {
             self.roster
                 .iter()
@@ -2595,11 +2656,9 @@ mod tests {
         };
         let paths = save_captain_images(&dir.path().join("attachments"), &[&image]).unwrap();
         assert_eq!(paths.len(), 1);
-        assert!(
-            Path::new(&paths[0])
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("jpg"))
-        );
+        assert!(Path::new(&paths[0])
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("jpg")));
         assert_eq!(std::fs::read(&paths[0]).unwrap(), b"\x89PNG");
     }
 

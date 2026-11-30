@@ -783,7 +783,14 @@ impl UsageView {
                     if index > 0 {
                         rows.push(Vec::new());
                     }
-                    provider_rows(provider, global_label_width, theme, width, now_ms, &mut rows);
+                    provider_rows(
+                        provider,
+                        global_label_width,
+                        theme,
+                        width,
+                        now_ms,
+                        &mut rows,
+                    );
                 }
             }
         }
@@ -894,7 +901,14 @@ fn provider_rows(
         10
     };
     for window in &provider.windows {
-        rows.push(window_row(window, label_width, bar_width, theme, width, now_ms));
+        rows.push(window_row(
+            window,
+            label_width,
+            bar_width,
+            theme,
+            width,
+            now_ms,
+        ));
     }
     if let Some(Ok(cost)) = &provider.cost {
         if let Some(models) = models_summary(&cost.today_models) {

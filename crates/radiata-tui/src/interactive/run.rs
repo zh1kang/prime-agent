@@ -1819,6 +1819,7 @@ async fn run_interactive_surface(
                 session.spawn_bash_activity_refresh();
                 session.poll_captain_status(&mut view);
                 session.open_pending_captain_session(&mut view).await;
+                session.heal_stale_turn(&mut view).await;
                 session.refresh_expanded_dock(&mut view);
             }
             () = async {
@@ -1840,6 +1841,7 @@ async fn run_interactive_surface(
                 session.spawn_factory_refresh();
                 session.poll_captain_status(&mut view);
                 session.open_pending_captain_session(&mut view).await;
+                session.heal_stale_turn(&mut view).await;
             }
             _captain_tick = async {
                 if !captain_refresh_wanted {
@@ -1853,6 +1855,7 @@ async fn run_interactive_surface(
                 last_captain_refresh = Instant::now();
                 session.poll_captain_status(&mut view);
                 session.open_pending_captain_session(&mut view).await;
+                session.heal_stale_turn(&mut view).await;
                 if captain_overlay_open {
                     session.poll_captain(&view);
                 }

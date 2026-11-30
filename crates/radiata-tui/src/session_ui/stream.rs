@@ -113,6 +113,7 @@ impl SessionUi {
         if let Some(working) = &mut view.working {
             working.activity = activity;
             working.download = download;
+            working.clear_wait_name();
         }
     }
 

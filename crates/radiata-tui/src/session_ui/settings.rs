@@ -537,9 +537,9 @@ impl SessionUi {
                         return;
                     }
                 }
-                let tier = match serde_json::from_value::<radiata_types::ai::ServiceTier>(Value::String(
-                    value.to_string(),
-                )) {
+                let tier = match serde_json::from_value::<radiata_types::ai::ServiceTier>(
+                    Value::String(value.to_string()),
+                ) {
                     Ok(tier) => tier,
                     Err(error) => {
                         self.error_row(&format!("{error:#}"), view);

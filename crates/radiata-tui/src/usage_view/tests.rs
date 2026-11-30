@@ -191,7 +191,12 @@ fn parses_antigravity_extra_rate_windows_and_suppresses_unknown_provider_spend()
         .collect();
     assert_eq!(
         labels,
-        ["gemini 5h", "gemini week", "claude/gpt 5h", "claude/gpt week"]
+        [
+            "gemini 5h",
+            "gemini week",
+            "claude/gpt 5h",
+            "claude/gpt week"
+        ]
     );
     providers[0].cost = Some(Err("Error: unknown provider 'antigravity'".to_string()));
     let mut view = UsageView::new(None, None, false, None);
@@ -277,8 +282,9 @@ fn renders_providers_bars_spend_and_footer() {
         .any(|r| r.contains("spend unavailable: timed out after 12s")));
     assert!(rows.iter().any(|r| r.contains("Missing API key")));
     assert!(
-        rows.iter()
-            .any(|r| r.contains("Today $4.07") && r.contains("30d $1,220.94") && r.contains("This chat $1.50")),
+        rows.iter().any(|r| r.contains("Today $4.07")
+            && r.contains("30d $1,220.94")
+            && r.contains("This chat $1.50")),
         "{rows:#?}"
     );
     assert!(rows.iter().any(|r| r.contains("r refresh")));

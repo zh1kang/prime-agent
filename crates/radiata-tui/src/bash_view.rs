@@ -193,6 +193,14 @@ pub enum BashViewAction {
     Kill {
         id: String,
     },
+    /// Enter in the reply composer: the host steers a turn that names this
+    /// shell, its latest output, and the text the user typed.
+    SendReply {
+        id: String,
+        command: String,
+        text: String,
+        output: String,
+    },
     None,
 }
 
@@ -232,6 +240,15 @@ pub struct BashView {
     fetch_error: bool,
     viewport_rows: usize,
     subtitle: Option<String>,
+    /// `r` on a shell: type a reply here, Enter sends it to the agent.
+    reply_draft: Option<ReplyDraft>,
+}
+
+#[derive(Debug)]
+struct ReplyDraft {
+    id: String,
+    command: String,
+    text: String,
 }
 
 impl BashView {
@@ -253,6 +270,7 @@ impl BashView {
             fetch_error: false,
             viewport_rows,
             subtitle: None,
+            reply_draft: None,
         };
         view.selected_id = view.activities.first().map(|row| row.id.clone());
         view
@@ -313,6 +331,13 @@ impl BashView {
             .output_tail
             .take()
             .filter(|(id, _)| self.activities.iter().any(|row| row.id == *id));
+        if self
+            .reply_draft
+            .as_ref()
+            .is_some_and(|draft| !self.activities.iter().any(|row| row.id == draft.id))
+        {
+            self.reply_draft = None;
+        }
     }
 
     /// A fetched output window of one row; a window for a closed pane, a
@@ -417,8 +442,15 @@ impl BashView {
 
     /// One key id; in the detail, up/down scroll the output region.
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> BashViewAction {
+        if self.reply_draft.is_some() {
+            return self.reply_key(key);
+        }
         if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
             return BashViewAction::Close;
+        }
+        if key == "r" {
+            self.begin_reply();
+            return BashViewAction::None;
         }
         if kb.matches(key, "app.modal.back") {
             if self.mode == Mode::List {
@@ -443,6 +475,80 @@ impl BashView {
             return self.confirm_selection();
         }
         BashViewAction::None
+    }
+
+    /// `r` opens the composer on the open detail, or the highlighted list row.
+    fn begin_reply(&mut self) {
+        let id = match &self.mode {
+            Mode::Detail { id } => id.clone(),
+            Mode::List => self.selected_id.clone().unwrap_or_default(),
+        };
+        if id.is_empty() {
+            return;
+        }
+        let Some(activity) = self.find_activity(&id) else {
+            return;
+        };
+        self.reply_draft = Some(ReplyDraft {
+            id,
+            command: activity.command.clone(),
+            text: String::new(),
+        });
+    }
+
+    fn reply_key(&mut self, key: &str) -> BashViewAction {
+        if self.reply_draft.is_none() {
+            return BashViewAction::None;
+        }
+        match key {
+            "escape" | "ctrl+c" => {
+                self.reply_draft = None;
+                BashViewAction::None
+            }
+            "enter" => {
+                let text = self
+                    .reply_draft
+                    .as_ref()
+                    .map(|draft| draft.text.trim().to_string())
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    return BashViewAction::None;
+                }
+                let ReplyDraft { id, command, .. } =
+                    self.reply_draft.take().expect("draft checked");
+                let output = self
+                    .output_tail
+                    .as_ref()
+                    .filter(|(tail_id, _)| tail_id == &id)
+                    .map(|(_, lines)| lines.join("\n"))
+                    .unwrap_or_default();
+                BashViewAction::SendReply {
+                    id,
+                    command,
+                    text,
+                    output,
+                }
+            }
+            "backspace" => {
+                if let Some(draft) = self.reply_draft.as_mut() {
+                    draft.text.pop();
+                }
+                BashViewAction::None
+            }
+            "space" => {
+                if let Some(draft) = self.reply_draft.as_mut() {
+                    draft.text.push(' ');
+                }
+                BashViewAction::None
+            }
+            other if !other.contains('+') && other.chars().count() == 1 => {
+                if let Some(draft) = self.reply_draft.as_mut() {
+                    draft.text.push_str(other);
+                }
+                BashViewAction::None
+            }
+            _ => BashViewAction::None,
+        }
     }
 
     /// Up/down: the list walks rows by id; the detail scrolls the output
@@ -574,10 +680,33 @@ impl BashView {
     }
 
     pub fn render(&self, theme: &Theme, width: usize, kb: &KeybindingsManager) -> Vec<Line> {
-        match &self.mode {
+        let mut lines = match &self.mode {
             Mode::List => self.render_list(theme, width, kb),
             Mode::Detail { id } => self.render_detail(theme, width, kb, id),
+        };
+        if let Some(draft) = &self.reply_draft {
+            let shown: String = draft
+                .text
+                .chars()
+                .rev()
+                .take(width.saturating_sub(12))
+                .collect();
+            let shown = shown.chars().rev().collect::<String>();
+            let line = vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Accent, "reply "),
+                theme.fg_span(ThemeColor::Text, shown),
+                theme.fg_span(ThemeColor::Muted, "  Enter send · Esc cancel"),
+            ];
+            if lines.is_empty() {
+                lines.push(line);
+            } else {
+                let last = lines.len() - 1;
+                lines[last] = line;
+            }
         }
+        lines.truncate(self.viewport_rows.max(1));
+        lines
     }
 
     /// The list pane: title, column header, one row per activity, the
@@ -783,7 +912,7 @@ impl BashView {
             None => key("tui.select.cancel", "Esc"),
         };
         format!(
-            "{}/{} move \u{b7} {open} open \u{b7} {close} close",
+            "{}/{} move \u{b7} {open} open \u{b7} r reply \u{b7} {close} close",
             key("tui.select.up", "\u{2191}"),
             key("tui.select.down", "\u{2193}"),
         )
@@ -807,14 +936,14 @@ impl BashView {
             .is_some_and(|activity| !Self::available_actions(activity).is_empty());
         if running {
             format!(
-                "{up_down} scroll \u{b7} {} run \u{b7} {} back \u{b7} {} close",
+                "{up_down} scroll \u{b7} r reply \u{b7} {} run \u{b7} {} back \u{b7} {} close",
                 key("tui.select.confirm", "Enter"),
                 key("app.modal.back", "\u{2190}"),
                 key("tui.select.cancel", "Esc"),
             )
         } else {
             format!(
-                "{up_down} scroll \u{b7} {} back \u{b7} {} close",
+                "{up_down} scroll \u{b7} r reply \u{b7} {} back \u{b7} {} close",
                 key("app.modal.back", "\u{2190}"),
                 key("tui.select.cancel", "Esc"),
             )

@@ -941,8 +941,10 @@ pub struct FactoryView {
     returns_to_captain: bool,
     /// The Captain run this page was opened on, when it came from the panel.
     captain_run: Option<CaptainRunOrigin>,
-    /// The reviewer note being typed for the selected paused run (`m`).
+    /// The reviewer note being typed for the selected paused run (`m`, then Other).
     resume_note: Option<String>,
+    /// The paused-run answer list (`m`): Resume, Stop, or Other.
+    answer_choice: Option<usize>,
 }
 
 impl FactoryView {
@@ -964,6 +966,7 @@ impl FactoryView {
             returns_to_captain: false,
             captain_run: None,
             resume_note: None,
+            answer_choice: None,
         };
         view.selected = view.rows().into_iter().next();
         view
@@ -999,6 +1002,7 @@ impl FactoryView {
     fn handle_note_key(&mut self, key: &str, kb: &KeybindingsManager) -> FactoryViewAction {
         if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
             self.resume_note = None;
+            self.answer_choice = None;
             return FactoryViewAction::None;
         }
         if kb.matches(key, "tui.select.confirm") {
@@ -1023,6 +1027,79 @@ impl FactoryView {
         } else if let Some(ch) = single_char(key) {
             note.push(ch);
         }
+        FactoryViewAction::None
+    }
+
+    /// Resume, Stop, and a typed note. Enter on a row is the same resume or
+    /// stop the page already sends; Other opens the note line.
+    fn gate_choices(&self) -> Vec<(&'static str, &'static str)> {
+        let mut choices = Vec::new();
+        if self
+            .selected_run()
+            .is_some_and(|run| Self::available_actions(run).contains(&FactoryAction::Resume))
+        {
+            choices.push(("Resume", "continue the run"));
+        }
+        if self
+            .selected_run()
+            .is_some_and(|run| Self::available_actions(run).contains(&FactoryAction::Stop))
+        {
+            choices.push(("Stop", "stop the run"));
+        }
+        choices.push(("Other", "type a different note"));
+        choices
+    }
+
+    /// The answer list belongs to a paused run. Once the selected run is no
+    /// longer paused the rows would shift, so the list closes.
+    fn gate_is_current(&self) -> bool {
+        self.selected_run()
+            .is_some_and(|run| Self::available_actions(run).contains(&FactoryAction::Resume))
+    }
+
+    fn handle_gate_key(&mut self, key: &str, kb: &KeybindingsManager) -> FactoryViewAction {
+        if !self.gate_is_current() {
+            self.answer_choice = None;
+            return FactoryViewAction::None;
+        }
+        let choices = self.gate_choices();
+        let mut index = self.answer_choice.unwrap_or(0).min(choices.len() - 1);
+        if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
+            self.answer_choice = None;
+            return FactoryViewAction::None;
+        }
+        if kb.matches(key, "tui.select.up") {
+            index = index.saturating_sub(1);
+            self.answer_choice = Some(index);
+            return FactoryViewAction::None;
+        }
+        if kb.matches(key, "tui.select.down") {
+            index = (index + 1).min(choices.len() - 1);
+            self.answer_choice = Some(index);
+            return FactoryViewAction::None;
+        }
+        if kb.matches(key, "tui.select.confirm") {
+            let label = choices[index].0;
+            self.answer_choice = None;
+            let Some(run_id) = self.selected_run().map(|run| run.run_id.clone()) else {
+                return FactoryViewAction::None;
+            };
+            return match label {
+                // The note route, with no note: a Captain run resumes through
+                // the Captain's answer, which keeps its pause count in step.
+                "Resume" => FactoryViewAction::ResumeWithNote {
+                    run_id,
+                    note: String::new(),
+                },
+                "Stop" => FactoryViewAction::Stop { run_id },
+                "Other" => {
+                    self.resume_note = Some(String::new());
+                    FactoryViewAction::None
+                }
+                _ => FactoryViewAction::None,
+            };
+        }
+        self.answer_choice = Some(index);
         FactoryViewAction::None
     }
 
@@ -1110,6 +1187,9 @@ impl FactoryView {
             }
             _ => rows.into_iter().next(),
         };
+        if self.answer_choice.is_some() && !self.gate_is_current() {
+            self.answer_choice = None;
+        }
         // An armed stop the row no longer offers (the run left the batch
         // or stopped offering stop, the child settled or a retry replaced
         // it) disarms.
@@ -1162,6 +1242,9 @@ impl FactoryView {
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> FactoryViewAction {
         if self.resume_note.is_some() {
             return self.handle_note_key(key, kb);
+        }
+        if self.answer_choice.is_some() {
+            return self.handle_gate_key(key, kb);
         }
         if kb.matches(key, "app.factory.toggle") {
             return FactoryViewAction::Close;
@@ -1345,7 +1428,7 @@ impl FactoryView {
                 if self.selected_run().is_some_and(|run| {
                     Self::available_actions(run).contains(&FactoryAction::Resume)
                 }) {
-                    self.resume_note = Some(String::new());
+                    self.answer_choice = Some(0);
                 }
                 FactoryViewAction::None
             }
@@ -1582,6 +1665,21 @@ impl FactoryView {
                 theme.fg_span(ThemeColor::Error, format!("Error: {error}")),
             ]);
         }
+        if let Some(index) = self.answer_choice {
+            let choices = self.gate_choices();
+            rows.push(vec![Span::raw("")]);
+            rows.push(vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Warning, "The run is paused"),
+            ]);
+            for (row, (label, detail)) in choices.iter().enumerate() {
+                let mark = if row == index { ">" } else { " " };
+                rows.push(vec![
+                    Span::raw(format!("  {mark} {label}  ")),
+                    theme.fg_span(ThemeColor::Dim, (*detail).to_string()),
+                ]);
+            }
+        }
         rows.push(vec![Span::raw("")]);
         let (hint, hint_color) = self.hint(kb);
         rows.push(vec![Span::raw("  "), theme.fg_span(hint_color, hint)]);
@@ -1608,6 +1706,18 @@ impl FactoryView {
             return (
                 format!(
                     "resume note: {note}\u{2588}  {} resume \u{b7} {} cancel",
+                    key("tui.select.confirm", "Enter"),
+                    key("tui.select.cancel", "Esc"),
+                ),
+                ThemeColor::Warning,
+            );
+        }
+        if self.answer_choice.is_some() {
+            return (
+                format!(
+                    "{}/{} choose \u{b7} {} send \u{b7} {} cancel",
+                    key("tui.select.up", "\u{2191}"),
+                    key("tui.select.down", "\u{2193}"),
                     key("tui.select.confirm", "Enter"),
                     key("tui.select.cancel", "Esc"),
                 ),
@@ -1645,7 +1755,7 @@ impl FactoryView {
             .selected_run()
             .is_some_and(|run| Self::available_actions(run).contains(&FactoryAction::Resume))
         {
-            parts.push("r resume · m resume with note".to_string());
+            parts.push("r resume · m answer".to_string());
         }
         (parts.join(" \u{b7} "), ThemeColor::Dim)
     }
@@ -1958,10 +2068,60 @@ mod captain_origin_tests {
     }
 
     #[test]
+    fn the_answer_list_closes_when_the_run_is_no_longer_paused() {
+        let kb = KeybindingsManager::new();
+        let mut view = paused_view();
+        assert_eq!(view.handle_key("m", &kb), FactoryViewAction::None);
+        assert!(view.hint(&kb).0.contains("choose"), "{}", view.hint(&kb).0);
+        // The run resumes elsewhere while the list is open.
+        view.apply_runs(parse_factory_runs(&json!({"runs": [{
+            "runId": "run-gate",
+            "specId": "gate-check",
+            "name": "gate-check",
+            "state": "running",
+            "machine": {"states": [{"id": "check", "entry": true}], "transitions": []},
+            "nodes": [{"id": "check", "status": "running", "instances": []}],
+        }]})));
+        assert!(!view.hint(&kb).0.contains("choose"), "{}", view.hint(&kb).0);
+        assert_eq!(
+            view.handle_key("enter", &kb),
+            FactoryViewAction::None,
+            "Enter on the first row must not stop the live run"
+        );
+    }
+
+    #[test]
+    fn m_resume_is_the_first_answer_and_stop_is_the_next() {
+        let kb = KeybindingsManager::new();
+        let mut view = paused_view();
+        assert_eq!(view.handle_key("m", &kb), FactoryViewAction::None);
+        assert!(view.hint(&kb).0.contains("choose"), "{}", view.hint(&kb).0);
+        assert_eq!(
+            view.handle_key("enter", &kb),
+            FactoryViewAction::ResumeWithNote {
+                run_id: "run-gate".into(),
+                note: String::new(),
+            }
+        );
+        let mut view = paused_view();
+        assert_eq!(view.handle_key("m", &kb), FactoryViewAction::None);
+        assert_eq!(view.handle_key("down", &kb), FactoryViewAction::None);
+        assert_eq!(
+            view.handle_key("enter", &kb),
+            FactoryViewAction::Stop {
+                run_id: "run-gate".into(),
+            }
+        );
+    }
+
+    #[test]
     fn m_types_a_resume_note_and_enter_sends_it() {
         let kb = KeybindingsManager::new();
         let mut view = paused_view();
         assert_eq!(view.handle_key("m", &kb), FactoryViewAction::None);
+        assert_eq!(view.handle_key("down", &kb), FactoryViewAction::None);
+        assert_eq!(view.handle_key("down", &kb), FactoryViewAction::None);
+        assert_eq!(view.handle_key("enter", &kb), FactoryViewAction::None);
         assert_eq!(view.resume_note(), Some(""));
         for key in ["f", "i", "x", "space", "i", "t", "backspace", "t"] {
             assert_eq!(view.handle_key(key, &kb), FactoryViewAction::None);

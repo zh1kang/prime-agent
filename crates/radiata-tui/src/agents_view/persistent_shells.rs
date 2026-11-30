@@ -54,6 +54,7 @@ pub(super) fn spawn_action(
             generation,
             lines,
         } => Some(spawn_tail(client, ui_tx, id, generation, lines)),
+        BashViewAction::SendReply { .. } | BashViewAction::Close | BashViewAction::None => None,
         BashViewAction::Kill { id } => Some(tokio::spawn(async move {
             let outcome = client
                 .request_ok(DaemonCommand::KillPersistentShell {
@@ -66,7 +67,6 @@ pub(super) fn spawn_action(
                 .map_err(|error| format!("Could not kill bash command: {error:#}"));
             let _ = ui_tx.send(UiInput::PersistentShellKilled { id, outcome });
         })),
-        BashViewAction::Close | BashViewAction::None => None,
     }
 }
 
@@ -235,6 +235,12 @@ impl AgentsViewMode {
         match view.handle_key(key, &self.keybindings) {
             BashViewAction::Close => self.shell_view = None,
             BashViewAction::None => {}
+            BashViewAction::SendReply { command, text, .. } => {
+                self.shell_view = None;
+                self.status = Some(super::Status::transient(&format!(
+                    "Open that session to reply to {command}: {text}"
+                )));
+            }
             action => self.pending_shell_action = Some(action),
         }
         // A finished shell's row lives only while its detail is open.

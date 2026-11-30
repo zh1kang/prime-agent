@@ -325,7 +325,8 @@ impl AutocompleteState {
                 trailing.push(crate::menu_panel::MenuSegment::muted(tag));
             }
             let mut primary = vec![Span::raw(item.label.clone())];
-            if let Some(description) = item.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            if let Some(description) = item.description.as_deref().filter(|d| !d.trim().is_empty())
+            {
                 let pad = label_col.saturating_sub(str_width(&item.label)) + 2;
                 primary.push(Span::raw(" ".repeat(pad)));
                 primary.push(theme.fg_span(

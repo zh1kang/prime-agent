@@ -181,13 +181,16 @@ impl AssistantMessage {
     #[must_use]
     pub fn has_visible_body(&self, detail: Detail) -> bool {
         let last = self.blocks.len().saturating_sub(1);
-        self.blocks.iter().enumerate().any(|(index, block)| match block {
-            MessageBlock::Thinking(text) => {
-                let streaming_last = self.streaming && index == last;
-                thinking::thinking_is_visible(text, detail, streaming_last)
-            }
-            MessageBlock::Text(text) => !text.trim().is_empty(),
-        })
+        self.blocks
+            .iter()
+            .enumerate()
+            .any(|(index, block)| match block {
+                MessageBlock::Thinking(text) => {
+                    let streaming_last = self.streaming && index == last;
+                    thinking::thinking_is_visible(text, detail, streaming_last)
+                }
+                MessageBlock::Text(text) => !text.trim().is_empty(),
+            })
     }
 }
 
@@ -249,14 +252,28 @@ pub fn format_working_elapsed(total_secs: u64) -> String {
     format!("{days}d {:02}h {mins:02}m {secs:02}s", hours % 24)
 }
 
+/// The stored loader message that names a wait starts with this.
+pub(crate) const WAIT_NAME_PREFIX: &str = "Waiting on ";
+
 impl WorkingState {
     /// True when the loader is waiting (idle on model/tool/subagent/Captain) rather than
     /// actively streaming or executing, so it renders with a calm, distinct waiting pulse
     /// instead of the fast thinking spinner.
     #[must_use]
     pub fn is_waiting(&self) -> bool {
-        !self.download
-            && (self.activity == "Waiting" || self.activity.starts_with("Waiting "))
+        !self.download && (self.activity == "Waiting" || self.activity.starts_with("Waiting "))
+    }
+
+    /// Drop the stored name of the crew member or shell this chat waited on.
+    /// It stands only while the loader waits; output or a settled wait ends it.
+    pub fn clear_wait_name(&mut self) {
+        if self
+            .message
+            .as_deref()
+            .is_some_and(|message| message.starts_with(WAIT_NAME_PREFIX))
+        {
+            self.message = None;
+        }
     }
 
     #[must_use]
@@ -269,8 +286,10 @@ impl WorkingState {
             if self.is_waiting()
                 && (message.starts_with("\u{25b8} ") || message.starts_with("\u{2717} "))
             {
+                // The marker carries its own trailing separator.
+                let marker = message.trim_end_matches(['\u{00b7}', ' ']);
                 return format!(
-                    "Waiting on {message} \u{00b7} {}",
+                    "Waiting on {marker} \u{00b7} {}",
                     format_working_elapsed(self.elapsed_secs)
                 );
             }
@@ -315,6 +334,26 @@ pub(crate) const WAITING_FRAMES: [&str; 4] = ["\u{25cc}", "\u{25cb}", "\u{25ce}"
 /// The working pulse icon frames (250ms interval): the shared "still working"
 /// marker across the agents view, the subagent tray, and tool markers.
 pub const WORKING_ICON_FRAMES: [&str; 4] = ["\u{25c7}", "\u{25c8}", "\u{25c6}", "\u{25c8}"];
+
+/// A 2x2 pixel that fills one corner at a time. Writing uses this.
+pub const PIXEL_GRID_FRAMES: [&str; 4] = ["\u{2596}", "\u{2598}", "\u{259d}", "\u{2597}"];
+
+/// A one-pixel scan. Executing uses this.
+pub const PIXEL_SCAN_FRAMES: [&str; 4] = ["\u{2581}", "\u{2582}", "\u{2583}", "\u{2582}"];
+
+/// Glyph and color for one loader frame. Thinking keeps the braille spinner,
+/// waiting keeps the slow ring, and writing / executing use the pixel sets.
+fn loader_glyph(working: &WorkingState, frame: usize) -> &'static str {
+    if working.is_waiting() {
+        WAITING_FRAMES[(frame / 4) % WAITING_FRAMES.len()]
+    } else if working.activity == "Writing" {
+        PIXEL_GRID_FRAMES[frame % PIXEL_GRID_FRAMES.len()]
+    } else if working.activity == "Executing" {
+        PIXEL_SCAN_FRAMES[frame % PIXEL_SCAN_FRAMES.len()]
+    } else {
+        LOADER_FRAMES[frame % LOADER_FRAMES.len()]
+    }
+}
 
 #[must_use]
 pub fn working_icon_frame(frame: usize) -> &'static str {
@@ -570,16 +609,11 @@ pub fn render_loader(
     width: usize,
 ) -> Vec<Line> {
     let muted = theme.fg_style(ThemeColor::Muted);
-    let (spinner, spinner_style) = if working.is_waiting() {
-        (
-            WAITING_FRAMES[(frame / 4) % WAITING_FRAMES.len()],
-            theme.fg_style(ThemeColor::Warning),
-        )
+    let spinner = loader_glyph(working, frame);
+    let spinner_style = if working.is_waiting() {
+        theme.fg_style(ThemeColor::Warning)
     } else {
-        (
-            LOADER_FRAMES[frame % LOADER_FRAMES.len()],
-            theme.fg_style(ThemeColor::Accent),
-        )
+        theme.fg_style(ThemeColor::Accent)
     };
     let message = working.label();
     let mut row: Line = vec![Span::styled(" ".to_string(), Style::default())];

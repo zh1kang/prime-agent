@@ -7,7 +7,53 @@ use super::{
     FactoryUpdate, GoalPanel, HeartbeatsUpdate, InfoContent, InfoPanelAction, KeyEvent, Map,
     Overlay, Result, SessionUi, Value,
 };
+use crate::chat::ChatEntry;
 use crate::interactive::captain_hint::{factory_name, CaptainItemTarget};
+
+/// In-flight subagent tool cards in the open transcript. The roster can lag
+/// the tool call, and a launch that never becomes a roster child still has
+/// to show in the dock.
+fn live_subagent_tools(view: &AgentView) -> usize {
+    view.chat
+        .iter()
+        .filter(|entry| match entry {
+            ChatEntry::Tool(card) => {
+                crate::tool_card::is_subagent_tool(&card.name)
+                    && card.started
+                    && card.ended_at.is_none()
+            }
+            _ => false,
+        })
+        .count()
+}
+
+/// CLI-backed models report crew launches as `▸ manage_subagents …` inside
+/// the open thinking block. Count those while the message is still streaming.
+fn live_cli_crew(view: &AgentView) -> usize {
+    view.chat
+        .iter()
+        .map(|entry| {
+            let ChatEntry::Assistant(message) = entry else {
+                return 0;
+            };
+            if !message.streaming {
+                return 0;
+            }
+            let Some(crate::chat::MessageBlock::Thinking(text)) = message.blocks.last() else {
+                return 0;
+            };
+            text.lines().filter(|line| crew_progress_line(line)).count()
+        })
+        .sum()
+}
+
+fn crew_progress_line(line: &str) -> bool {
+    let Some(rest) = line.trim().strip_prefix("\u{25b8} ") else {
+        return false;
+    };
+    let name = rest.split_whitespace().next().unwrap_or("");
+    crate::tool_card::is_subagent_tool(name)
+}
 
 pub(crate) struct ActivityUpdates {
     pub heartbeats: mpsc::UnboundedSender<HeartbeatsUpdate>,
@@ -135,6 +181,10 @@ impl SessionUi {
     pub(super) fn update_subagent_summary(&mut self, view: &mut AgentView) {
         let identity = self.session_identity();
         self.subagent_counts = crate::subagents::count_descendants(&self.roster, &identity);
+        let live_tools = live_subagent_tools(view) + live_cli_crew(view);
+        if live_tools > self.subagent_counts.running_direct {
+            self.subagent_counts.running_direct = live_tools;
+        }
         // For a Captain project session (lead/crew/factory), show the full
         // project-wide spend across all crew, factory runs, and subagents;
         // otherwise show this session's RLM family rollup.
@@ -171,6 +221,7 @@ impl SessionUi {
                 &self.bash_activities,
             ));
         }
+        self.name_the_wait(view);
     }
 
     /// The dock's feed state: the live counts and each group's details, the goal row's label, and

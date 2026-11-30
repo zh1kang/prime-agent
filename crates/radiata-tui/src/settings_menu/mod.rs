@@ -135,12 +135,13 @@ pub fn settings_menu_rows(current: &SettingsCurrentValues) -> Vec<SettingsMenuRo
             idle_values[1..].sort_by_key(|value| value.parse::<u32>().unwrap_or(0));
         }
     }
-    let percent =
-        if radiata_types::compaction::is_valid_threshold_percent(current.compaction_threshold_percent) {
-            current.compaction_threshold_percent
-        } else {
-            95.0
-        };
+    let percent = if radiata_types::compaction::is_valid_threshold_percent(
+        current.compaction_threshold_percent,
+    ) {
+        current.compaction_threshold_percent
+    } else {
+        95.0
+    };
     let mut thresholds: Vec<f64> = (5..=100).step_by(5).map(f64::from).collect();
     if !thresholds.contains(&percent) {
         thresholds.push(percent);

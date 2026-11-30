@@ -389,6 +389,26 @@ impl SessionUi {
                 // grown window.
                 self.spawn_bash_tail_fetch(id, generation, lines);
             }
+            Some(BashViewAction::SendReply {
+                id,
+                command,
+                text,
+                output,
+            }) => {
+                view.overlay = None;
+                let command: String = command.chars().take(80).collect();
+                // The newest output is what the reply is about.
+                let skip = output.chars().count().saturating_sub(2000);
+                let output: String = output.chars().skip(skip).collect();
+                let prompt = if output.is_empty() {
+                    format!("Reply to shell `{id}` (`{command}`).\n\n{text}")
+                } else {
+                    format!(
+                        "Reply to shell `{id}` (`{command}`).\nLatest output:\n```\n{output}\n```\n\n{text}"
+                    )
+                };
+                self.steer_open_chat(&prompt, view)?;
+            }
             Some(BashViewAction::Kill { id }) => {
                 let client = self.client.clone();
                 let session = self.active_session_id.clone();
