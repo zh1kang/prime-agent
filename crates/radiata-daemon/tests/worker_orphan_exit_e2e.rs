@@ -35,7 +35,7 @@ fn spawn_worker_with_window(
     script: Option<&Path>,
 ) -> WorkerGuard {
     std::fs::create_dir_all(dir.join("agent")).expect("agent dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"));
     command
         .arg("worker")
         .env(radiata_daemon::worker::WORKER_ROLE_ENV, "1")
@@ -272,9 +272,11 @@ fn the_orphan_exit_preserves_the_session_and_allows_dead_owner_lease_reclaim() {
         held_lease.exists(),
         "process exit retains the dead-owner lease for safe reclamation"
     );
-    let reopened =
-        radiata_daemon::lease::acquire_runtime_session_lease(&session_file, &dir.path().join("agent"))
-            .expect("a new owner can reclaim the lease after the worker exited");
+    let reopened = radiata_daemon::lease::acquire_runtime_session_lease(
+        &session_file,
+        &dir.path().join("agent"),
+    )
+    .expect("a new owner can reclaim the lease after the worker exited");
     reopened.release();
     assert!(!held_lease.exists(), "the new owner released its lease");
     assert!(

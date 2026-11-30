@@ -132,7 +132,7 @@ fn wait_socket_ready(socket: &Path) {
 
 fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> ProcessGuard {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
-    let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let child = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
         .arg("supervisor")
         .arg("--socket")
         .arg(socket)
@@ -160,7 +160,7 @@ fn spawn_worker(
     lost_window_ms: Option<&str>,
 ) -> ProcessGuard {
     std::fs::create_dir_all(dir.join("agent")).expect("agent dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"));
     command
         .arg("worker")
         .env(radiata_daemon::worker::WORKER_ROLE_ENV, "1")

@@ -64,7 +64,7 @@ fn spawn_daemon_in(
     agent_dir: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Daemon {
-    let binary = env!("CARGO_BIN_EXE_pa-daemon");
+    let binary = env!("CARGO_BIN_EXE_radiata-daemon");
     let child = Command::new(binary)
         .current_dir(cwd)
         .arg("supervisor")

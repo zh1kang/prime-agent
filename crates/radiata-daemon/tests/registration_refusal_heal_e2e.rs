@@ -34,7 +34,7 @@ impl Drop for Daemon {
 // immediately afterwards, reaping it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"));
     command
         .arg("supervisor")
         .arg("--socket")
@@ -311,11 +311,17 @@ fn a_refused_registration_retires_the_worker() {
     // The scripted engine keeps the runtime self-contained, so the retire path under test
     // is the registration close alone.
     let script_path = write_script(dir.path(), &["unused"]);
-    let mut worker = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
         .arg("worker")
         .env(radiata_daemon::worker::WORKER_ROLE_ENV, "1")
-        .env(radiata_daemon::worker::WORKER_TOKEN_ENV, "token-no-descriptor")
-        .env(radiata_daemon::worker::WORKER_INSTANCE_ID_ENV, "instance-orphan")
+        .env(
+            radiata_daemon::worker::WORKER_TOKEN_ENV,
+            "token-no-descriptor",
+        )
+        .env(
+            radiata_daemon::worker::WORKER_INSTANCE_ID_ENV,
+            "instance-orphan",
+        )
         .env(
             radiata_daemon::worker::WORKER_ACTIVE_SESSION_ID_ENV,
             "orphan000001",

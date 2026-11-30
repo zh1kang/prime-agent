@@ -43,7 +43,7 @@ impl Drop for Daemon {
 }
 
 fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
-    let binary = env!("CARGO_BIN_EXE_pa-daemon");
+    let binary = env!("CARGO_BIN_EXE_radiata-daemon");
     let child = Command::new(binary)
         .arg("supervisor")
         .arg("--socket")
@@ -347,8 +347,9 @@ fn direct_attach_ticket_streams_across_supervisor_kill9() {
         ticket["socketPath"].as_str().expect("socket path"),
         identity.socket_path.to_string_lossy().to_string()
     );
-    let expires = radiata_daemon::util::iso_to_unix_ms(ticket["expiresAt"].as_str().expect("expiry"))
-        .expect("expiry is ISO");
+    let expires =
+        radiata_daemon::util::iso_to_unix_ms(ticket["expiresAt"].as_str().expect("expiry"))
+            .expect("expiry is ISO");
     let now = radiata_daemon::util::now_ms();
     assert!(
         expires > now && expires <= now + 10_000,
@@ -574,8 +575,9 @@ fn unused_ticket_expires() {
     let _ = &daemon; // kept alive until the end; reaped by the Drop guard
 
     let ticket = get_ticket(&mut client, &session_id);
-    let expires = radiata_daemon::util::iso_to_unix_ms(ticket["expiresAt"].as_str().expect("expiry"))
-        .expect("expiry");
+    let expires =
+        radiata_daemon::util::iso_to_unix_ms(ticket["expiresAt"].as_str().expect("expiry"))
+            .expect("expiry");
     let wait = expires.saturating_sub(radiata_daemon::util::now_ms()) + 500;
     std::thread::sleep(Duration::from_millis(wait));
 

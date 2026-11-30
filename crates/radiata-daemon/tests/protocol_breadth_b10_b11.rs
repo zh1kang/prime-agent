@@ -46,7 +46,7 @@ impl Drop for Daemon {
 // The timeout panic path cannot wait on the child; the test exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon {
-    let binary = env!("CARGO_BIN_EXE_pa-daemon");
+    let binary = env!("CARGO_BIN_EXE_radiata-daemon");
     let child = Command::new(binary)
         .arg("supervisor")
         .arg("--socket")
@@ -611,8 +611,8 @@ fn wave_b11_saved_sessions_wire_shapes() {
     let response = client.read_response("r1");
     assert_eq!(response["success"], true, "{response}");
     assert_eq!(response["data"], Value::Null, "{response}");
-    let info =
-        radiata_daemon::session_store::read_session_info(&saved_path).expect("saved session readable");
+    let info = radiata_daemon::session_store::read_session_info(&saved_path)
+        .expect("saved session readable");
     assert_eq!(info.name.as_deref(), Some("renamed"));
 
     // The offline delete: the file and its artifact partition go.

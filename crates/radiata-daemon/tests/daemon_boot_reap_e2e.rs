@@ -28,7 +28,7 @@ impl Drop for Daemon {
 /// A supervisor with a LONG supervisor-lost window: the orphaned worker must survive every
 /// other exit path so only the boot reap can kill it (the 15s default lets it self-exit).
 fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
-    let binary = env!("CARGO_BIN_EXE_pa-daemon");
+    let binary = env!("CARGO_BIN_EXE_radiata-daemon");
     let mut command = Command::new(binary);
     let command = command
         .arg("supervisor")

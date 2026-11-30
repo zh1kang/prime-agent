@@ -45,7 +45,7 @@ impl Drop for Daemon {
 // The timeout panic path cannot wait on the child; the test process exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"));
     command
         .arg("supervisor")
         .arg("--socket")

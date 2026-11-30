@@ -106,7 +106,7 @@ fn serve(mut stream: TcpStream, answer: &str) -> std::io::Result<()> {
 
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
-    let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let child = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
         .arg("supervisor")
         .arg("--socket")
         .arg(socket)

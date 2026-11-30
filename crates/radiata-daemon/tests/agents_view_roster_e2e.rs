@@ -42,7 +42,7 @@ impl Drop for Daemon {
 
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
-    let binary = env!("CARGO_BIN_EXE_pa-daemon");
+    let binary = env!("CARGO_BIN_EXE_radiata-daemon");
     let child = Command::new(binary)
         .arg("supervisor")
         .arg("--socket")
@@ -360,7 +360,7 @@ async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
             }
         }
         #[allow(clippy::zombie_processes)]
-        let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+        let child = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
             .arg("supervisor")
             .arg("--socket")
             .arg(&socket)

@@ -31,7 +31,7 @@ impl Drop for Daemon {
 // immediately afterwards, reaping it.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"));
     command
         .arg("supervisor")
         .arg("--socket")
@@ -478,10 +478,13 @@ fn the_give_up_sweep_reaps_a_live_leftover_of_the_abandoned_id() {
     // A real product worker process whose active-session env names the
     // session's worker id; it fails registration (an unknown token) and
     // parks in the registration backoff - a process the supervisor lost track of.
-    let mut fake = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let mut fake = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
         .arg("worker")
         .env(radiata_daemon::worker::WORKER_ROLE_ENV, "1")
-        .env(radiata_daemon::worker::WORKER_ACTIVE_SESSION_ID_ENV, &session_id)
+        .env(
+            radiata_daemon::worker::WORKER_ACTIVE_SESSION_ID_ENV,
+            &session_id,
+        )
         .env(
             radiata_daemon::worker::WORKER_SUPERVISOR_SOCKET_ENV,
             socket.to_string_lossy().to_string(),
@@ -493,8 +496,14 @@ fn the_give_up_sweep_reaps_a_live_leftover_of_the_abandoned_id() {
                 .to_string_lossy()
                 .to_string(),
         )
-        .env(radiata_daemon::worker::WORKER_TOKEN_ENV, "not-the-real-token")
-        .env(radiata_daemon::worker::WORKER_INSTANCE_ID_ENV, "fake-instance")
+        .env(
+            radiata_daemon::worker::WORKER_TOKEN_ENV,
+            "not-the-real-token",
+        )
+        .env(
+            radiata_daemon::worker::WORKER_INSTANCE_ID_ENV,
+            "fake-instance",
+        )
         .env(
             radiata_daemon::worker::WORKER_RECOVERY_JOURNAL_ENV,
             dir.path()

@@ -142,7 +142,7 @@ fn wait_socket_file(socket: &Path) {
 
 fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> ProcessGuard {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
-    let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let child = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
         .arg("supervisor")
         .arg("--socket")
         .arg(socket)
@@ -152,7 +152,10 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> ProcessGuard {
         // agent dir; point every fallback at the test sandbox instead.
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env_remove("PA_API_KEY")
-        .env(radiata_daemon::socket::BIND_CAPTURE_GAP_ENV, BIND_CAPTURE_GAP_MS)
+        .env(
+            radiata_daemon::socket::BIND_CAPTURE_GAP_ENV,
+            BIND_CAPTURE_GAP_MS,
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -166,7 +169,7 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> ProcessGuard {
 /// so the oracle can poison the worker's capture.
 fn spawn_worker(dir: &Path, socket: &Path, supervisor_socket: &Path, token: &str) -> ProcessGuard {
     std::fs::create_dir_all(dir.join("agent")).expect("agent dir");
-    let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let child = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
         .arg("worker")
         .env(radiata_daemon::worker::WORKER_ROLE_ENV, "1")
         .env(radiata_daemon::worker::WORKER_TOKEN_ENV, token)
@@ -184,7 +187,10 @@ fn spawn_worker(dir: &Path, socket: &Path, supervisor_socket: &Path, token: &str
             dir.join("recovery.jsonl"),
         )
         .env("PRIME_AGENT_CODING_AGENT_DIR", dir.join("agent"))
-        .env(radiata_daemon::socket::BIND_CAPTURE_GAP_ENV, BIND_CAPTURE_GAP_MS)
+        .env(
+            radiata_daemon::socket::BIND_CAPTURE_GAP_ENV,
+            BIND_CAPTURE_GAP_MS,
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

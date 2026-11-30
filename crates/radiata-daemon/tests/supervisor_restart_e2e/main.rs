@@ -49,7 +49,7 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
 }
 
 fn spawn_supervisor_env(socket: &Path, agent_dir: &Path, extra_env: &[(&str, String)]) -> Daemon {
-    let binary = env!("CARGO_BIN_EXE_pa-daemon");
+    let binary = env!("CARGO_BIN_EXE_radiata-daemon");
     let mut command = Command::new(binary);
     let command = command
         .arg("supervisor")

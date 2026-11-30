@@ -51,7 +51,7 @@ impl Drop for Daemon {
 // The timeout panic path cannot wait on the child; the test exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Daemon {
-    let binary = env!("CARGO_BIN_EXE_pa-daemon");
+    let binary = env!("CARGO_BIN_EXE_radiata-daemon");
     let child = Command::new(binary)
         .arg("supervisor")
         .arg("--socket")
@@ -355,8 +355,8 @@ fn create_parent(
 /// The parent worker's process id, read from its durable descriptor; the environ check
 /// guards the kill against a stale pid.
 fn parent_worker_pid(agent_dir: &Path, socket: &Path, parent_id: &str) -> u32 {
-    let descriptor_path =
-        radiata_daemon::descriptor::descriptor_dir(agent_dir, socket).join(format!("{parent_id}.json"));
+    let descriptor_path = radiata_daemon::descriptor::descriptor_dir(agent_dir, socket)
+        .join(format!("{parent_id}.json"));
     let descriptor: Value = serde_json::from_str(
         &std::fs::read_to_string(&descriptor_path)
             .unwrap_or_else(|_| panic!("read parent descriptor {}", descriptor_path.display())),

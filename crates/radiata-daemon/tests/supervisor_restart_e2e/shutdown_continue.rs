@@ -145,8 +145,8 @@ fn a_lost_shutdown_verdict_never_archives_the_session() {
     let worker_pid = worker_pid.to_string();
     let shutdown = call(&mut client, &json!({ "type": "shutdown" }));
     assert_eq!(shutdown["success"], true, "shutdown failed: {shutdown}");
-    let descriptor_path =
-        radiata_daemon::descriptor::descriptor_dir(&agent_dir, &socket).join(format!("{session}.json"));
+    let descriptor_path = radiata_daemon::descriptor::descriptor_dir(&agent_dir, &socket)
+        .join(format!("{session}.json"));
     wait_for("the shutdown never persisted its stop tombstone", || {
         std::fs::read_to_string(&descriptor_path)
             .ok()

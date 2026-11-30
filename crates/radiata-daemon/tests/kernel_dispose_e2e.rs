@@ -129,7 +129,7 @@ fn spawn_supervisor(
     lost_window_ms: &str,
 ) -> Daemon {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
-    let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let child = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
         .arg("supervisor")
         .arg("--socket")
         .arg(socket)

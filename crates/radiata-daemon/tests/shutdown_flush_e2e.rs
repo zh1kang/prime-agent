@@ -27,7 +27,7 @@ impl Drop for WorkerGuard {
 
 fn spawn_worker(dir: &Path, socket: &Path) -> WorkerGuard {
     std::fs::create_dir_all(dir.join("agent")).expect("agent dir");
-    let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let child = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
         .arg("worker")
         .env(radiata_daemon::worker::WORKER_ROLE_ENV, "1")
         .env(radiata_daemon::worker::WORKER_TOKEN_ENV, TOKEN)

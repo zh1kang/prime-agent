@@ -46,7 +46,7 @@ impl Drop for WorkerGuard {
 /// below disarm the orphan monitor).
 fn spawn_worker(dir: &Path, socket: &Path, token: &str) -> WorkerGuard {
     std::fs::create_dir_all(dir.join("agent")).expect("agent dir");
-    let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let child = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
         .arg("worker")
         .env(radiata_daemon::worker::WORKER_ROLE_ENV, "1")
         .env(radiata_daemon::worker::WORKER_TOKEN_ENV, token)
@@ -228,8 +228,11 @@ fn write_models_json(agent_dir: &Path) {
 /// carries filler messages so the `spawn_blocking` scan of `saved_model_from_session_file`
 /// holds the first create open long enough for the second to land.
 fn write_padded_session_file(dir: &Path) -> PathBuf {
-    let mut session =
-        radiata_daemon::session_store::SessionFile::create(dir.to_str().expect("utf8 dir"), None, 0);
+    let mut session = radiata_daemon::session_store::SessionFile::create(
+        dir.to_str().expect("utf8 dir"),
+        None,
+        0,
+    );
     session.append_model_change("battery", "mock-1");
     for index in 0..2_000 {
         session.append_message(&json!({
@@ -300,8 +303,8 @@ fn concurrent_creates_join_the_first_create() {
 
     // The join contract: exactly one creation prefix. A raced double initialization
     // appends the thinking level (and the active-state row) twice.
-    let store =
-        radiata_daemon::session_store::SessionFile::open(&session_path).expect("reopen session file");
+    let store = radiata_daemon::session_store::SessionFile::open(&session_path)
+        .expect("reopen session file");
     let entries = store.entries();
     let thinking_rows = entries
         .iter()

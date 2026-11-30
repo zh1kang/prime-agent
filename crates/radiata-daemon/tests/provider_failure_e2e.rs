@@ -204,7 +204,7 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
     let stderr_path = agent_dir.join("supervisor-stderr.log");
     let stderr = std::fs::File::create(&stderr_path).expect("capture supervisor stderr");
-    let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let child = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"))
         .arg("supervisor")
         .arg("--socket")
         .arg(socket)

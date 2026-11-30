@@ -74,7 +74,7 @@ static DAEMON_E2E: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Daemon {
-    let binary = env!("CARGO_BIN_EXE_pa-daemon");
+    let binary = env!("CARGO_BIN_EXE_radiata-daemon");
     let child = Command::new(binary)
         .arg("supervisor")
         .arg("--socket")
@@ -196,7 +196,8 @@ const PINNED_FROM_RECORD_HINT: &str =
 
 /// The REAL shipped catalog payload projected to the v2 client contract (the
 /// same fixture the radiata-core parity tests parse).
-const REAL_CATALOG: &str = include_str!("../../radiata-core/tests/fixtures/mcp/plugins-catalog.v2.json");
+const REAL_CATALOG: &str =
+    include_str!("../../radiata-core/tests/fixtures/mcp/plugins-catalog.v2.json");
 
 /// One pasteable service whose endpoint cannot resolve (`invalid` TLD): the install's
 /// verification fails closed with the network category.

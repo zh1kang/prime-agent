@@ -84,7 +84,7 @@ fn spawn_supervisor(
     kernel_python: &Path,
     herdr_socket: &Path,
 ) -> Daemon {
-    let binary = env!("CARGO_BIN_EXE_pa-daemon");
+    let binary = env!("CARGO_BIN_EXE_radiata-daemon");
     let log_file = std::fs::File::create(socket.with_extension("daemon.log")).expect("log file");
     let log_err = log_file.try_clone().expect("clone log file");
     let child = Command::new(binary)

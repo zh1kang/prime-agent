@@ -29,7 +29,7 @@ struct DaemonBuilder {
 
 impl DaemonBuilder {
     fn new(socket: &Path, agent_dir: &Path) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_radiata-daemon"));
         command
             .arg("supervisor")
             .arg("--socket")
@@ -54,7 +54,10 @@ impl DaemonBuilder {
     // exits immediately afterwards, reaping it.
     #[allow(clippy::zombie_processes)]
     fn spawn(mut self, socket: &Path) -> Daemon {
-        let child = self.command.spawn().expect("spawn radiata-daemon supervisor");
+        let child = self
+            .command
+            .spawn()
+            .expect("spawn radiata-daemon supervisor");
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if socket.exists() {

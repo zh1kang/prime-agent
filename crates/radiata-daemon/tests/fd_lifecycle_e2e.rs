@@ -67,7 +67,7 @@ fn fd_classes(targets: &[String]) -> Vec<(String, usize)> {
     rows
 }
 
-const DAEMON: &str = env!("CARGO_BIN_EXE_pa-daemon");
+const DAEMON: &str = env!("CARGO_BIN_EXE_radiata-daemon");
 
 struct Daemon {
     child: Child,
