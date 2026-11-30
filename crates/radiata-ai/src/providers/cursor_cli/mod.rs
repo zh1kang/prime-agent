@@ -161,7 +161,10 @@ pub fn parse_auth_status(raw: &str) -> Option<CursorCliAuthStatus> {
                 account: None,
                 team: None,
             });
-        } else if let Some(rest) = line.strip_prefix("Team:").or_else(|| line.strip_prefix("team:")) {
+        } else if let Some(rest) = line
+            .strip_prefix("Team:")
+            .or_else(|| line.strip_prefix("team:"))
+        {
             let trimmed = rest.trim();
             let name = trimmed
                 .split(" (id ")
@@ -296,6 +299,10 @@ fn make_model(id: &str, name: &str, wires: &[(ModelThinkingLevel, &str)]) -> Mod
     });
     let context_window = if name.contains("1M") || id.starts_with("gemini-") {
         1_000_000
+    } else if id.starts_with("grok-") {
+        // Cursor's Grok 4.7 family is a 2M-context model. A 200k placeholder
+        // made a normal 2.5M prompt render as ~1250%.
+        2_000_000
     } else {
         200_000
     };
@@ -1457,6 +1464,8 @@ claude-4.6-opus-max-thinking - Claude Opus 4.6 1M Max Thinking\n";
             wire_model_for_level(find("grok-4.7"), Some(ModelThinkingLevel::Xhigh)),
             "grok-4.7-xhigh"
         );
+        assert_eq!(find("grok-4.7").context_window, 2_000_000);
+        assert_eq!(find("grok-4.7-fast").context_window, 2_000_000);
 
         let codex = find("gpt-5.3-codex");
         assert_eq!(
@@ -1705,8 +1714,9 @@ claude-4.6-opus-max-thinking - Claude Opus 4.6 1M Max Thinking\n";
 
     #[test]
     fn parses_cursor_cli_auth_status() {
-        let status = parse_auth_status("✓ Logged in as dev@example.com\nTeam: Acme Corp (id 12345)\n")
-            .expect("logged in status");
+        let status =
+            parse_auth_status("✓ Logged in as dev@example.com\nTeam: Acme Corp (id 12345)\n")
+                .expect("logged in status");
         assert!(status.logged_in);
         assert_eq!(status.account.as_deref(), Some("dev@example.com"));
         assert_eq!(status.team.as_deref(), Some("Acme Corp"));

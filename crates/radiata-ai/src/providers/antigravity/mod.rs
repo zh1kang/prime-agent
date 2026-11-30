@@ -125,49 +125,47 @@ const TOOL_ARG_KEYS: &[&str] = &[
 pub(crate) fn tool_progress_line(name: &str, args: &Value) -> String {
     let arg = match args {
         Value::String(text) => Some(text.clone()),
-        Value::Object(map) => {
-            if name == "schedule" {
-                if let Some(secs) = map.get("DurationSeconds").and_then(Value::as_u64) {
-                    let dur = if secs >= 60 && secs % 60 == 0 {
-                        format!("{}m", secs / 60)
-                    } else if secs >= 60 {
-                        format!("{}m {}s", secs / 60, secs % 60)
-                    } else {
-                        format!("{secs}s")
-                    };
-                    let prompt = map
-                        .get("Prompt")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    Some(match prompt {
-                        Some(p) => format!("{dur} · {p}"),
-                        None => dur,
-                    })
+        Value::Object(map) => if name == "schedule" {
+            if let Some(secs) = map.get("DurationSeconds").and_then(Value::as_u64) {
+                let dur = if secs >= 60 && secs % 60 == 0 {
+                    format!("{}m", secs / 60)
+                } else if secs >= 60 {
+                    format!("{}m {}s", secs / 60, secs % 60)
                 } else {
-                    map.get("CronExpression")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                }
-            } else {
-                None
-            }
-            .or_else(|| {
-                TOOL_ARG_KEYS.iter().find_map(|key| match map.get(*key) {
-                    Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
-                    Some(Value::Array(items)) if !items.is_empty() => Some(
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    ),
-                    _ => None,
+                    format!("{secs}s")
+                };
+                let prompt = map
+                    .get("Prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                Some(match prompt {
+                    Some(p) => format!("{dur} · {p}"),
+                    None => dur,
                 })
-            })
+            } else {
+                map.get("CronExpression")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            }
+        } else {
+            None
         }
+        .or_else(|| {
+            TOOL_ARG_KEYS.iter().find_map(|key| match map.get(*key) {
+                Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+                Some(Value::Array(items)) if !items.is_empty() => Some(
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
+            })
+        }),
         _ => None,
     };
     let arg = arg

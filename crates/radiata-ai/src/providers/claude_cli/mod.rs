@@ -159,10 +159,8 @@ pub fn auth_status() -> Option<ClaudeCliAuthStatus> {
     let bin = claude_bin()?;
     let mut cmd = std::process::Command::new(bin);
     remove_api_key_env(&mut cmd).args(["auth", "status"]);
-    let output = super::cli_model_probe::run_command_bounded(
-        cmd,
-        super::cli_model_probe::PROBE_TIMEOUT,
-    )?;
+    let output =
+        super::cli_model_probe::run_command_bounded(cmd, super::cli_model_probe::PROBE_TIMEOUT)?;
     parse_auth_status(&output.stdout)
 }
 

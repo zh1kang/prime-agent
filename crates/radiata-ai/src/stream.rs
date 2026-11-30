@@ -70,7 +70,9 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
         .map(|block| match block {
             crate::types::UserOrToolContent::Text(text) => text.text.chars().count() as u64,
             crate::types::UserOrToolContent::Image(_) => 4_800,
-            crate::types::UserOrToolContent::Video(_) => radiata_types::ai::VIDEO_ESTIMATED_TOKENS * 4,
+            crate::types::UserOrToolContent::Video(_) => {
+                radiata_types::ai::VIDEO_ESTIMATED_TOKENS * 4
+            }
             crate::types::UserOrToolContent::Raw(value) => {
                 serde_json::to_string(value).map_or(0, |json| json.chars().count() as u64)
             }
