@@ -3,6 +3,25 @@
 
 use super::*;
 
+/// Without `/proc`, `ps` lists every process with its parent.
+#[cfg(not(target_os = "linux"))]
+fn child_pids_of(ppid: u32) -> Vec<u32> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid="])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse::<u32>().ok()?;
+            let parent = fields.next()?.parse::<u32>().ok()?;
+            (parent == ppid).then_some(pid)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 fn child_pids_of(ppid: u32) -> Vec<u32> {
     let mut pids = Vec::new();
     let entries = std::fs::read_dir("/proc").expect("read /proc");
@@ -29,9 +48,16 @@ fn child_pids_of(ppid: u32) -> Vec<u32> {
     pids
 }
 
+/// Without `/proc`, the platform check answers; it does not count a zombie.
+#[cfg(not(target_os = "linux"))]
+fn process_alive(pid: u32) -> bool {
+    radiata_types::platform::process::is_process_alive(pid).unwrap_or(false)
+}
+
 /// Liveness that ignores zombies: a detached child nobody reaps keeps its
 /// `/proc` entry (exit status pending), so path existence alone would call
 /// an exited process alive.
+#[cfg(target_os = "linux")]
 fn process_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -42,6 +68,21 @@ fn process_alive(pid: u32) -> bool {
     };
     let state = rest.split_whitespace().next().unwrap_or_default();
     !state.starts_with('Z') && !state.starts_with('X')
+}
+
+/// An exited supervisor leaves nothing a replacement must wait on. On Linux
+/// it unlinks its socket file. Elsewhere a refused connect cannot tell a closed
+/// listener from a full backlog, so the exit keeps the file and the next bind
+/// removes it; there the released socket is one nothing answers on.
+fn assert_socket_released(socket: &std::path::Path, what: &str) {
+    if cfg!(target_os = "linux") {
+        assert!(!socket.exists(), "{what}: the file is removed");
+    } else {
+        assert!(
+            UnixStream::connect(socket).is_err(),
+            "{what}: no listener answers"
+        );
+    }
 }
 
 fn wait_child_exit(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
@@ -107,7 +148,7 @@ fn shutdown_command_exits_the_supervisor_process() {
     let exit = wait_child_exit(&mut daemon.child, Duration::from_secs(10))
         .expect("the supervisor process exited after shutdown");
     assert!(exit.success(), "supervisor exit: {exit:?}");
-    assert!(!socket.exists(), "the socket file is removed on exit");
+    assert_socket_released(&socket, "the socket is released on exit");
 
     let deadline = Instant::now() + Duration::from_secs(10);
     for pid in worker_pids {
@@ -153,8 +194,5 @@ fn a_sigterm_exits_the_supervisor_through_the_graceful_drain() {
         status.success(),
         "the drain must end in a clean exit 0, not a signal death: {status}"
     );
-    assert!(
-        !socket.exists(),
-        "the drained supervisor cleans its socket file up"
-    );
+    assert_socket_released(&socket, "the drained supervisor releases its socket");
 }

@@ -622,6 +622,26 @@ mod tests {
         format!("name: {name}\ndescription: The {name} skill")
     }
 
+    /// Points `HOME` at a fixture and restores it on drop. Hold `ENV_MUTEX`.
+    struct HomeGuard(Option<std::ffi::OsString>);
+
+    impl HomeGuard {
+        fn set(home: &Path) -> Self {
+            let previous = std::env::var_os("HOME");
+            std::env::set_var("HOME", home);
+            Self(previous)
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(home) => std::env::set_var("HOME", home),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
     fn status(name: &str, path: &Path, state: SkillState) -> SkillStatus {
         SkillStatus {
             name: name.to_string(),
@@ -637,6 +657,12 @@ mod tests {
     #[test]
     fn skill_statuses_explain_every_discovered_skill() {
         let tmp = tempfile::tempdir().unwrap();
+        // The resolver also reads `~/.agents/skills`: point the home at the
+        // fixture so the host's own skills are not part of the result.
+        let _env = crate::packages::test_support::ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _home = HomeGuard::set(tmp.path());
         let agent_dir = tmp.path().join("agent");
         let bundled = tmp.path().join("bundled");
         let cwd = tmp.path().join("proj");

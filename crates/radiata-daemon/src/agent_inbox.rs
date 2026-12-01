@@ -326,7 +326,26 @@ mod tests {
     /// ever asks it for an `rlm.inbox.read()` it cannot make.
     #[test]
     fn cli_backed_session_exposes_no_inbox_for_reminders() {
-        let (engine, _dir) = engine_on(Some("antigravity"), Some("gemini-4-neon"));
+        // A catalog entry of its own: the built-in CLI models are listed only
+        // while their CLI is installed, which a hermetic test process hides.
+        let (engine, dir) = engine_on(Some("test-cli"), Some("cli-model"));
+        std::fs::write(
+            dir.path().join("agent/models.json"),
+            serde_json::json!({
+                "providers": {
+                    "test-cli": {
+                        "baseUrl": "http://localhost:9",
+                        "apiKey": "test-key",
+                        "api": radiata_ai::antigravity::ANTIGRAVITY_API,
+                        "models": [
+                            { "id": "cli-model", "name": "CLI model", "contextWindow": 1000, "maxTokens": 100 }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
         assert!(engine.is_cli_backed_model());
         let inbox = Arc::new(SessionInbox::in_memory());
         engine.set_inbox(Arc::clone(&inbox));

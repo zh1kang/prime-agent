@@ -90,8 +90,15 @@ fn wait_socket_ready(socket: &Path) {
     }
 }
 
+/// Without `/proc`, the platform check answers; it does not count a zombie.
+#[cfg(not(target_os = "linux"))]
+fn process_alive(pid: u32) -> bool {
+    radiata_types::platform::process::is_process_alive(pid).unwrap_or(false)
+}
+
 /// Liveness that ignores zombies (a re-parented child nobody reaps keeps its
 /// /proc entry until the status is collected).
+#[cfg(target_os = "linux")]
 fn process_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -103,6 +110,25 @@ fn process_alive(pid: u32) -> bool {
     !state.starts_with('Z') && !state.starts_with('X')
 }
 
+/// Without `/proc`, `ps` lists every process with its parent.
+#[cfg(not(target_os = "linux"))]
+fn child_pids_of(ppid: u32) -> Vec<u32> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid="])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse::<u32>().ok()?;
+            let parent = fields.next()?.parse::<u32>().ok()?;
+            (parent == ppid).then_some(pid)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 fn child_pids_of(ppid: u32) -> Vec<u32> {
     let mut pids = Vec::new();
     let entries = std::fs::read_dir("/proc").expect("read /proc");

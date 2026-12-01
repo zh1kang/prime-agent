@@ -38,6 +38,11 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
         .stderr(Stdio::null())
         .env_remove("PRIME_API_KEY")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
+        // No ambient provider: a CLI installed on this machine would list its
+        // provider as configured.
+        .env("PA_CLAUDE_BIN", "none")
+        .env("PA_ANTIGRAVITY_BIN", "none")
+        .env("PA_CURSOR_BIN", "none")
         // Offline mode: the refresh stays on the bundled fallback and never writes the disk cache
         // (TS `PI_OFFLINE`).
         .env("PI_OFFLINE", "1")

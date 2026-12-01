@@ -152,14 +152,16 @@ impl TurnRunner {
                 //
                 // The persistent-shell poll stays inside this park: a poll tick
                 // is not activity, so it must not re-enter the park and re-stamp
-                // the idle clock. An admitted shell exit stores a `work_notify`
-                // permit, which ends the park on the next pass.
+                // the idle clock. The one `notified` future lives across the
+                // ticks, so a wake that fires while a tick runs is kept.
                 let idle_deadline = self
                     .idle_passivation_window()
                     .map(|remaining| tokio::time::Instant::now() + remaining);
                 // A running persistent shell holds the idle window open. When
                 // the last one ends, the park starts over so the window arms.
                 let watching_shell = idle_deadline.is_none() && self.has_live_persistent_shell();
+                let notified = self.work_notify.notified();
+                tokio::pin!(notified);
                 loop {
                     let idle_elapsed = async {
                         match idle_deadline {
@@ -168,7 +170,7 @@ impl TurnRunner {
                         }
                     };
                     tokio::select! {
-                        () = self.work_notify.notified() => break,
+                        () = &mut notified => break,
                         () = idle_elapsed => {
                             self.maybe_request_idle_passivation().await;
                             break;
@@ -178,25 +180,11 @@ impl TurnRunner {
                             if watching_shell && !self.has_live_persistent_shell() {
                                 break;
                             }
-                            // A wake that fired between two passes of this
-                            // loop found no waiter. Work the runner can take
-                            // now ends the park; parked work does not.
-                            if self.has_deliverable_work() {
-                                break;
-                            }
                         }
                     }
                 }
             }
         }
-    }
-
-    /// Whether the next pass of `run` would start a turn or stop the runner.
-    fn has_deliverable_work(&self) -> bool {
-        let core = self.core.lock().unwrap();
-        core.shutdown_requested
-            || ((!core.steering.is_empty() || !core.follow_up.is_empty())
-                && !core.queued_input_parked(&self.input_pauses))
     }
 
     /// Whether a persistent shell assigned to this session still runs. Its

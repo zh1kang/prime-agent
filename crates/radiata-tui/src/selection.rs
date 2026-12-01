@@ -654,9 +654,10 @@ mod tests {
         let row = (1..frame.len())
             .find(|row| rendered_row(&frame, *row).contains("select this line"))
             .expect("the user row rendered");
-        let col = rendered_row(&frame, row)
-            .find("select this line")
-            .expect("text present");
+        // A column, not a byte offset: the row's prefix glyph is wider in bytes.
+        let line = rendered_row(&frame, row);
+        let col =
+            crate::width::str_width(&line[..line.find("select this line").expect("text present")]);
         assert!(v.begin_selection(row, col));
         v.extend_active_selection(row, col + 7);
         assert!(v.has_selection());

@@ -702,6 +702,22 @@ fn freeze(pid: u32) {
 }
 
 /// Whether every `/proc/<pid>/task/<tid>/stat` reads `T` (stopped).
+/// Without per-thread `/proc` rows, the process state from `ps` answers: a
+/// stopped process reports `T`.
+#[cfg(not(target_os = "linux"))]
+fn all_threads_stopped(pid: u32) -> bool {
+    let Ok(output) = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .starts_with('T')
+}
+
+#[cfg(target_os = "linux")]
 fn all_threads_stopped(pid: u32) -> bool {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return false;

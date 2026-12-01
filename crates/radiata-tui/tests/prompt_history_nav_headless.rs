@@ -122,10 +122,16 @@ fn submit(prompt: &str) -> Vec<HeadlessStep> {
         HeadlessStep::Type(prompt.to_string()),
         HeadlessStep::Key(enter()),
         HeadlessStep::WaitGone {
-            needle: prompt.to_string(),
+            needle: in_editor(prompt),
             timeout_ms: 3000,
         },
     ]
+}
+
+/// The prompt box's row for `text`. A sent prompt stays in the transcript as
+/// its echo, so a bare needle cannot tell the box from the chat.
+fn in_editor(text: &str) -> String {
+    format!(">  {text}")
 }
 
 fn enter() -> KeyEvent {
@@ -169,20 +175,20 @@ fn up_walks_backward_down_forward_and_the_draft_returns() {
     steps.extend(submit("first prompt"));
     steps.extend(submit("second prompt"));
     steps.push(HeadlessStep::Key(up()));
-    steps.push(wait_render("second prompt"));
+    steps.push(wait_render(&in_editor("second prompt")));
     steps.push(HeadlessStep::Key(up()));
-    steps.push(wait_gone("second prompt"));
-    steps.push(wait_render("first prompt"));
+    steps.push(wait_gone(&in_editor("second prompt")));
+    steps.push(wait_render(&in_editor("first prompt")));
     steps.push(HeadlessStep::Key(down()));
-    steps.push(wait_gone("first prompt"));
-    steps.push(wait_render("second prompt"));
+    steps.push(wait_gone(&in_editor("first prompt")));
+    steps.push(wait_render(&in_editor("second prompt")));
     steps.push(HeadlessStep::Key(down()));
-    steps.push(wait_gone("second prompt"));
+    steps.push(wait_gone(&in_editor("second prompt")));
     let frames = run_plan(steps);
     assert_no_barrier_timeouts(&frames);
     let last = frames.last().expect("the plan rendered frames");
     assert!(
-        !last.contains("first prompt") && !last.contains("second prompt"),
+        !last.contains(&in_editor("first prompt")) && !last.contains(&in_editor("second prompt")),
         "the final Down returned to the empty draft, not a recalled prompt: {last:?}"
     );
 }
@@ -200,23 +206,23 @@ fn the_drafts_down_enters_the_dock_and_up_returns_before_the_recall() {
     steps.extend(submit("first prompt"));
     steps.extend(submit("second prompt"));
     steps.push(HeadlessStep::Key(up()));
-    steps.push(wait_render("second prompt"));
+    steps.push(wait_render(&in_editor("second prompt")));
     // The overshoot: Down back to the draft, then the draft's own Down —
     // the press that enters the dock.
     steps.push(HeadlessStep::Key(down()));
-    steps.push(wait_gone("second prompt"));
+    steps.push(wait_gone(&in_editor("second prompt")));
     steps.push(HeadlessStep::Key(down()));
     // The first Up only leaves the dock, so the second Up recalls the
     // NEWEST prompt (two recalls would have walked on to the older one).
     steps.push(HeadlessStep::Key(up()));
     steps.push(HeadlessStep::Key(up()));
-    steps.push(wait_render("second prompt"));
+    steps.push(wait_render(&in_editor("second prompt")));
     steps.push(HeadlessStep::WaitMs(100));
     let frames = run_plan(steps);
     assert_no_barrier_timeouts(&frames);
     let last = frames.last().expect("the plan rendered frames");
     assert!(
-        last.contains("second prompt") && !last.contains("first prompt"),
+        last.contains(&in_editor("second prompt")) && !last.contains(&in_editor("first prompt")),
         "the first Up left the dock and the second recalled the newest prompt: {last:?}"
     );
 }
@@ -240,12 +246,12 @@ fn alt_a_arrows_and_enter_still_open_the_dock_group_view_and_recall_survives_it(
     // ruling): the cancel Escape returns the editor, and only then the Up recalls the prompt.
     steps.push(HeadlessStep::Key(escape()));
     steps.push(HeadlessStep::Key(up()));
-    steps.push(wait_render("first prompt"));
+    steps.push(wait_render(&in_editor("first prompt")));
     let frames = run_plan(steps);
     assert_no_barrier_timeouts(&frames);
     let last = frames.last().expect("the plan rendered frames");
     assert!(
-        last.contains("first prompt"),
+        last.contains(&in_editor("first prompt")),
         "the recall works right after the dock round trip: {last:?}"
     );
 }

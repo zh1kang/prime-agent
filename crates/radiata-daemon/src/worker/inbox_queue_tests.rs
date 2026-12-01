@@ -1148,6 +1148,9 @@ async fn a_withdrawal_of_the_last_message_of_its_batch_drops_the_batches_row() {
 /// store's waiting set (both pins go red).
 #[tokio::test]
 async fn a_withdrawal_from_a_replaced_store_leaves_the_successors_rows_alone() {
+    // The engine resolves its default model from this machine: with a CLI provider
+    // installed that model is CLI-backed, and a CLI-backed session exposes no inbox.
+    crate::test_support::hermetic_env();
     let (worker, retired, arrivals, notify) = routing_state();
     worker.dispatch("clear_queue", &json!({})).await;
     // The retired store still holds the collected bash-done: the sink
@@ -1652,6 +1655,9 @@ async fn a_reminder_row_moved_to_follow_up_still_coalesces() {
 /// the loop keeps polling settings — a later flip re-arms it.
 #[tokio::test(start_paused = true)]
 async fn the_disabled_interval_reminder_never_admits_but_keeps_polling() {
+    // The engine resolves its default model from this machine: with a CLI provider
+    // installed that model is CLI-backed, and a CLI-backed session exposes no inbox.
+    crate::test_support::hermetic_env();
     let (worker, inbox, _arrivals, notify) = routing_state();
     let dir = tempfile::tempdir().unwrap();
     let agent_dir = dir.path().join("agent");
@@ -1711,6 +1717,9 @@ async fn the_disabled_interval_reminder_never_admits_but_keeps_polling() {
 /// and re-enabling arms the next cycle.
 #[tokio::test(start_paused = true)]
 async fn the_disabled_inbox_never_admits_a_reminder() {
+    // The engine resolves its default model from this machine: with a CLI provider
+    // installed that model is CLI-backed, and a CLI-backed session exposes no inbox.
+    crate::test_support::hermetic_env();
     let (worker, inbox, _arrivals, notify) = routing_state();
     let dir = tempfile::tempdir().unwrap();
     let agent_dir = dir.path().join("agent");
@@ -1772,6 +1781,9 @@ async fn the_disabled_inbox_never_admits_a_reminder() {
 /// same worker must re-arm it.
 #[tokio::test(start_paused = true)]
 async fn a_closed_session_keeps_the_reminder_polling_for_the_next_session() {
+    // The engine resolves its default model from this machine: with a CLI provider
+    // installed that model is CLI-backed, and a CLI-backed session exposes no inbox.
+    crate::test_support::hermetic_env();
     let (worker, inbox, _arrivals, notify) = routing_state();
     let dir = tempfile::tempdir().unwrap();
     let agent_dir = dir.path().join("agent");
@@ -1837,6 +1849,9 @@ async fn a_closed_session_keeps_the_reminder_polling_for_the_next_session() {
 /// re-reads the interval after its wait, not only at the sample.
 #[tokio::test(start_paused = true)]
 async fn an_interval_flip_to_zero_during_the_wait_never_admits() {
+    // The engine resolves its default model from this machine: with a CLI provider
+    // installed that model is CLI-backed, and a CLI-backed session exposes no inbox.
+    crate::test_support::hermetic_env();
     let (worker, inbox, _arrivals, notify) = routing_state();
     let dir = tempfile::tempdir().unwrap();
     let agent_dir = dir.path().join("agent");
@@ -1897,6 +1912,9 @@ async fn an_interval_flip_to_zero_during_the_wait_never_admits() {
 /// reads or take appends across the swap.
 #[tokio::test]
 async fn a_retired_session_leaves_no_inbox_for_the_rebuild() {
+    // The engine resolves its default model from this machine: with a CLI provider
+    // installed that model is CLI-backed, and a CLI-backed session exposes no inbox.
+    crate::test_support::hermetic_env();
     let (worker, inbox, _arrivals, _notify) = routing_state();
     let dir = tempfile::tempdir().unwrap();
     let engine = std::sync::Arc::new(

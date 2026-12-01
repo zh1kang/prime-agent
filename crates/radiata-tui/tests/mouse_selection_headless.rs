@@ -138,7 +138,8 @@ fn locate<'a>(frames: &'a [String], needle: &str) -> Option<(usize, usize, usize
         .filter_map(|(index, frame)| {
             let rows: Vec<&str> = frame.split('\n').collect();
             let row = rows.iter().position(|r| r.contains(needle))?;
-            let col = rows[row].find(needle)?;
+            // A screen column, not a byte offset: a row's prefix glyph is wider in bytes.
+            let col = radiata_tui::width::str_width(&rows[row][..rows[row].find(needle)?]);
             Some((index, row, col, frame.as_str()))
         })
         .next_back()

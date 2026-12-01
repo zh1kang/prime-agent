@@ -30,10 +30,16 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
         Some("protocol-7-schema-30-8e4b17c2a9f5".to_string())
     );
     assert!(hello["supervisorOwnerToken"].is_string());
+    // The start identity comes from `/proc` on Linux and from `ps` elsewhere.
+    let start_id_source = if cfg!(target_os = "linux") {
+        "proc:"
+    } else {
+        "ps:"
+    };
     assert!(hello["supervisorProcessStartId"]
         .as_str()
         .unwrap_or_default()
-        .starts_with("proc:"));
+        .starts_with(start_id_source));
     assert_eq!(
         hello["serverCapabilities"],
         serde_json::json!([

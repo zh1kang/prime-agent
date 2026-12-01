@@ -114,11 +114,16 @@ pub(crate) fn delete_session_file_after_file_removed(
     path: &Path,
     after_file_removed: &dyn Fn(&Path),
 ) -> Value {
-    let trash = StdCommand::new("trash").arg("--").arg(path).output();
-    let removed_by_trash = match trash {
-        Ok(output) => output.status.success() || !path.exists(),
-        Err(_) => false,
-    };
+    // A `trash` that reports failure may still have moved the file (the macOS
+    // one rejects the `--` separator and exits non-zero), so the file's absence
+    // afterwards counts. A file that was already absent was not removed: the
+    // unlink below answers that failure.
+    let present = |path: &Path| path.symlink_metadata().is_ok();
+    let removed_by_trash = present(path)
+        && match StdCommand::new("trash").arg("--").arg(path).output() {
+            Ok(output) => output.status.success() || !present(path),
+            Err(_) => false,
+        };
     if removed_by_trash {
         after_file_removed(path);
         remove_session_artifacts(path);
