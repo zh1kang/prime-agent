@@ -72,7 +72,6 @@ from rlm.factory import (
     ANSWER_CAPTURE_CAP,
     BACKOFF_MAX_ATTEMPTS,
     EVENT_WINDOW,
-    MACHINE_FILE_NAME,
     MACHINE_SPEC_FENCE,
     NODE_OUTPUTS_CAP,
     POLL_TIMEOUT_MS,
@@ -81,38 +80,49 @@ from rlm.factory import (
     SUBAGENT_NAME_MAX_LENGTH,
     FactoryExecutor,
     MachineFile,
-    MachineResolutionError,
     _child_name,
     _detect_provider_auth_or_quota_error,
     _guard_passes,
     _parse_json_output,
-    _resolve_machine_dir,
-    _scan_machine_library,
     _spawn_label,
+    _compile_dag,
     canonicalize_factory_spec,
-    cli_dispatch,
-    compile_factory_dag,
     export_factory_spec,
-    export_library_machine,
     export_machine,
-    import_machine,
-    library_graph,
-    list_machines,
-    machine_description_errors,
-    machine_name_errors,
-    parse_machine_file,
     render_machine_file,
-    repo_machines_dir,
-    resolve_machine,
-    spec_to_mermaid,
     topological_order,
-    user_machines_dir,
-    validate_factory_machine,
-    validate_factory_spec,
 )
 from rlm.harness import HarnessState
 
 factory_module = importlib.import_module("rlm.factory")
+
+
+class FactoryValidatorStub:
+    """The host's ``factory.validate`` on the synchronous path (harness
+    writes, exports). The rules themselves are tested in Rust (radiata-factory);
+    this accepts every spec unless a test sets ``errors``."""
+
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        if request_type != "factory.validate":
+            raise AssertionError(f"unexpected synchronous host request {request_type!r}")
+        self.calls.append(payload or {})
+        return {"errors": list(self.errors), "max_transitions": 10_000}
+
+
+FACTORY_VALIDATOR = FactoryValidatorStub()
+_VALIDATOR_PATCH = patch.object(rlm_module, "host_request_sync", FACTORY_VALIDATOR)
+
+
+def setUpModule() -> None:
+    _VALIDATOR_PATCH.start()
+
+
+def tearDownModule() -> None:
+    _VALIDATOR_PATCH.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -206,620 +216,6 @@ def valid_dag() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-class ValidateFactorySpecTest(unittest.TestCase):
-    def test_valid_spec_has_no_errors(self) -> None:
-        self.assertEqual(validate_factory_spec(valid_dag()), [])
-
-    def test_dag_must_be_an_object(self) -> None:
-        for bad in (None, [], "nodes", 42):
-            errors = validate_factory_spec(bad)
-            self.assertEqual(len(errors), 1)
-            self.assertIn("factory dag must be a JSON object", errors[0])
-
-    def test_nodes_required_and_must_be_a_list(self) -> None:
-        self.assertEqual(
-            validate_factory_spec({"nodes": "nope"}),
-            ["factory dag requires a nodes list"],
-        )
-        self.assertEqual(
-            validate_factory_spec({"run": "bad", "nodes": "nope"}),
-            ["run must be an object", "factory dag requires a nodes list"],
-        )
-
-    def test_node_cap(self) -> None:
-        at_cap = {"nodes": [node(f"n{i}") for i in range(1024)]}
-        self.assertEqual(validate_factory_spec(at_cap), [])
-        over_cap = {"nodes": [node(f"n{i}") for i in range(1025)]}
-        errors = validate_factory_spec(over_cap)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("between 1 and 1024 nodes", errors[0])
-
-    def test_node_ids(self) -> None:
-        for good in ("a", "node-1", "1st-node", "a" * 64):
-            self.assertEqual(validate_factory_spec({"nodes": [node(good)]}), [], good)
-        for bad in ("-abc", "ABC", "a_b", "a.b", "a" * 65):
-            errors = validate_factory_spec({"nodes": [{"id": bad, "subagent": "w"}]})
-            self.assertEqual(len(errors), 1, bad)
-            self.assertIn("id must match", errors[0])
-        for bad in ("", None, 5):
-            errors = validate_factory_spec({"nodes": [{"id": bad, "subagent": "w"}]})
-            self.assertEqual(errors, ["nodes[0] requires a non-empty id"], repr(bad))
-
-    def test_duplicate_node_ids(self) -> None:
-        errors = validate_factory_spec({"nodes": [node("dup"), node("dup")]})
-        self.assertEqual(len(errors), 1)
-        self.assertIn("duplicates node id 'dup'", errors[0])
-
-    def test_subagent_forms(self) -> None:
-        by_ref = {"nodes": [node("a", subagent="reviewer")]}
-        self.assertEqual(validate_factory_spec(by_ref), [])
-        inline = {"nodes": [node("a", subagent={"prompt": "Do work."})]}
-        self.assertEqual(validate_factory_spec(inline), [])
-        inline_full = {
-            "nodes": [
-                node("a", subagent={"prompt": "Do work.", "name": "w", "model": "m", "thinking": "high"})
-            ]
-        }
-        self.assertEqual(validate_factory_spec(inline_full), [])
-
-        missing = {"nodes": [{"id": "a"}]}
-        errors = validate_factory_spec(missing)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("requires a subagent", errors[0])
-
-        empty_ref = {"nodes": [node("a", subagent="")]}
-        errors = validate_factory_spec(empty_ref)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("requires a subagent", errors[0])
-
-        empty_prompt = {"nodes": [node("a", subagent={"prompt": ""})]}
-        errors = validate_factory_spec(empty_prompt)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("requires a non-empty prompt", errors[0])
-
-        bad_name = {"nodes": [node("a", subagent={"prompt": "p", "model": 5})]}
-        errors = validate_factory_spec(bad_name)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("model must be a non-empty string", errors[0])
-
-        bad_thinking = {"nodes": [node("a", subagent={"prompt": "p", "thinking": ""})]}
-        errors = validate_factory_spec(bad_thinking)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("thinking must be a non-empty string", errors[0])
-
-        # Whitespace-only values are rejected at write time: runtime
-        # resolution strips them (_resolve_subagents /
-        # _validate_spawn_settings), so a whitespace-only field is a
-        # persistable factory that can never spawn.
-        whitespace_prompt = {"nodes": [node("a", subagent={"prompt": "  \t "})]}
-        errors = validate_factory_spec(whitespace_prompt)
-        self.assertEqual(errors, ["node a inline subagent requires a non-empty prompt"])
-        for key in ("name", "model", "thinking"):
-            whitespace_field = {"nodes": [node("a", subagent={"prompt": "p", key: "  \t "})]}
-            errors = validate_factory_spec(whitespace_field)
-            self.assertEqual(
-                errors, [f"node a inline subagent {key} must be a non-empty string when provided"], key
-            )
-
-        # The dag form compiles to machine form first, so the name rules
-        # (length, cross-state uniqueness) apply to nodes too.
-        dag_duplicate = {
-            "nodes": [
-                node("a", subagent={"prompt": "p", "name": "w"}),
-                node("b", subagent={"prompt": "p", "name": "w"}, depends_on=["a"]),
-            ]
-        }
-        errors = validate_factory_spec(dag_duplicate)
-        self.assertEqual(errors, ["state b subagent name 'w' is already configured by state 'a'"])
-
-    def test_lifecycle(self) -> None:
-        for good in ("task", "resident"):
-            self.assertEqual(validate_factory_spec({"nodes": [node("a", lifecycle=good)]}), [])
-        errors = validate_factory_spec({"nodes": [node("a", lifecycle="daemon")]})
-        self.assertEqual(len(errors), 1)
-        self.assertIn("lifecycle must be 'task' or 'resident'", errors[0])
-
-    def test_run_budget_and_node_budget(self) -> None:
-        ok = {
-            "run": {"budget_ms": 1000},
-            "nodes": [node("a", budget_ms=1000)],
-        }
-        self.assertEqual(validate_factory_spec(ok), [])
-
-        over = {
-            "run": {"budget_ms": 1000},
-            "nodes": [node("a", budget_ms=1001)],
-        }
-        errors = validate_factory_spec(over)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("exceeds the run budget_ms", errors[0])
-
-        for bad in (0, -5, 1.5, "10", True):
-            errors = validate_factory_spec({"run": {"budget_ms": bad}, "nodes": [node("a")]})
-            self.assertEqual(errors, ["run budget_ms must be a positive integer"], bad)
-            errors = validate_factory_spec({"nodes": [node("a", budget_ms=bad)]})
-            self.assertEqual(errors, ["node a budget_ms must be a positive integer"], bad)
-
-        # No run budget set: any positive node budget is fine.
-        self.assertEqual(validate_factory_spec({"nodes": [node("a", budget_ms=999_999)]}), [])
-
-    def test_run_budget_invalid(self) -> None:
-        errors = validate_factory_spec({"run": "bad", "nodes": [node("a")]})
-        self.assertEqual(errors, ["run must be an object"])
-
-    def test_run_failure_policy(self) -> None:
-        for good in ("fail_fast", "continue", "escalate"):
-            self.assertEqual(validate_factory_spec({"run": {"failure_policy": good}, "nodes": [node("a")]}), [])
-        errors = validate_factory_spec({"run": {"failure_policy": "stop"}, "nodes": [node("a")]})
-        self.assertEqual(len(errors), 1)
-        self.assertIn("run failure_policy must be one of", errors[0])
-
-    def test_run_max_parallel(self) -> None:
-        for good in (1, 8, 64):
-            self.assertEqual(validate_factory_spec({"run": {"max_parallel": good}, "nodes": [node("a")]}), [])
-        for bad in (0, 65, -1, 1.5, "8", True):
-            errors = validate_factory_spec({"run": {"max_parallel": bad}, "nodes": [node("a")]})
-            self.assertEqual(errors, ["run max_parallel must be an integer between 1 and 64"], bad)
-
-    def test_run_max_transitions(self) -> None:
-        for good in (1, 40, 10_000):
-            self.assertEqual(validate_factory_spec({"run": {"max_transitions": good}, "nodes": [node("a")]}), [])
-        for bad in (0, -1, 10_001, 1.5, "5", True):
-            errors = validate_factory_spec({"run": {"max_transitions": bad}, "nodes": [node("a")]})
-            self.assertEqual(errors, ["run max_transitions must be a positive integer no greater than 10000"], bad)
-
-    def test_run_max_children(self) -> None:
-        # The run-wide child budget: total admissions over the run's life.
-        for good in (1, 40, 1_000_000):
-            self.assertEqual(validate_factory_spec({"run": {"max_children": good}, "nodes": [node("a")]}), [])
-        for bad in (0, -1, 1_000_001, 1.5, "5", True):
-            errors = validate_factory_spec({"run": {"max_children": bad}, "nodes": [node("a")]})
-            self.assertEqual(errors, ["run max_children must be a positive integer no greater than 1000000"], bad)
-
-    def test_node_failure_policy(self) -> None:
-        for good in ("fail_fast", "continue", "escalate"):
-            self.assertEqual(validate_factory_spec({"nodes": [node("a", failure_policy=good)]}), [])
-        errors = validate_factory_spec({"nodes": [node("a", failure_policy="retry")]})
-        self.assertEqual(len(errors), 1)
-        self.assertIn("node a failure_policy must be one of", errors[0])
-
-    def test_retries(self) -> None:
-        for good in (0, 5, 10):
-            self.assertEqual(validate_factory_spec({"nodes": [node("a", retries=good)]}), [])
-        for bad in (-1, 11, 1.5, "2", True):
-            errors = validate_factory_spec({"nodes": [node("a", retries=bad)]})
-            self.assertEqual(errors, ["node a retries must be an integer between 0 and 10"], bad)
-
-    def test_depends_on(self) -> None:
-        ok = {"nodes": [node("a"), node("b", depends_on=["a"])]}
-        self.assertEqual(validate_factory_spec(ok), [])
-
-        self_dep = {"nodes": [node("a", depends_on=["a"])]}
-        errors = validate_factory_spec(self_dep)
-        self.assertEqual(errors, ["node a cannot depend on itself"])
-
-        unknown = {"nodes": [node("a", depends_on=["ghost"])]}
-        errors = validate_factory_spec(unknown)
-        self.assertEqual(errors, ["node a depends on unknown node 'ghost'"])
-
-        not_list = {"nodes": [node("a", depends_on="b")]}
-        errors = validate_factory_spec(not_list)
-        self.assertEqual(errors, ["node a depends_on must be a list of node ids"])
-
-        bad_entry = {"nodes": [node("a", depends_on=[5])]}
-        errors = validate_factory_spec(bad_entry)
-        self.assertEqual(errors, ["node a depends_on entries must be non-empty node id strings"])
-
-    def test_self_input_edge_is_rejected_like_a_self_dependency(self) -> None:
-        # Review finding: a node reading its own output would compile to a
-        # never-reachable self-loop state, so the self-dependency rule covers
-        # the EFFECTIVE edge set (depends_on union inputs[].from), not only
-        # depends_on.
-        self_output = {
-            "nodes": [
-                node("a", outputs=[{"name": "o", "type": "text"}]),
-                node("b", inputs=[{"name": "i", "type": "text", "from": "b.o"}]),
-            ]
-        }
-        errors = validate_factory_spec(self_output)
-        self.assertIn("node b cannot depend on itself", errors)
-        machine, compile_errors = compile_factory_dag(self_output)
-        self.assertIsNone(machine)
-        self.assertIn("node b cannot depend on itself", compile_errors)
-
-        # A cross-node input edge is of course fine.
-        ok = {
-            "nodes": [
-                node("a", outputs=[{"name": "o", "type": "text"}]),
-                node("b", inputs=[{"name": "i", "type": "text", "from": "a.o"}]),
-            ]
-        }
-        self.assertEqual(validate_factory_spec(ok), [])
-
-    def test_explicit_null_typed_fields_are_rejected_not_defaulted(self) -> None:
-        # Review finding: explicit JSON null on a typed field used to survive
-        # canonicalization as None and reach the executor without a usable
-        # limit. Presence-based checks reject null with the field's own
-        # message instead of treating it as an omitted default.
-        self.assertEqual(
-            validate_factory_spec({"run": {"max_parallel": None}, "nodes": [node("a")]}),
-            ["run max_parallel must be an integer between 1 and 64"],
-        )
-        self.assertEqual(
-            validate_factory_spec({"run": {"max_transitions": None}, "nodes": [node("a")]}),
-            ["run max_transitions must be a positive integer no greater than 10000"],
-        )
-        self.assertEqual(
-            validate_factory_spec({"run": {"max_children": None}, "nodes": [node("a")]}),
-            ["run max_children must be a positive integer no greater than 1000000"],
-        )
-        self.assertEqual(
-            validate_factory_spec({"run": {"budget_ms": None}, "nodes": [node("a")]}),
-            ["run budget_ms must be a positive integer"],
-        )
-        self.assertEqual(
-            validate_factory_spec({"run": {"failure_policy": None}, "nodes": [node("a")]}),
-            ["run failure_policy must be one of ['fail_fast', 'continue', 'escalate'], got None"],
-        )
-        self.assertEqual(
-            validate_factory_spec({"nodes": [node("a", retries=None)]}),
-            ["node a retries must be an integer between 0 and 10"],
-        )
-        self.assertEqual(
-            validate_factory_spec({"nodes": [node("a", budget_ms=None)]}),
-            ["node a budget_ms must be a positive integer"],
-        )
-        self.assertEqual(
-            validate_factory_spec({"nodes": [node("a", failure_policy=None)]}),
-            ["node a failure_policy must be one of ['fail_fast', 'continue', 'escalate'], got None"],
-        )
-        self.assertEqual(
-            validate_factory_spec({"nodes": [node("a", lifecycle=None)]}),
-            ["node a lifecycle must be 'task' or 'resident', got None"],
-        )
-        machine_nulls = {
-            "states": [
-                {
-                    "id": "a",
-                    "entry": True,
-                    "subagent": "w",
-                    "max_entries": None,
-                    "retries": None,
-                }
-            ],
-            "transitions": [],
-        }
-        self.assertEqual(
-            validate_factory_machine(machine_nulls),
-            [
-                "state a retries must be an integer between 0 and 10",
-                "state a max_entries must be an integer >= 1",
-            ],
-        )
-        self.assertEqual(
-            validate_factory_machine({"states": [{"id": "a", "entry": None, "subagent": "w"}], "transitions": []}),
-            [
-                "state a entry must be a boolean",
-                "factory machine requires at least one entry state",
-            ],
-        )
-
-    def test_data_edges(self) -> None:
-        ok = {
-            "nodes": [
-                node("a", outputs=[{"name": "out", "type": "text"}]),
-                node("b", inputs=[{"name": "in", "type": "text", "from": "a.out"}]),
-            ]
-        }
-        self.assertEqual(validate_factory_spec(ok), [])
-
-        # A data edge implies ordering even without depends_on.
-        no_declared_dep = {
-            "nodes": [
-                node("a", outputs=[{"name": "out", "type": "json"}]),
-                node("b", inputs=[{"name": "in", "type": "json", "from": "a.out"}]),
-            ]
-        }
-        self.assertEqual(validate_factory_spec(no_declared_dep), [])
-
-        unknown_source = {
-            "nodes": [node("b", inputs=[{"name": "in", "type": "text", "from": "ghost.out"}])]
-        }
-        errors = validate_factory_spec(unknown_source)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("references unknown node 'ghost'", errors[0])
-
-        undeclared_output = {
-            "nodes": [
-                node("a"),
-                node("b", inputs=[{"name": "in", "type": "text", "from": "a.missing"}]),
-            ]
-        }
-        errors = validate_factory_spec(undeclared_output)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("does not declare", errors[0])
-
-        type_mismatch = {
-            "nodes": [
-                node("a", outputs=[{"name": "out", "type": "text"}]),
-                node("b", inputs=[{"name": "in", "type": "json", "from": "a.out"}]),
-            ]
-        }
-        errors = validate_factory_spec(type_mismatch)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("cannot read from output", errors[0])
-        self.assertIn("of type 'text'", errors[0])
-
-        malformed_from = {
-            "nodes": [
-                node("a", outputs=[{"name": "out", "type": "text"}]),
-                node("b", inputs=[{"name": "in", "type": "text", "from": "no-dot"}]),
-            ]
-        }
-        errors = validate_factory_spec(malformed_from)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("requires a 'from' reference", errors[0])
-
-    def test_input_output_ports(self) -> None:
-        ok = {
-            "nodes": [
-                node(
-                    "a",
-                    outputs=[{"name": "o1", "type": "text"}, {"name": "o2", "type": "json"}],
-                )
-            ]
-        }
-        self.assertEqual(validate_factory_spec(ok), [])
-
-        bad_output_type = {"nodes": [node("a", outputs=[{"name": "o", "type": "yaml"}])]}
-        errors = validate_factory_spec(bad_output_type)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("output 'o' type must be 'text' or 'json'", errors[0])
-
-        dup_output = {
-            "nodes": [node("a", outputs=[{"name": "o", "type": "text"}, {"name": "o", "type": "json"}])]
-        }
-        errors = validate_factory_spec(dup_output)
-        self.assertEqual(errors, ["node a declares duplicate output name 'o'"])
-
-        bad_input_type = {
-            "nodes": [
-                node("b", outputs=[{"name": "o", "type": "text"}]),
-                node("a", inputs=[{"name": "i", "type": "yaml", "from": "b.o"}]),
-            ]
-        }
-        errors = validate_factory_spec(bad_input_type)
-        self.assertEqual(errors, ["node a input 'i' type must be 'text' or 'json'"])
-
-        dup_input = {
-            "nodes": [
-                node(
-                    "a",
-                    inputs=[
-                        {"name": "i", "type": "text", "from": "b.o1"},
-                        {"name": "i", "type": "text", "from": "b.o2"},
-                    ],
-                ),
-                node("b", outputs=[{"name": "o1", "type": "text"}, {"name": "o2", "type": "text"}]),
-            ]
-        }
-        errors = validate_factory_spec(dup_input)
-        self.assertEqual(errors, ["node a declares duplicate input name 'i'"])
-
-        missing_name = {"nodes": [node("a", outputs=[{"type": "text"}])]}
-        errors = validate_factory_spec(missing_name)
-        self.assertEqual(errors, ["node a outputs[0] requires a non-empty name"])
-
-        not_a_list = {"nodes": [node("a", outputs="nope")]}
-        errors = validate_factory_spec(not_a_list)
-        self.assertEqual(errors, ["node a outputs must be a list"])
-        not_a_list = {"nodes": [node("a", inputs="nope")]}
-        errors = validate_factory_spec(not_a_list)
-        self.assertEqual(errors, ["node a inputs must be a list"])
-
-    def test_resident_rules(self) -> None:
-        resident_ok = {"nodes": [node("watcher", lifecycle="resident")]}
-        self.assertEqual(validate_factory_spec(resident_ok), [])
-
-        depended_on = {
-            "nodes": [node("watcher", lifecycle="resident"), node("task", depends_on=["watcher"])]
-        }
-        errors = validate_factory_spec(depended_on)
-        self.assertEqual(errors, ["node task cannot depend on resident node 'watcher'"])
-
-        read_from = {
-            "nodes": [
-                node("watcher", lifecycle="resident"),
-                node("task", inputs=[{"name": "i", "type": "text", "from": "watcher.o"}]),
-            ]
-        }
-        errors = validate_factory_spec(read_from)
-        self.assertEqual(errors, ["node task input 'i' cannot read from resident node 'watcher'"])
-
-        declares_outputs = {"nodes": [node("watcher", lifecycle="resident", outputs=[{"name": "o", "type": "text"}])]}
-        errors = validate_factory_spec(declares_outputs)
-        self.assertEqual(errors, ["resident node watcher cannot declare outputs"])
-
-        uses_foreach = {
-            "nodes": [
-                node("src", outputs=[{"name": "items", "type": "json"}]),
-                node(
-                    "watcher",
-                    lifecycle="resident",
-                    inputs=[{"name": "items", "type": "json", "from": "src.items"}],
-                    foreach={"over": "items", "max": 4},
-                ),
-            ]
-        }
-        errors = validate_factory_spec(uses_foreach)
-        self.assertEqual(errors, ["resident node watcher cannot use foreach"])
-
-        declares_retries = {"nodes": [node("watcher", lifecycle="resident", retries=2)]}
-        errors = validate_factory_spec(declares_retries)
-        self.assertEqual(errors, ["resident node watcher cannot declare retries"])
-
-        # Retries 0 is the canonical default, so nothing is declared.
-        zero_retries = {"nodes": [node("watcher", lifecycle="resident", retries=0)]}
-        self.assertEqual(validate_factory_spec(zero_retries), [])
-
-        # Empty outputs list on a resident node is fine: nothing is declared.
-        empty_outputs = {"nodes": [node("watcher", lifecycle="resident", outputs=[])]}
-        self.assertEqual(validate_factory_spec(empty_outputs), [])
-
-    def test_foreach(self) -> None:
-        ok = {
-            "nodes": [
-                node("a", outputs=[{"name": "items", "type": "json"}]),
-                node(
-                    "b",
-                    inputs=[{"name": "items", "type": "json", "from": "a.items"}],
-                    foreach={"over": "items", "max": 16},
-                ),
-            ]
-        }
-        self.assertEqual(validate_factory_spec(ok), [])
-
-        for good_max in (1, 256):
-            ok_max = {
-                "nodes": [
-                    node("a", outputs=[{"name": "items", "type": "json"}]),
-                    node(
-                        "b",
-                        inputs=[{"name": "items", "type": "json", "from": "a.items"}],
-                        foreach={"over": "items", "max": good_max},
-                    ),
-                ]
-            }
-            self.assertEqual(validate_factory_spec(ok_max), [])
-
-        for bad_max in (0, 257, -1, 1.5, "8", True):
-            bad = {
-                "nodes": [
-                    node("a", outputs=[{"name": "items", "type": "json"}]),
-                    node(
-                        "b",
-                        inputs=[{"name": "items", "type": "json", "from": "a.items"}],
-                        foreach={"over": "items", "max": bad_max},
-                    ),
-                ]
-            }
-            errors = validate_factory_spec(bad)
-            self.assertEqual(errors, ["node b foreach.max must be an integer between 1 and 256"], bad_max)
-
-        wrong_port = {
-            "nodes": [
-                node("a", outputs=[{"name": "items", "type": "json"}]),
-                node(
-                    "b",
-                    inputs=[{"name": "items", "type": "json", "from": "a.items"}],
-                    foreach={"over": "not-an-input", "max": 4},
-                ),
-            ]
-        }
-        errors = validate_factory_spec(wrong_port)
-        self.assertEqual(
-            errors, ["node b foreach.over must name one of this node's inputs, got 'not-an-input'"]
-        )
-
-        text_port = {
-            "nodes": [
-                node("a", outputs=[{"name": "draft", "type": "text"}]),
-                node(
-                    "b",
-                    inputs=[{"name": "draft", "type": "text", "from": "a.draft"}],
-                    foreach={"over": "draft", "max": 4},
-                ),
-            ]
-        }
-        errors = validate_factory_spec(text_port)
-        self.assertEqual(errors, ["node b foreach.over input 'draft' must have type 'json'"])
-
-        not_object = {"nodes": [node("a", foreach=["bad"])]}
-        errors = validate_factory_spec(not_object)
-        self.assertEqual(errors, ["node a foreach must be an object"])
-
-    def test_cycles_are_legal_when_an_entry_state_exists(self) -> None:
-        # A cycle that does not cover the whole dag compiles to a machine with
-        # an entry state; cycles are legal in machine form, so this validates.
-        cycle_with_entry = {
-            "nodes": [
-                node("a"),
-                node("b", depends_on=["c"]),
-                node("c", depends_on=["b"]),
-            ]
-        }
-        self.assertEqual(validate_factory_spec(cycle_with_entry), [])
-
-        data_cycle_with_entry = {
-            "nodes": [
-                node("a"),
-                node("b", depends_on=["a"], outputs=[{"name": "o", "type": "json"}]),
-                node("c", inputs=[{"name": "i", "type": "json", "from": "b.o"}]),
-            ]
-        }
-        self.assertEqual(validate_factory_spec(data_cycle_with_entry), [])
-
-    def test_fully_cyclic_dag_compiles_to_a_machine_without_entry_states(self) -> None:
-        depends_cycle = {
-            "nodes": [
-                node("a", depends_on=["b"]),
-                node("b", depends_on=["a"]),
-            ]
-        }
-        self.assertEqual(
-            validate_factory_spec(depends_cycle),
-            ["factory machine requires at least one entry state"],
-        )
-
-        data_cycle = {
-            "nodes": [
-                node("a", outputs=[{"name": "o", "type": "json"}], inputs=[
-                    {"name": "i", "type": "json", "from": "b.o"}
-                ]),
-                node("b", outputs=[{"name": "o", "type": "json"}], inputs=[
-                    {"name": "i", "type": "json", "from": "a.o"}
-                ]),
-            ]
-        }
-        self.assertEqual(
-            validate_factory_spec(data_cycle),
-            ["factory machine requires at least one entry state"],
-        )
-
-        three_cycle = {
-            "nodes": [
-                node("a", depends_on=["c"]),
-                node("b", depends_on=["a"]),
-                node("c", depends_on=["b"]),
-            ]
-        }
-        self.assertEqual(
-            validate_factory_spec(three_cycle),
-            ["factory machine requires at least one entry state"],
-        )
-
-    def test_collects_multiple_errors(self) -> None:
-        dag = {
-            "run": {"max_parallel": 99, "failure_policy": "nope"},
-            "nodes": [
-                node("a", depends_on=["ghost"]),
-                node("b", retries=99),
-                node("c", failure_policy="retry"),
-            ],
-        }
-        errors = validate_factory_spec(dag)
-        self.assertEqual(
-            errors,
-            [
-                "run failure_policy must be one of ['fail_fast', 'continue', 'escalate'], got 'nope'",
-                "run max_parallel must be an integer between 1 and 64",
-                "node a depends on unknown node 'ghost'",
-                "node b retries must be an integer between 0 and 10",
-                "node c failure_policy must be one of ['fail_fast', 'continue', 'escalate'], got 'retry'",
-            ],
-        )
-
-
 # ---------------------------------------------------------------------------
 # Canonicalization
 # ---------------------------------------------------------------------------
@@ -910,11 +306,9 @@ class CanonicalizeFactorySpecTest(unittest.TestCase):
         self.assertEqual(result["states"][0]["failure_policy"], "continue")
         self.assertEqual(result["states"][1]["failure_policy"], "escalate")
 
-    def test_max_transitions_defaults_to_ten_per_state_capped(self) -> None:
+    def test_max_transitions_defaults_to_ten_per_state(self) -> None:
         ten_states = {"nodes": [node(f"n{i}") for i in range(10)]}
         self.assertEqual(canonicalize_factory_spec(ten_states)["run"]["max_transitions"], 100)
-        many_states = {"nodes": [node(f"n{i}") for i in range(1024)]}
-        self.assertEqual(canonicalize_factory_spec(many_states)["run"]["max_transitions"], 10_000)
 
     def test_deduplicates_depends_on_into_one_transition(self) -> None:
         dag = {
@@ -985,20 +379,6 @@ class CanonicalizeFactorySpecTest(unittest.TestCase):
             },
         )
 
-    def test_raises_with_joined_errors_on_invalid_input(self) -> None:
-        with self.assertRaises(ValueError) as ctx:
-            canonicalize_factory_spec({"nodes": [node("a", depends_on=["ghost"])]})
-        message = str(ctx.exception)
-        self.assertIn("depends on unknown node", message)
-
-        with self.assertRaises(ValueError) as ctx:
-            canonicalize_factory_spec("not a dag")
-        self.assertIn("factory dag must be a JSON object", str(ctx.exception))
-
-        with self.assertRaises(ValueError) as ctx:
-            canonicalize_factory_spec({"states": [state("a")], "transitions": [{"from": "a", "to": "ghost"}]})
-        self.assertIn("references unknown to-state", str(ctx.exception))
-
     def test_does_not_mutate_input(self) -> None:
         dag = {"nodes": [{"id": "a", "subagent": {"prompt": "p"}, "outputs": [{"name": "o", "type": "json"}]}]}
         snapshot = {"nodes": [dict(dag["nodes"][0])]}
@@ -1023,1116 +403,9 @@ class CanonicalizeFactorySpecTest(unittest.TestCase):
         self.assertEqual(machine["transitions"][0]["when"]["output"], "o")
 
 
-class CanonicalizeMachineAssetsTest(unittest.TestCase):
-    """Asset inputs (``assets/<path>``) of a machine-directory run resolve
-    inside the machine directory, by the same rule as the Rust loader."""
-
-    def setUp(self) -> None:
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.machine_dir = self.root / "outline-draft"
-        (self.machine_dir / "assets").mkdir(parents=True)
-        (self.machine_dir / "assets" / "style.md").write_text("Be brief.\n", encoding="utf-8")
-
-    def machine(self, asset: str) -> dict[str, Any]:
-        return {
-            "states": [
-                state("plan", entry=True, outputs=[{"name": "outline", "type": "json"}]),
-                state(
-                    "draft",
-                    inputs=[
-                        {"name": "outline", "type": "json", "from": "plan.outline"},
-                        {"name": "style", "type": "text", "from": asset},
-                    ],
-                ),
-            ],
-            "transitions": [{"from": "plan", "to": "draft"}],
-        }
-
-    def test_a_machine_with_an_asset_input_canonicalizes(self) -> None:
-        canonical = canonicalize_factory_spec(self.machine("assets/style.md"), machine_dir=self.machine_dir)
-        self.assertEqual(
-            canonical["states"][1]["inputs"],
-            [
-                {"name": "outline", "type": "json", "from": "plan.outline"},
-                {"name": "style", "type": "text", "from": "assets/style.md"},
-            ],
-        )
-
-    def test_a_dot_dot_asset_path_is_rejected(self) -> None:
-        (self.root / "secret.md").write_text("secret", encoding="utf-8")
-        with self.assertRaises(ValueError) as caught:
-            canonicalize_factory_spec(self.machine("assets/../../secret.md"), machine_dir=self.machine_dir)
-        self.assertEqual(
-            str(caught.exception),
-            f"state draft input 'style': 'assets/../../secret.md' must be a relative path inside "
-            f"the machine directory {self.machine_dir}",
-        )
-
-    def test_a_symlink_that_leaves_the_directory_is_rejected(self) -> None:
-        secret = self.root / "secret.md"
-        secret.write_text("secret", encoding="utf-8")
-        (self.machine_dir / "assets" / "link.md").symlink_to(secret)
-        with self.assertRaises(ValueError) as caught:
-            canonicalize_factory_spec(self.machine("assets/link.md"), machine_dir=self.machine_dir)
-        self.assertEqual(
-            str(caught.exception),
-            f"state draft input 'style': 'assets/link.md' escapes the machine directory "
-            f"{self.machine_dir}: it resolves to {secret.resolve()}",
-        )
-
-    def test_a_missing_asset_names_its_path(self) -> None:
-        with self.assertRaisesRegex(ValueError, "'assets/missing.md' does not exist in the machine directory"):
-            canonicalize_factory_spec(self.machine("assets/missing.md"), machine_dir=self.machine_dir)
-
-    def test_an_asset_input_needs_a_machine_directory(self) -> None:
-        with self.assertRaisesRegex(ValueError, "only a run of a machine directory has assets"):
-            canonicalize_factory_spec(self.machine("assets/style.md"))
-
-
 # ---------------------------------------------------------------------------
 # Machine-form validation
 # ---------------------------------------------------------------------------
-
-
-class ValidateFactoryMachineTest(unittest.TestCase):
-    """Every machine-form validator rule, valid and invalid."""
-
-    def test_valid_machine_has_no_errors(self) -> None:
-        # Includes an entry state, a guard switch, a self-loop, re-entry
-        # bounds, and a reviewing<->fixing cycle: all legal in machine form.
-        self.assertEqual(validate_factory_spec(valid_machine()), [])
-        self.assertEqual(validate_factory_machine(valid_machine()), [])
-
-    def test_machine_must_be_an_object(self) -> None:
-        for bad in (None, [], "states", 42):
-            self.assertEqual(validate_factory_machine(bad), ["factory machine must be a JSON object"], repr(bad))
-
-    def test_states_required_and_must_be_a_list(self) -> None:
-        self.assertEqual(
-            validate_factory_machine({"transitions": []}),
-            ["factory machine requires a states list"],
-        )
-        self.assertEqual(
-            validate_factory_machine({"states": "nope"}),
-            ["factory machine requires a states list"],
-        )
-        self.assertEqual(
-            validate_factory_machine({"run": "bad", "states": "nope"}),
-            ["run must be an object", "factory machine requires a states list"],
-        )
-
-    def test_state_cap(self) -> None:
-        at_cap = {"states": [state(f"s{i}") for i in range(1024)], "transitions": []}
-        at_cap["states"][0]["entry"] = True
-        self.assertEqual(validate_factory_machine(at_cap), [])
-        over_cap = {"states": [state(f"s{i}") for i in range(1025)], "transitions": []}
-        over_cap["states"][0]["entry"] = True
-        self.assertEqual(
-            validate_factory_machine(over_cap),
-            [f"factory machine must declare between 1 and 1024 states, got 1025"],
-        )
-        empty = {"states": [], "transitions": []}
-        self.assertEqual(
-            validate_factory_machine(empty),
-            ["factory machine must declare between 1 and 1024 states, got 0"],
-        )
-
-    def test_state_ids(self) -> None:
-        for good in ("a", "state-1", "1st-state", "a" * 64):
-            machine = {"states": [{"id": good, "entry": True, "subagent": "w"}], "transitions": []}
-            self.assertEqual(validate_factory_machine(machine), [], good)
-        for bad in ("-abc", "ABC", "a_b", "a.b", "a" * 65):
-            machine = {"states": [{"id": bad, "entry": True, "subagent": "w"}], "transitions": []}
-            errors = validate_factory_machine(machine)
-            self.assertEqual(len(errors), 1, bad)
-            self.assertIn("id must match", errors[0])
-        for bad in ("", None, 5):
-            machine = {"states": [{"id": bad, "subagent": "w"}], "transitions": []}
-            self.assertEqual(
-                validate_factory_machine(machine),
-                ["states[0] requires a non-empty id"],
-                repr(bad),
-            )
-
-    def test_duplicate_state_ids(self) -> None:
-        machine = {"states": [state("dup"), state("dup")], "transitions": []}
-        machine["states"][0]["entry"] = True
-        errors = validate_factory_machine(machine)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("duplicates state id 'dup'", errors[0])
-
-    def test_entry_state_required(self) -> None:
-        no_entry = {"states": [state("a"), state("b")], "transitions": [{"from": "a", "to": "b"}]}
-        self.assertEqual(
-            validate_factory_machine(no_entry),
-            ["factory machine requires at least one entry state"],
-        )
-        explicit_false = {"states": [state("a", entry=False)], "transitions": []}
-        self.assertEqual(
-            validate_factory_machine(explicit_false),
-            ["factory machine requires at least one entry state"],
-        )
-        bad_flag = {"states": [state("a", entry="yes")], "transitions": []}
-        self.assertEqual(
-            validate_factory_machine(bad_flag),
-            ["state a entry must be a boolean", "factory machine requires at least one entry state"],
-        )
-
-    def test_optional_input_flag(self) -> None:
-        ok = {
-            "states": [
-                {"id": "seed", "entry": True, "subagent": "w", "outputs": [{"name": "o", "type": "json"}]},
-                {
-                    "id": "loop",
-                    "subagent": "w",
-                    "inputs": [{"name": "o", "type": "json", "from": "seed.o", "optional": True}],
-                },
-            ],
-            "transitions": [{"from": "seed", "to": "loop"}],
-        }
-        self.assertEqual(validate_factory_machine(ok), [])
-        for bad in ("yes", 1, []):
-            machine = {
-                "states": [
-                    state("seed", entry=True, outputs=[{"name": "o", "type": "json"}]),
-                    {
-                        "id": "loop",
-                        "subagent": "w",
-                        "inputs": [{"name": "o", "type": "json", "from": "seed.o", "optional": bad}],
-                    },
-                ],
-                "transitions": [{"from": "seed", "to": "loop"}],
-            }
-            self.assertEqual(
-                validate_factory_machine(machine),
-                ["state loop input 'o' optional must be a boolean when provided"],
-                repr(bad),
-            )
-
-    def test_required_self_input_is_rejected_optional_stays_the_loop_form(self) -> None:
-        # A required self-input can never bind: the first entry waits for its
-        # own prior settle, which cannot exist yet -- the entry stays pending
-        # until the stall detector fails the run naming the state. Optional
-        # self-inputs are the designed loop form (first entry binds the null
-        # sentinel) and stay valid; the rule is the machine-form mirror of
-        # the dag compiler's "cannot depend on itself" rejection.
-        absent = object()  # sentinel: the optional key is omitted entirely
-
-        def machine(optional: Any = absent) -> dict[str, Any]:
-            loop_inputs: list[dict[str, Any]] = [{"name": "last", "type": "text", "from": "loop.last"}]
-            if optional is not absent:
-                loop_inputs[0]["optional"] = optional
-            return {
-                "states": [
-                    {"id": "seed", "entry": True, "subagent": "w", "outputs": [{"name": "go", "type": "text"}]},
-                    {
-                        "id": "loop",
-                        "subagent": "w",
-                        "inputs": loop_inputs,
-                        "outputs": [{"name": "last", "type": "text"}],
-                        "max_entries": 3,
-                    },
-                ],
-                "transitions": [{"from": "seed", "to": "loop"}, {"from": "loop", "to": "loop"}],
-            }
-
-        self.assertEqual(validate_factory_machine(machine(True)), [])
-        for required in (False, absent):
-            self.assertEqual(
-                validate_factory_machine(machine(required)),
-                [
-                    "state loop input 'last' cannot require itself: mark the self-input optional - "
-                    "a required one can never bind on the state's first entry"
-                ],
-                repr(required),
-            )
-
-    def test_entry_state_inputs_must_be_optional(self) -> None:
-        absent = object()  # sentinel: the optional key is omitted entirely
-
-        def with_inputs(optional: Any) -> dict[str, Any]:
-            inp: dict[str, Any] = {"name": "i", "type": "text", "from": "peer.o"}
-            if optional is not absent:
-                inp["optional"] = optional
-            return {
-                "states": [
-                    state("src", entry=True, inputs=[inp]),
-                    state("peer", outputs=[{"name": "o", "type": "text"}]),
-                ],
-                "transitions": [{"from": "src", "to": "peer"}, {"from": "peer", "to": "src"}],
-            }
-
-        self.assertEqual(validate_factory_machine(with_inputs(True)), [])
-        for required in (False, absent):
-            self.assertEqual(
-                validate_factory_machine(with_inputs(required)),
-                ["entry state src input 'i' must be optional: an entry state's first entry has no upstream settle to bind"],
-                repr(required),
-            )
-        entry_without_inputs = {"states": [state("a", entry=True)], "transitions": []}
-        self.assertEqual(validate_factory_machine(entry_without_inputs), [])
-        # Compiled dags only mark dep-free nodes as entry states, so the rule
-        # never fires on the dag path.
-        dag = {
-            "nodes": [
-                node("a", outputs=[{"name": "o", "type": "text"}]),
-                node("b", depends_on=["a"], inputs=[{"name": "i", "type": "text", "from": "a.o"}]),
-            ]
-        }
-        self.assertEqual(validate_factory_spec(dag), [])
-
-    def test_max_entries(self) -> None:
-        for good in (1, 2, 99):
-            machine = {"states": [state("a", entry=True, max_entries=good)], "transitions": []}
-            self.assertEqual(validate_factory_machine(machine), [], good)
-        for bad in (0, -1, 1.5, "2", True):
-            machine = {"states": [state("a", entry=True, max_entries=bad)], "transitions": []}
-            self.assertEqual(
-                validate_factory_machine(machine),
-                ["state a max_entries must be an integer >= 1"],
-                repr(bad),
-            )
-
-    def test_python_states(self) -> None:
-        python = {"import": "tools", "callable": "plan"}
-        machine = {
-            "states": [
-                {"id": "plan", "entry": True, "python": python, "outputs": [{"name": "items", "type": "json"}]},
-                state("work", inputs=[{"name": "items", "type": "json", "from": "plan.items"}]),
-            ],
-            "transitions": [{"from": "plan", "to": "work"}],
-        }
-        self.assertEqual(validate_factory_machine(machine), [])
-        canonical = canonicalize_factory_spec(machine)
-        self.assertEqual(canonical["states"][0]["python"], python)
-        self.assertNotIn("subagent", canonical["states"][0])
-        # The dag form compiles python nodes to python states.
-        dag = {"nodes": [{"id": "plan", "python": python}, node("work", depends_on=["plan"])]}
-        self.assertEqual(canonicalize_factory_spec(dag)["states"][0]["python"], python)
-
-        cases = {
-            "declares both subagent and python": {"python": python, "subagent": "worker"},
-            "python requires non-empty 'import' and 'callable' strings": {"python": {"import": "tools"}},
-            "python state a cannot be resident": {"python": python, "lifecycle": "resident"},
-            "state a python path must be an absolute directory when provided": {
-                "python": {**python, "path": "nodes"}
-            },
-            "python state a cannot use foreach": {
-                "python": python,
-                "inputs": [{"name": "xs", "type": "json", "from": "b.xs"}],
-                "foreach": {"over": "xs", "max": 2},
-            },
-        }
-        for expected, fields in cases.items():
-            machine = {
-                "states": [
-                    {"id": "a", "entry": not fields.get("inputs"), **fields},
-                    state("b", entry=True, outputs=[{"name": "xs", "type": "json"}]),
-                ],
-                "transitions": [],
-            }
-            errors = validate_factory_machine(machine)
-            self.assertTrue(any(expected in error for error in errors), (expected, errors))
-
-    def test_params(self) -> None:
-        machine = {
-            "params": {"task": "ship it", "max_loc": 400},
-            "states": [state("a", entry=True)],
-            "transitions": [],
-        }
-        self.assertEqual(validate_factory_machine(machine), [])
-        self.assertEqual(canonicalize_factory_spec(machine)["params"], {"task": "ship it", "max_loc": 400})
-        self.assertNotIn("params", canonicalize_factory_spec({"states": [state("a", entry=True)]}))
-        for params in (["task"], {"Task": "x"}, {"1x": 1}):
-            self.assertEqual(
-                validate_factory_machine({**machine, "params": params}),
-                ["params must be an object keyed by lowercase identifiers"],
-                repr(params),
-            )
-        colliding = {
-            "params": {"items": []},
-            "states": [
-                state("a", entry=True, outputs=[{"name": "items", "type": "json"}]),
-                state("b", inputs=[{"name": "items", "type": "json", "from": "a.items"}]),
-            ],
-            "transitions": [{"from": "a", "to": "b"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(colliding),
-            ["state b input 'items' is also a param; rename the input"],
-        )
-
-    def test_subagent_required(self) -> None:
-        missing = {"states": [{"id": "a", "entry": True}], "transitions": []}
-        errors = validate_factory_machine(missing)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("requires a subagent", errors[0])
-        self.assertIn("state a", errors[0])
-
-        empty_ref = {"states": [state("a", entry=True, subagent="")], "transitions": []}
-        errors = validate_factory_machine(empty_ref)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("requires a subagent", errors[0])
-
-        empty_prompt = {"states": [state("a", entry=True, subagent={"prompt": ""})], "transitions": []}
-        errors = validate_factory_machine(empty_prompt)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("requires a non-empty prompt", errors[0])
-
-        bad_model = {"states": [state("a", entry=True, subagent={"prompt": "p", "model": 5})], "transitions": []}
-        errors = validate_factory_machine(bad_model)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("model must be a non-empty string", errors[0])
-
-        # Whitespace-only inline fields are write-time invalid in machine
-        # form too (the shared state validation strips like the runtime
-        # resolvers do), so no persistable machine can be unspawnable.
-        whitespace = {
-            "states": [state("a", entry=True, subagent={"prompt": "  ", "model": " \t "})],
-            "transitions": [],
-        }
-        self.assertEqual(
-            validate_factory_machine(whitespace),
-            [
-                "state a inline subagent requires a non-empty prompt",
-                "state a inline subagent model must be a non-empty string when provided",
-            ],
-        )
-
-        inline_ok = {
-            "states": [state("a", entry=True, subagent={"prompt": "Do work.", "name": "w", "thinking": "high"})],
-            "transitions": [],
-        }
-        self.assertEqual(validate_factory_machine(inline_ok), [])
-
-    def test_inline_subagent_name_length_and_uniqueness(self) -> None:
-        # The configured name labels spawned children, and the host caps
-        # subagent session names at 64 characters: reject an over-length
-        # name at write time (a persistable factory must be spawnable)
-        # instead of failing every spawn admission.
-        too_long = {
-            "states": [state("a", entry=True, subagent={"prompt": "p", "name": "x" * (SUBAGENT_NAME_MAX_LENGTH + 1)})],
-            "transitions": [],
-        }
-        self.assertEqual(
-            validate_factory_machine(too_long),
-            [
-                f"state a inline subagent name must be at most {SUBAGENT_NAME_MAX_LENGTH} characters, "
-                f"got {SUBAGENT_NAME_MAX_LENGTH + 1}"
-            ],
-        )
-
-        # Two states configured with one name would collide on the
-        # supervisor's unique sibling-name requirement at spawn time: reject
-        # the duplicate at write time, like duplicate state ids.
-        duplicate = {
-            "states": [
-                {"id": "a", "entry": True, "subagent": {"prompt": "p", "name": "reviewer"}},
-                {"id": "b", "subagent": {"prompt": "p", "name": "reviewer"}},
-            ],
-            "transitions": [{"from": "a", "to": "b"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(duplicate),
-            ["state b subagent name 'reviewer' is already configured by state 'a'"],
-        )
-        # Distinct configured names are fine, and string references never
-        # carry a name.
-        distinct = {
-            "states": [
-                {"id": "a", "entry": True, "subagent": {"prompt": "p", "name": "reviewer"}},
-                {"id": "b", "subagent": {"prompt": "p", "name": "fixer"}},
-                {"id": "c", "subagent": "worker"},
-            ],
-            "transitions": [{"from": "a", "to": "b"}, {"from": "b", "to": "c"}],
-        }
-        self.assertEqual(validate_factory_machine(distinct), [])
-
-        # A name another state's name can suffix onto (Macroscope review
-        # finding: foo's later instances spawn foo-i1, so a state configured
-        # foo-i1 collides at spawn time) is rejected at write time, in
-        # either order; the attempt chain form is caught too.
-        shadowing = {
-            "states": [
-                {"id": "a", "entry": True, "subagent": {"prompt": "p", "name": "foo"}},
-                {"id": "b", "subagent": {"prompt": "p", "name": "foo-i1"}},
-            ],
-            "transitions": [{"from": "a", "to": "b"}],
-        }
-        errors = validate_factory_machine(shadowing)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("collides with the suffixed spawn labels of state 'a'", errors[0])
-        self.assertIn("re-entry, foreach, and retries name children 'foo'-i<n> and 'foo'-a<n>", errors[0])
-        # Reversed declaration order: the CURRENT state's name generates the
-        # suffixed labels, and the message must attribute them to it, not to
-        # the earlier state (Cursor review finding).
-        reversed_shadowing = {
-            "states": [
-                {"id": "a", "entry": True, "subagent": {"prompt": "p", "name": "foo-i1"}},
-                {"id": "b", "subagent": {"prompt": "p", "name": "foo"}},
-            ],
-            "transitions": [{"from": "a", "to": "b"}],
-        }
-        errors = validate_factory_machine(reversed_shadowing)
-        self.assertEqual(len(errors), 1)
-        self.assertEqual(
-            errors[0],
-            "state b subagent name 'foo' suffixed by re-entry, foreach, and retries "
-            "('foo'-i<n>, 'foo'-a<n>) collides with state 'a' (configured 'foo-i1')",
-        )
-        for shadowed_name in ("foo-a2", "foo-i1-a2", "foo-i9"):
-            machine = {
-                "states": [
-                    {"id": "a", "entry": True, "subagent": {"prompt": "p", "name": "foo"}},
-                    {"id": "b", "subagent": {"prompt": "p", "name": shadowed_name}},
-                ],
-                "transitions": [{"from": "a", "to": "b"}],
-            }
-            self.assertEqual(len(validate_factory_machine(machine)), 1, shadowed_name)
-        # The never-generated -i0/-a1 do not shadow, and unrelated names pass.
-        no_shadow = {
-            "states": [
-                {"id": "a", "entry": True, "subagent": {"prompt": "p", "name": "foo"}},
-                {"id": "b", "subagent": {"prompt": "p", "name": "foo-i0"}},
-                {"id": "c", "subagent": {"prompt": "p", "name": "foo-a1"}},
-                {"id": "d", "subagent": {"prompt": "p", "name": "bar-i1"}},
-            ],
-            "transitions": [{"from": "a", "to": "b"}, {"from": "b", "to": "c"}, {"from": "c", "to": "d"}],
-        }
-        self.assertEqual(validate_factory_machine(no_shadow), [])
-
-    def test_wait_states_are_gated_until_the_communication_series(self) -> None:
-        # The rlm.watch.* host handlers do not exist on this stack, so wait
-        # blocks are rejected outright (machine form and dag form alike).
-        machine = {
-            "states": [
-                {"id": "watch", "entry": True, "subagent": "w", "wait": {"kind": "path", "target": "/tmp/x", "timeout_ms": 5}},
-                state("act"),
-            ],
-            "transitions": [{"from": "watch", "to": "act"}],
-        }
-        errors = validate_factory_machine(machine)
-        self.assertEqual(
-            errors,
-            [
-                "state watch: wait states require the watch host handlers (rlm.watch.*); "
-                "they arrive with the communication series - remove the wait block until then"
-            ],
-        )
-        self.assertEqual(validate_factory_spec(machine), errors)
-
-        dag_wait = {"nodes": [node("a", wait={"kind": "path", "target": "t", "timeout_ms": 5})]}
-        errors = validate_factory_spec(dag_wait)
-        self.assertEqual(
-            errors,
-            [
-                "node a: wait states require the watch host handlers (rlm.watch.*); "
-                "they arrive with the communication series - remove the wait block until then"
-            ],
-        )
-
-    def test_resident_states(self) -> None:
-        resident_ok = {
-            "states": [
-                {"id": "entry", "entry": True, "subagent": "w", "outputs": [{"name": "o", "type": "text"}]},
-                {"id": "watcher", "subagent": "w", "lifecycle": "resident"},
-            ],
-            "transitions": [{"from": "entry", "to": "watcher"}],
-        }
-        self.assertEqual(validate_factory_machine(resident_ok), [])
-
-        declares_outputs = {
-            "states": [state("watcher", entry=True, lifecycle="resident", outputs=[{"name": "o", "type": "text"}])],
-            "transitions": [],
-        }
-        self.assertEqual(
-            validate_factory_machine(declares_outputs),
-            ["resident state watcher cannot declare outputs"],
-        )
-        uses_foreach = {
-            "states": [
-                state("src", entry=True, outputs=[{"name": "items", "type": "json"}]),
-                {
-                    "id": "watcher",
-                    "subagent": "w",
-                    "lifecycle": "resident",
-                    "inputs": [{"name": "items", "type": "json", "from": "src.items"}],
-                    "foreach": {"over": "items", "max": 4},
-                },
-            ],
-            "transitions": [{"from": "src", "to": "watcher"}],
-        }
-        self.assertEqual(validate_factory_machine(uses_foreach), ["resident state watcher cannot use foreach"])
-        declares_retries = {
-            "states": [state("watcher", entry=True, lifecycle="resident", retries=1)],
-            "transitions": [],
-        }
-        self.assertEqual(
-            validate_factory_machine(declares_retries),
-            ["resident state watcher cannot declare retries"],
-        )
-        leaves_resident = {
-            "states": [
-                {"id": "entry", "entry": True, "subagent": "w"},
-                {"id": "watcher", "subagent": "w", "lifecycle": "resident"},
-            ],
-            "transitions": [{"from": "watcher", "to": "entry"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(leaves_resident),
-            ["transitions[0] cannot leave resident state 'watcher'"],
-        )
-
-    def test_input_cannot_read_from_resident_state(self) -> None:
-        machine = {
-            "states": [
-                state("watcher", lifecycle="resident"),
-                state("task", inputs=[{"name": "i", "type": "text", "from": "watcher.o"}]),
-                state("seed", entry=True),
-            ],
-            "transitions": [],
-        }
-        self.assertEqual(
-            validate_factory_machine(machine),
-            ["state task input 'i' cannot read from resident state 'watcher'"],
-        )
-
-    def test_port_rules(self) -> None:
-        dup_output = {"states": [state("a", entry=True, outputs=[{"name": "o", "type": "text"}, {"name": "o", "type": "json"}])], "transitions": []}
-        self.assertEqual(validate_factory_machine(dup_output), ["state a declares duplicate output name 'o'"])
-        bad_type = {"states": [state("a", entry=True, outputs=[{"name": "o", "type": "yaml"}])], "transitions": []}
-        self.assertEqual(validate_factory_machine(bad_type), ["state a output 'o' type must be 'text' or 'json'"])
-        unknown_source = {
-            "states": [state("a", entry=True), state("b", inputs=[{"name": "i", "type": "text", "from": "ghost.o"}])],
-            "transitions": [],
-        }
-        self.assertEqual(
-            validate_factory_machine(unknown_source),
-            ["state b input 'i' references unknown state 'ghost'"],
-        )
-        undeclared_output = {
-            "states": [
-                state("a", entry=True),
-                state("b", inputs=[{"name": "i", "type": "text", "from": "a.missing"}]),
-            ],
-            "transitions": [],
-        }
-        self.assertEqual(
-            validate_factory_machine(undeclared_output),
-            ["state b input 'i' references output 'missing' that state 'a' does not declare"],
-        )
-        type_mismatch = {
-            "states": [
-                state("a", entry=True, outputs=[{"name": "o", "type": "text"}]),
-                state("b", inputs=[{"name": "i", "type": "json", "from": "a.o"}]),
-            ],
-            "transitions": [],
-        }
-        errors = validate_factory_machine(type_mismatch)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("cannot read from output", errors[0])
-        malformed = {
-            "states": [
-                state("a", entry=True, outputs=[{"name": "o", "type": "text"}]),
-                state("b", inputs=[{"name": "i", "type": "text", "from": "nodot"}]),
-            ],
-            "transitions": [],
-        }
-        errors = validate_factory_machine(malformed)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("requires a 'from' reference", errors[0])
-
-    def test_budgets_and_retries_and_policies(self) -> None:
-        over = {
-            "run": {"budget_ms": 1000},
-            "states": [state("a", entry=True, budget_ms=1001)],
-            "transitions": [],
-        }
-        self.assertEqual(
-            validate_factory_machine(over),
-            ["state a budget_ms 1001 exceeds the run budget_ms 1000"],
-        )
-        for bad in (0, -5, 1.5, "10", True):
-            machine = {"run": {"budget_ms": bad}, "states": [state("a", entry=True)], "transitions": []}
-            self.assertEqual(validate_factory_machine(machine), ["run budget_ms must be a positive integer"], bad)
-            machine = {"states": [state("a", entry=True, budget_ms=bad)], "transitions": []}
-            self.assertEqual(validate_factory_machine(machine), ["state a budget_ms must be a positive integer"], bad)
-        for bad in (-1, 11, 1.5, "2", True):
-            machine = {"states": [state("a", entry=True, retries=bad)], "transitions": []}
-            self.assertEqual(
-                validate_factory_machine(machine),
-                ["state a retries must be an integer between 0 and 10"],
-                bad,
-            )
-        bad_policy = {"states": [state("a", entry=True, failure_policy="retry")], "transitions": []}
-        self.assertEqual(
-            validate_factory_machine(bad_policy),
-            ["state a failure_policy must be one of ['fail_fast', 'continue', 'escalate'], got 'retry'"],
-        )
-        bad_lifecycle = {"states": [state("a", entry=True, lifecycle="daemon")], "transitions": []}
-        self.assertEqual(
-            validate_factory_machine(bad_lifecycle),
-            ["state a lifecycle must be 'task' or 'resident', got 'daemon'"],
-        )
-
-    def test_run_max_transitions(self) -> None:
-        for good in (1, 40, 10_000):
-            machine = {"run": {"max_transitions": good}, "states": [state("a", entry=True)], "transitions": []}
-            self.assertEqual(validate_factory_machine(machine), [], good)
-        for bad in (0, -1, 10_001, 1.5, "5", True):
-            machine = {"run": {"max_transitions": bad}, "states": [state("a", entry=True)], "transitions": []}
-            self.assertEqual(
-                validate_factory_machine(machine),
-                ["run max_transitions must be a positive integer no greater than 10000"],
-                bad,
-            )
-
-    def test_foreach_rules(self) -> None:
-        ok = {
-            "states": [
-                state("a", entry=True, outputs=[{"name": "items", "type": "json"}]),
-                state(
-                    "b",
-                    inputs=[{"name": "items", "type": "json", "from": "a.items"}],
-                    foreach={"over": "items", "max": 16},
-                ),
-            ],
-            "transitions": [{"from": "a", "to": "b"}],
-        }
-        self.assertEqual(validate_factory_machine(ok), [])
-        wrong_port = {
-            "states": [
-                state("a", entry=True, outputs=[{"name": "items", "type": "json"}]),
-                state(
-                    "b",
-                    inputs=[{"name": "items", "type": "json", "from": "a.items"}],
-                    foreach={"over": "not-an-input", "max": 4},
-                ),
-            ],
-            "transitions": [{"from": "a", "to": "b"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(wrong_port),
-            ["state b foreach.over must name one of this state's inputs, got 'not-an-input'"],
-        )
-        text_port = {
-            "states": [
-                state("a", entry=True, outputs=[{"name": "draft", "type": "text"}]),
-                state(
-                    "b",
-                    inputs=[{"name": "draft", "type": "text", "from": "a.draft"}],
-                    foreach={"over": "draft", "max": 4},
-                ),
-            ],
-            "transitions": [{"from": "a", "to": "b"}],
-        }
-        self.assertEqual(validate_factory_machine(text_port), ["state b foreach.over input 'draft' must have type 'json'"])
-        bad_max = {
-            "states": [
-                state("a", entry=True, outputs=[{"name": "items", "type": "json"}]),
-                state(
-                    "b",
-                    inputs=[{"name": "items", "type": "json", "from": "a.items"}],
-                    foreach={"over": "items", "max": 257},
-                ),
-            ],
-            "transitions": [{"from": "a", "to": "b"}],
-        }
-        self.assertEqual(validate_factory_machine(bad_max), ["state b foreach.max must be an integer between 1 and 256"])
-        not_object = {"states": [state("a", entry=True, foreach=["bad"])], "transitions": []}
-        self.assertEqual(validate_factory_machine(not_object), ["state a foreach must be an object"])
-
-    def test_transitions_reference_existing_states(self) -> None:
-        unknown_from = {
-            "states": [state("a", entry=True)],
-            "transitions": [{"from": "ghost", "to": "a"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(unknown_from),
-            ["transitions[0] references unknown from-state 'ghost'"],
-        )
-        unknown_to = {"states": [state("a", entry=True)], "transitions": [{"from": "a", "to": "ghost"}]}
-        self.assertEqual(
-            validate_factory_machine(unknown_to),
-            ["transitions[0] references unknown to-state 'ghost'"],
-        )
-        not_object = {"states": [state("a", entry=True)], "transitions": ["bad"]}
-        self.assertEqual(validate_factory_machine(not_object), ["transitions[0] must be an object"])
-        not_a_list = {"states": [state("a", entry=True)], "transitions": "bad"}
-        self.assertEqual(validate_factory_machine(not_a_list), ["factory machine transitions must be a list"])
-        bad_on = {"states": [state("a", entry=True)], "transitions": [{"from": "a", "to": "a", "on": "manual"}]}
-        self.assertEqual(
-            validate_factory_machine(bad_on),
-            ["transitions[0] on must be one of ['settled'], got 'manual'"],
-        )
-
-    def test_join_transitions_from_a_list(self) -> None:
-        # A ``from`` LIST is a join transition: it fires once every source
-        # state settled (the compiled dag fan-in shape).
-        ok = {
-            "states": [
-                state("a", entry=True),
-                state("b", entry=True),
-                state("d"),
-            ],
-            "transitions": [{"from": ["a", "b"], "to": "d"}],
-        }
-        self.assertEqual(validate_factory_machine(ok), [])
-
-        unknown_source = {
-            "states": [state("a", entry=True), state("d")],
-            "transitions": [{"from": ["a", "ghost"], "to": "d"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(unknown_source),
-            ["transitions[0] references unknown from-state 'ghost'"],
-        )
-        repeated_source = {
-            "states": [state("a", entry=True), state("d")],
-            "transitions": [{"from": ["a", "a"], "to": "d"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(repeated_source),
-            ["transitions[0] from must not repeat a state"],
-        )
-        empty_source = {
-            "states": [state("a", entry=True), state("d")],
-            "transitions": [{"from": [], "to": "d"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(empty_source),
-            ["transitions[0] from must name at least one state"],
-        )
-        non_string_entry = {
-            "states": [state("a", entry=True), state("d")],
-            "transitions": [{"from": ["a", 5], "to": "d"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(non_string_entry),
-            ["transitions[0] from entries must be non-empty state id strings"],
-        )
-        # A guard needs exactly one from-state's latest settle output.
-        guard_on_join = {
-            "states": [
-                state("a", entry=True),
-                state("b", entry=True),
-                state("d"),
-            ],
-            "transitions": [
-                {"from": ["a", "b"], "to": "d", "when": {"output": "o", "op": "exists"}},
-            ],
-        }
-        self.assertEqual(
-            validate_factory_machine(guard_on_join),
-            [
-                "transitions[0] with multiple from-states cannot carry a when guard; "
-                "use single-state transitions for guards"
-            ],
-        )
-        resident_source = {
-            "states": [
-                state("a", entry=True),
-                {"id": "watcher", "subagent": "w", "lifecycle": "resident"},
-                state("d"),
-            ],
-            "transitions": [{"from": ["a", "watcher"], "to": "d"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(resident_source),
-            ["transitions[0] cannot leave resident state 'watcher'"],
-        )
-        # Regression (bot review): UNHASHABLE malformed entries (a dict, a
-        # list) used to raise a raw TypeError from the set() dedupe before
-        # the type check; validation must report an error instead.
-        for bad_from in ([{}], [[1]], ["a", {}]):
-            malformed = {
-                "states": [state("a", entry=True), state("d")],
-                "transitions": [{"from": bad_from, "to": "d"}],
-            }
-            self.assertEqual(
-                validate_factory_machine(malformed),
-                ["transitions[0] from entries must be non-empty state id strings"],
-            )
-            self.assertEqual(
-                validate_factory_spec(
-                    {
-                        "states": [state("a", entry=True), state("d")],
-                        "transitions": [{"from": bad_from, "to": "d"}],
-                    }
-                ),
-                ["transitions[0] from entries must be non-empty state id strings"],
-            )
-
-    def test_self_loop_is_legal_re_entry(self) -> None:
-        machine = {
-            "states": [state("a", entry=True, max_entries=5, outputs=[{"name": "o", "type": "json"}])],
-            "transitions": [{"from": "a", "to": "a"}],
-        }
-        self.assertEqual(validate_factory_machine(machine), [])
-
-    def test_cyclic_machine_validates(self) -> None:
-        machine = {
-            "states": [
-                state("seed", entry=True, outputs=[{"name": "o", "type": "text"}]),
-                state("b"),
-                state("c"),
-            ],
-            "transitions": [
-                {"from": "seed", "to": "b"},
-                {"from": "b", "to": "c"},
-                {"from": "c", "to": "b"},
-            ],
-        }
-        self.assertEqual(validate_factory_machine(machine), [])
-        self.assertEqual(validate_factory_spec(machine), [])
-
-    def test_guard_values_must_be_finite(self) -> None:
-        # Regression (bot review): a non-finite float in a guard comparison
-        # value serializes as the non-JSON NaN/Infinity tokens and breaks
-        # every strict consumer of the activity reply frames (the host
-        # bridge's parser included) — validation rejects them at the
-        # machine's source, deeply (a contains needle list carries the
-        # same rule).
-        def machine_with(when: Any) -> dict[str, Any]:
-            return {
-                "states": [
-                    state("a", entry=True, outputs=[{"name": "verdict", "type": "json"}]),
-                    state("b"),
-                ],
-                "transitions": [{"from": "a", "to": "b", "when": when}],
-            }
-
-        for bad in (float("nan"), float("inf"), float("-inf")):
-            self.assertEqual(
-                validate_factory_machine(
-                    machine_with({"output": "verdict", "op": "eq", "value": bad})
-                ),
-                ["transitions[0] when.value must be finite JSON data (JSON carries no NaN or Infinity, and only JSON shapes serialize: lists, objects, strings, numbers, booleans, null, and no container nests deeper than 256 levels)"],
-                repr(bad),
-            )
-        nested = machine_with(
-            {"output": "verdict", "op": "contains", "value": ["ok", {"x": float("nan")}]}
-        )
-        self.assertEqual(
-            validate_factory_machine(nested),
-            ["transitions[0] when.value must be finite JSON data (JSON carries no NaN or Infinity, and only JSON shapes serialize: lists, objects, strings, numbers, booleans, null, and no container nests deeper than 256 levels)"],
-        )
-
-    def test_guard_value_object_keys_must_be_strings(self) -> None:
-        # The same wire-cleanliness rule at the object's keys: a
-        # non-finite float key serializes as the non-JSON ``NaN`` token
-        # and breaks the strict consumers, and a non-string key is either
-        # coerced by the encoder (the wire object no longer matches the
-        # declared machine) or rejected by it — a guard declaring one
-        # never survives the reply frames.
-        def machine_with(value: Any) -> dict[str, Any]:
-            return {
-                "states": [
-                    state("a", entry=True, outputs=[{"name": "verdict", "type": "json"}]),
-                    state("b"),
-                ],
-                "transitions": [
-                    {"from": "a", "to": "b", "when": {"output": "verdict", "op": "contains", "value": value}}
-                ],
-            }
-
-        for bad in (
-            {float("nan"): 1},
-            {1: "x"},
-            {"ok": {("tuple",): 2}},
-            # Non-JSON container leaves reject at the source: a tuple
-            # serializes as something other than the declared shape (an
-            # array) if the encoder accepts it at all, and the floats it
-            # carries would ride past the finiteness traversal.
-            (float("nan"),),
-            ("plain", "tuple"),
-            {"set", "of", "strings"},
-            b"bytes",
-        ):
-            self.assertEqual(
-                validate_factory_machine(machine_with(["ok", bad])),
-                ["transitions[0] when.value must be finite JSON data (JSON carries no NaN or Infinity, and only JSON shapes serialize: lists, objects, strings, numbers, booleans, null, and no container nests deeper than 256 levels)"],
-                repr(bad),
-            )
-        # String keys with finite values stay valid.
-        self.assertEqual(
-            validate_factory_machine(machine_with(["ok", {"flag": True, "nested": {"count": 2}}])),
-            [],
-        )
-
-    def test_guard_value_cycles_reject_without_exhausting_the_stack(self) -> None:
-        # A self-referential container can never serialize (the encoder
-        # refuses circular references outright), so it is not a valid
-        # comparison value: the traversal must reject it at the cycle
-        # instead of chasing it to a RecursionError, and the write path
-        # must answer the validation error, not crash.
-        def machine_with(value: Any) -> dict[str, Any]:
-            return {
-                "states": [
-                    state("a", entry=True, outputs=[{"name": "verdict", "type": "json"}]),
-                    state("b"),
-                ],
-                "transitions": [
-                    {"from": "a", "to": "b", "when": {"output": "verdict", "op": "contains", "value": value}}
-                ],
-            }
-
-        cycle: list[Any] = ["ok"]
-        cycle.append(cycle)
-        self.assertEqual(
-            validate_factory_machine(machine_with(cycle)),
-            ["transitions[0] when.value must be finite JSON data (JSON carries no NaN or Infinity, and only JSON shapes serialize: lists, objects, strings, numbers, booleans, null, and no container nests deeper than 256 levels)"],
-        )
-        nested: dict[str, Any] = {"flag": True}
-        nested["self"] = nested
-        self.assertEqual(
-            validate_factory_machine(machine_with([nested])),
-            ["transitions[0] when.value must be finite JSON data (JSON carries no NaN or Infinity, and only JSON shapes serialize: lists, objects, strings, numbers, booleans, null, and no container nests deeper than 256 levels)"],
-        )
-        # A shared-but-acyclic reference is NOT a cycle: the same object
-        # appearing twice (a diamond) stays a valid comparison value.
-        shared = {"flag": True}
-        self.assertEqual(validate_factory_machine(machine_with([shared, shared])), [])
-
-    def test_guard_value_depth_rejects_without_exhausting_the_stack(self) -> None:
-        # Deep-but-ACYCLIC nesting is the cycle rule's other half: the
-        # traversal descends one level per recursion, so a value nested
-        # past the interpreter's stack would raise RecursionError on the
-        # write path instead of answering the validation error. Every
-        # downstream seam recurses per level the same way (the snapshot's
-        # deep copy, the wire conversion, the reply frames' encoder), so
-        # the nesting rejects at the bound with the same message — and a
-        # value under the bound (realistic guard values nest a handful of
-        # levels) stays valid.
-        def machine_with(value: Any) -> dict[str, Any]:
-            return {
-                "states": [
-                    state("a", entry=True, outputs=[{"name": "verdict", "type": "json"}]),
-                    state("b"),
-                ],
-                "transitions": [
-                    {"from": "a", "to": "b", "when": {"output": "verdict", "op": "contains", "value": value}}
-                ],
-            }
-
-        deep: list[Any] = []
-        node = deep
-        for _ in range(factory_module.MAX_GUARD_VALUE_DEPTH + 50):
-            child: list[Any] = []
-            node.append(child)
-            node = child
-        self.assertEqual(
-            validate_factory_machine(machine_with(deep)),
-            ["transitions[0] when.value must be finite JSON data (JSON carries no NaN or Infinity, and only JSON shapes serialize: lists, objects, strings, numbers, booleans, null, and no container nests deeper than 256 levels)"],
-        )
-        within: list[Any] = ["verdict"]
-        for _ in range(10):
-            within = [within]
-        self.assertEqual(validate_factory_machine(machine_with(within)), [])
-
-    def test_guard_rules(self) -> None:
-        def machine_with(when: Any) -> dict[str, Any]:
-            return {
-                "states": [state("a", entry=True, outputs=[{"name": "verdict", "type": "json"}]), state("b")],
-                "transitions": [{"from": "a", "to": "b", "when": when}],
-            }
-
-        unknown_output = machine_with({"output": "missing", "op": "exists"})
-        self.assertEqual(
-            validate_factory_machine(unknown_output),
-            ["transitions[0] when.output 'missing' is not a declared output of state 'a'"],
-        )
-        empty_output = machine_with({"output": "", "op": "exists"})
-        self.assertEqual(
-            validate_factory_machine(empty_output),
-            ["transitions[0] when requires a non-empty output"],
-        )
-        not_object = machine_with("nope")
-        self.assertEqual(validate_factory_machine(not_object), ["transitions[0] when must be an object"])
-        path_on_text = {
-            "states": [
-                state("a", entry=True, outputs=[{"name": "note", "type": "text"}]),
-                state("b"),
-            ],
-            "transitions": [{"from": "a", "to": "b", "when": {"output": "note", "path": "x", "op": "eq", "value": 1}}],
-        }
-        self.assertEqual(
-            validate_factory_machine(path_on_text),
-            ["transitions[0] when.path requires a json output, got text output 'note'"],
-        )
-        bad_op = machine_with({"output": "verdict", "op": "matches", "value": 1})
-        self.assertEqual(
-            validate_factory_machine(bad_op),
-            ["transitions[0] when.op must be one of ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'exists', 'contains'], got 'matches'"],
-        )
-        for op in ("gt", "gte", "lt", "lte"):
-            non_numeric = machine_with({"output": "verdict", "op": op, "value": "1"})
-            self.assertEqual(
-                validate_factory_machine(non_numeric),
-                [f"transitions[0] when.op {op!r} requires a numeric value"],
-                op,
-            )
-        contains_needs_list = machine_with({"output": "verdict", "op": "contains", "value": "x"})
-        self.assertEqual(
-            validate_factory_machine(contains_needs_list),
-            ["transitions[0] when.op 'contains' requires a non-empty list value"],
-        )
-        # Review finding: an empty list is not a legal contains needle.
-        contains_empty_list = machine_with({"output": "verdict", "op": "contains", "value": []})
-        self.assertEqual(
-            validate_factory_machine(contains_empty_list),
-            ["transitions[0] when.op 'contains' requires a non-empty list value"],
-        )
-        eq_rejects_list = machine_with({"output": "verdict", "op": "eq", "value": [1]})
-        self.assertEqual(
-            validate_factory_machine(eq_rejects_list),
-            ["transitions[0] when.op 'eq' requires a scalar value"],
-        )
-        ne_rejects_list = machine_with({"output": "verdict", "op": "ne", "value": [1]})
-        self.assertEqual(
-            validate_factory_machine(ne_rejects_list),
-            ["transitions[0] when.op 'ne' requires a scalar value"],
-        )
-        empty_path = machine_with({"output": "verdict", "path": "", "op": "exists"})
-        self.assertEqual(
-            validate_factory_machine(empty_path),
-            ["transitions[0] when.path must be a non-empty dotted path"],
-        )
-        # Valid guard shapes across every op.
-        for when in (
-            {"output": "verdict", "path": "approved", "op": "eq", "value": False},
-            {"output": "verdict", "path": "approved", "op": "ne", "value": True},
-            {"output": "verdict", "path": "score", "op": "gt", "value": 1.5},
-            {"output": "verdict", "path": "score", "op": "gte", "value": 2},
-            {"output": "verdict", "path": "score", "op": "lt", "value": 0},
-            {"output": "verdict", "path": "score", "op": "lte", "value": -3},
-            {"output": "verdict", "path": "findings", "op": "exists"},
-            {"output": "verdict", "path": "tags", "op": "contains", "value": ["a", "b"]},
-            {"output": "verdict", "op": "exists"},
-        ):
-            self.assertEqual(validate_factory_machine(machine_with(when)), [], repr(when))
-
-    def test_collects_multiple_errors(self) -> None:
-        machine = {
-            "run": {"max_parallel": 99, "failure_policy": "nope"},
-            "states": [
-                {"id": "a", "entry": True, "subagent": "w", "retries": 99},
-                {"id": "b", "subagent": "w", "max_entries": 0},
-            ],
-            "transitions": [{"from": "a", "to": "ghost"}],
-        }
-        self.assertEqual(
-            validate_factory_machine(machine),
-            [
-                "run failure_policy must be one of ['fail_fast', 'continue', 'escalate'], got 'nope'",
-                "run max_parallel must be an integer between 1 and 64",
-                "state a retries must be an integer between 0 and 10",
-                "state b max_entries must be an integer >= 1",
-                "transitions[0] references unknown to-state 'ghost'",
-            ],
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -2149,8 +422,7 @@ class CompileFactoryDagTest(unittest.TestCase):
                 node("c", depends_on=["b"]),
             ]
         }
-        machine, errors = compile_factory_dag(dag)
-        self.assertEqual(errors, [])
+        machine = _compile_dag(dag)
         self.assertEqual(
             machine,
             {
@@ -2165,7 +437,6 @@ class CompileFactoryDagTest(unittest.TestCase):
                 ],
             },
         )
-        self.assertEqual(validate_factory_machine(machine), [])
 
     def test_diamond_compiles_the_fan_in_to_one_join_transition(self) -> None:
         # Review finding: a fan-in node's full effective dependency set
@@ -2187,8 +458,7 @@ class CompileFactoryDagTest(unittest.TestCase):
                 ),
             ],
         }
-        machine, errors = compile_factory_dag(dag)
-        self.assertEqual(errors, [])
+        machine = _compile_dag(dag)
         self.assertEqual(
             machine,
             {
@@ -2216,7 +486,6 @@ class CompileFactoryDagTest(unittest.TestCase):
                 ],
             },
         )
-        self.assertEqual(validate_factory_machine(machine), [])
 
     def test_wide_fan_in_stays_one_join_per_target(self) -> None:
         # 300 predecessors, data edges plus depends_on: the target's compiled
@@ -2227,13 +496,11 @@ class CompileFactoryDagTest(unittest.TestCase):
             depends_on=[f"s{i}" for i in range(0, 300, 2)],
             inputs=[{"name": f"i{i}", "type": "text", "from": f"s{i}.o"} for i in range(1, 300, 2)],
         )
-        machine, errors = compile_factory_dag({"nodes": [*sources, target]})
-        self.assertEqual(errors, [])
+        machine = _compile_dag({"nodes": [*sources, target]})
         self.assertEqual(len(machine["transitions"]), 1)
         join = machine["transitions"][0]
         self.assertEqual(join["to"], "t")
         self.assertEqual(set(join["from"]), {f"s{i}" for i in range(300)})
-        self.assertEqual(validate_factory_machine(machine), [])
 
     def test_control_only_dependency_waits_too(self) -> None:
         # The join carries depends_on-only edges as well: a node with a
@@ -2245,8 +512,7 @@ class CompileFactoryDagTest(unittest.TestCase):
                 node("d", depends_on=["b", "c"], inputs=[{"name": "l", "type": "text", "from": "b.o"}]),
             ]
         }
-        machine, errors = compile_factory_dag(dag)
-        self.assertEqual(errors, [])
+        machine = _compile_dag(dag)
         # c contributes no data (d reads nothing from it), so the join waits
         # for it as a pure control-only parent.
         self.assertEqual(machine["transitions"], [{"from": ["b", "c"], "to": "d"}])
@@ -2258,8 +524,7 @@ class CompileFactoryDagTest(unittest.TestCase):
                 node("b", inputs=[{"name": "i", "type": "text", "from": "a.o"}]),
             ]
         }
-        machine, errors = compile_factory_dag(dag)
-        self.assertEqual(errors, [])
+        machine = _compile_dag(dag)
         self.assertEqual(machine["states"][1]["entry"], False)
         self.assertEqual(machine["transitions"], [{"from": "a", "to": "b"}])
 
@@ -2270,28 +535,14 @@ class CompileFactoryDagTest(unittest.TestCase):
                 node("b", depends_on=["a", "a"], inputs=[{"name": "i", "type": "text", "from": "a.o"}]),
             ]
         }
-        machine, errors = compile_factory_dag(dag)
-        self.assertEqual(errors, [])
+        machine = _compile_dag(dag)
         self.assertEqual(machine["transitions"], [{"from": "a", "to": "b"}])
 
     def test_explicit_empty_depends_on_still_enters(self) -> None:
         dag = {"nodes": [node("a", depends_on=[])]}
-        machine, errors = compile_factory_dag(dag)
-        self.assertEqual(errors, [])
+        machine = _compile_dag(dag)
         self.assertEqual(machine["states"][0]["entry"], True)
         self.assertEqual(machine["transitions"], [])
-
-    def test_invalid_dag_returns_errors_without_a_machine(self) -> None:
-        for bad, expected in (
-            ("nope", "factory dag must be a JSON object"),
-            ({"nodes": "nope"}, "factory dag requires a nodes list"),
-            ({"nodes": []}, "factory dag must declare between 1 and 1024 nodes, got 0"),
-            ({"nodes": [node("a", depends_on=["ghost"])]}, "node a depends on unknown node 'ghost'"),
-        ):
-            machine, errors = compile_factory_dag(bad)
-            self.assertIsNone(machine, repr(bad))
-            self.assertEqual(len(errors), 1, repr(bad))
-            self.assertIn(expected, errors[0])
 
     def test_compiled_dag_and_handwritten_machine_canonicalize_identically(self) -> None:
         dag = {
@@ -2334,69 +585,6 @@ class CompileFactoryDagTest(unittest.TestCase):
             ],
         }
         self.assertEqual(canonicalize_factory_spec(diamond_dag), canonicalize_factory_spec(diamond_machine))
-
-
-class ValidateFactorySpecFormTest(unittest.TestCase):
-    """The unified entry point detects the form first."""
-
-    def test_both_forms_are_rejected_together(self) -> None:
-        both = {"nodes": [node("a")], "states": [state("a", entry=True)]}
-        self.assertEqual(validate_factory_spec(both), ["pass either dag or machine form, not both"])
-        with self.assertRaisesRegex(ValueError, "not both"):
-            canonicalize_factory_spec(both)
-
-    def test_machine_wins_when_states_or_transitions_present(self) -> None:
-        transitions_only = {"transitions": [{"from": "a", "to": "b"}]}
-        self.assertEqual(
-            validate_factory_spec(transitions_only),
-            ["factory machine requires a states list"],
-        )
-
-    def test_dag_wording_without_machine_keys(self) -> None:
-        self.assertEqual(
-            validate_factory_spec({"nodes": "nope"}),
-            ["factory dag requires a nodes list"],
-        )
-
-    def test_validation_reports_errors_and_never_raises(self) -> None:
-        # The write-time dry run touches arbitrary caller JSON: malformed
-        # shapes (unhashable entries, wrong types everywhere) must surface
-        # as error lists, never as raw exceptions (regression: the join
-        # set() dedupe used to raise TypeError on unhashable from entries).
-        hostile = [
-            "str",
-            12,
-            None,
-            {"nodes": "nope"},
-            {"nodes": [None, 5, "str"]},
-            {"nodes": [{"id": {}, "subagent": "w"}]},
-            {"nodes": [{"id": ["x"], "subagent": "w"}]},
-            {"nodes": [{"id": "a", "subagent": {"prompt": 1}}]},
-            {"nodes": [{"id": "a", "subagent": "w", "depends_on": "a"}]},
-            {"nodes": [{"id": "a", "subagent": "w", "depends_on": [{}]}]},
-            {"nodes": [{"id": "a", "subagent": "w", "inputs": "nope"}]},
-            {"nodes": [{"id": "a", "subagent": "w", "inputs": [{"from": 5}]}]},
-            {"nodes": [{"id": "a", "subagent": "w", "outputs": [{"name": {}, "type": "text"}]}]},
-            {"nodes": [{"id": "a", "subagent": "w", "foreach": {"over": 5, "max": "x"}}]},
-            {"states": [{"id": "a", "entry": True, "subagent": "w"}], "transitions": [{"from": {}, "to": "a"}]},
-            {"states": [{"id": "a", "entry": True, "subagent": "w"}], "transitions": [{"from": [{}], "to": "a"}]},
-            {"states": [{"id": "a", "entry": True, "subagent": "w"}], "transitions": [{"from": ["a", {}], "to": "a"}]},
-            {"states": [{"id": "a", "entry": True, "subagent": "w"}], "transitions": [{"from": ["a"], "to": {}}]},
-            {"states": [{"id": "a", "entry": True, "subagent": "w"}], "transitions": [{"from": "a", "to": "a", "when": {"op": "eq", "value": [1]}}]},
-            {"states": [{"id": "a", "entry": True, "subagent": "w", "max_entries": {}}]},
-            {"states": [{"id": "a", "entry": True, "subagent": "w"}], "transitions": {"from": "a"}},
-            {"nodes": [{"id": "a", "subagent": "w"}], "states": [{"id": "b", "entry": True, "subagent": "w"}]},
-        ]
-        for index, spec in enumerate(hostile):
-            result = validate_factory_spec(spec)
-            self.assertIsInstance(result, list, f"spec #{index}")
-            self.assertTrue(all(isinstance(error, str) and error for error in result), f"spec #{index}")
-            self.assertTrue(result, f"hostile spec #{index} must report errors")
-
-
-    def test_non_object_specs_reject_with_dag_wording(self) -> None:
-        for bad in (None, [], "nodes", 42):
-            self.assertEqual(validate_factory_spec(bad), ["factory dag must be a JSON object"], repr(bad))
 
 
 class TopologicalOrderTest(unittest.TestCase):
@@ -2454,40 +642,6 @@ class TopologicalOrderTest(unittest.TestCase):
     def test_stable_order_uses_input_position(self) -> None:
         nodes = [node("b"), node("c"), node("a"), node("d")]
         self.assertEqual(topological_order(nodes), ["b", "c", "a", "d"])
-
-
-class NonQuadraticValidationTest(unittest.TestCase):
-    """Review finding: write-time validation must stay linear in the port
-    count. A rebuild-and-count duplicate check is quadratic, so a state with
-    tens of thousands of ports would block the write."""
-
-    def test_many_outputs_validate_in_linear_time(self) -> None:
-        outputs = [{"name": f"o{i}", "type": "text"} for i in range(8000)]
-        outputs.append({"name": "o1", "type": "json"})  # a duplicate at the end
-        dag = {"nodes": [node("a", outputs=outputs)]}
-        started = time.monotonic()
-        errors = validate_factory_spec(dag)
-        elapsed = time.monotonic() - started
-        self.assertEqual(errors, ["node a declares duplicate output name 'o1'"])
-        self.assertLess(elapsed, 2.0)
-
-    def test_many_inputs_from_one_source_validate_in_linear_time(self) -> None:
-        source = node("src", outputs=[{"name": f"o{i}", "type": "text"} for i in range(3000)])
-        inputs = [{"name": f"i{i}", "type": "text", "from": f"src.o{i}"} for i in range(3000)]
-        inputs.append({"name": "i1", "type": "text", "from": "src.o1"})  # duplicate input name
-        dag = {"nodes": [source, node("dst", inputs=inputs)]}
-        started = time.monotonic()
-        errors = validate_factory_spec(dag)
-        elapsed = time.monotonic() - started
-        self.assertEqual(errors, ["node dst declares duplicate input name 'i1'"])
-        self.assertLess(elapsed, 2.0)
-
-    def test_many_duplicate_outputs_report_once(self) -> None:
-        # The duplicate report is deduplicated too: every repeat of one
-        # name produces exactly one error sentence.
-        outputs = [{"name": "dup", "type": "text"} for _ in range(500)]
-        dag = {"nodes": [node("a", outputs=outputs)]}
-        self.assertEqual(validate_factory_spec(dag), ["node a declares duplicate output name 'dup'"])
 
 
 class ChildNameTest(unittest.TestCase):
@@ -2669,21 +823,20 @@ class FactoryHelpTest(unittest.TestCase):
         # fact-checked against the machine-library code (parse/import
         # gate/run fallback).
         self.assertIn(
-            "The machine library: machines are `MACHINE.md` files (frontmatter plus "
-            "one fenced `machine-spec` block), one directory per machine, resolved "
-            "from two levels — the bundled seeds shipped inside the runtime "
-            "(visible in every install; `PRIME_AGENT_MACHINES_DIR` redirects the "
-            "level at a team directory) first, the personal `machines/` library "
-            "under the agent dir second",
+            "The machine library: one folder per machine, either a machine directory "
+            "(`machine.toml`) or a `MACHINE.md` file (frontmatter plus one fenced "
+            "`machine-spec` block), resolved from two levels — the bundled seeds "
+            "shipped inside the runtime (visible in every install; "
+            "`PRIME_AGENT_MACHINES_DIR` redirects the level at a team directory) "
+            "first, the personal `machines/` library under the agent dir second",
             flat,
         )
         self.assertIn(
             "`prime-agent factory list | import | export` manages them: list shows "
-            "only what parses and validates (broken files print as warnings), "
-            "import runs the same write-time validation as a stored spec so an "
-            "invalid machine never persists, and export copies a library machine "
-            "verbatim to a fresh path (an existing target is refused, never "
-            "overwritten)",
+            "what loads (broken folders print as warnings), import checks the spec "
+            "like a stored one so an invalid machine never persists, and export "
+            "copies a library MACHINE.md verbatim to a fresh path (an existing "
+            "target is refused, never overwritten)",
             flat,
         )
         self.assertIn(
@@ -2696,25 +849,6 @@ class FactoryHelpTest(unittest.TestCase):
             "The bundled seeds are `builder`, `pr-manager`, and `review-sweep`", flat
         )
 
-        # The TUI page paragraph names the renamed surfaces: the machines
-        # page and the dock's `⚙ N machines` group — while /factory,
-        # Ctrl+F, and the rlm.factory calls stay frozen.
-        self.assertIn("The TUI machines page lists every library machine", flat)
-        self.assertIn(
-            "the activity dock's `⚙ N machines` group or a bare `/factory`", flat
-        )
-        self.assertIn("run page to machines page to wherever you came from", flat)
-        # The same paragraph carries the page's post-#89 facts: the
-        # roster nests every session's active runs (live-first), and
-        # Enter routes by ownership — only this session's run opens the
-        # run page; another session's run reports its owner.
-        self.assertIn(
-            "nests every session's active runs under their machine, machines "
-            "with a live run first",
-            flat,
-        )
-        self.assertIn("Enter on this session's run opens the run page", flat)
-        self.assertIn("another session's run names its owner instead", flat)
 
         # The configured inline subagent name contract.
         self.assertIn("The optional `name` labels the spawned children", flat)
@@ -2967,9 +1101,11 @@ class FakeHost:
         self.gates: dict[tuple[str, int], asyncio.Event] = {}
         self.gate_entries: dict[tuple[str, int], asyncio.Event] = {}
         self._call_indices: dict[str, int] = {}
-        # factory.compile replies by machine directory path (the Rust
-        # loader's answer, scripted).
+        # factory.compile replies by machine directory path or library
+        # name (the Rust loader's answer, scripted).
         self.compiled: dict[str, dict[str, Any]] = {}
+        # factory.describe replies by library name (the drill-in's template).
+        self.described: dict[str, dict[str, Any]] = {}
         # Emit-state children: with session_root set, each spawn gets a real
         # session dir; ``emitted[node]`` is written there as the child's
         # accepted outputs at spawn, and ``on_message`` runs on every
@@ -2979,6 +1115,11 @@ class FakeHost:
         self.on_message: Callable[[dict[str, Any]], None] | None = None
         self.check_errors: dict[str, str] = {}
         self.factory_task_busy_until_collect: dict[str, int] = {}
+        self.deleted: dict[str, dict[str, Any]] = {}
+        # factory.validate answers no errors and the Rust max_transitions
+        # bound unless a test scripts them.
+        self.validate_errors: list[str] = []
+        self.max_transitions_bound = 10_000
 
     def gate(self, request_type: str, call_number: int) -> asyncio.Event:
         """Suspend the call_number-th call of that type on a returned event."""
@@ -3087,7 +1228,7 @@ class FakeHost:
             session_dir = f"/tmp/{child_id}"
             if self.session_root is not None:
                 session_dir = str(self.session_root / child_id)
-                Path(session_dir).mkdir(parents=True)
+                Path(session_dir).mkdir(parents=True, exist_ok=True)
                 if node_id in self.emitted:
                     Path(session_dir, FACTORY_OUTPUTS_FILE).write_text(
                         json.dumps(self.emitted[node_id]), encoding="utf-8"
@@ -3106,8 +1247,21 @@ class FakeHost:
             results = []
             for target in payload["targets"]:
                 child = self.children.get(target)
+                if target in self.deleted:
+                    # The real host answers a deleted factory child with a
+                    # settled cancelled envelope that owns no background jobs.
+                    results.append(
+                        self._entry(
+                            child_id=target,
+                            name=self.deleted[target]["name"],
+                            status="cancelled",
+                            settled=True,
+                            error="deleted",
+                        )
+                    )
+                    continue
                 if child is None:
-                    continue  # deleted children vanish from collect results
+                    continue
                 outcome = (
                     self.child_outcomes.get(target)
                     or self.outcomes.get(child["node"])
@@ -3156,6 +1310,8 @@ class FakeHost:
         if request_type == "rlm.delete_subagent":
             target = payload["target"]
             child = self.children.pop(target, None)
+            if child is not None:
+                self.deleted[target] = child
             # The real host's delete receipt reports the row as cancelled
             # (a live child's delete settles it cancelled), so the kernel's
             # payload validation sees the same shape it sees in production.
@@ -3171,8 +1327,18 @@ class FakeHost:
         if request_type == "factory.progress":
             self.notices.append(payload)
             return {}
-        if request_type in ("factory.compile", "factory.describe"):
-            return self.compiled[(payload or {})["path"]]
+        if request_type == "factory.compile":
+            key = (payload or {}).get("path") or (payload or {}).get("name")
+            if key not in self.compiled:
+                raise RuntimeError(f"no library machine named {key!r} (machines: none)")
+            return self.compiled[key]
+        if request_type == "factory.describe":
+            name = (payload or {}).get("name")
+            if name not in self.described:
+                raise RuntimeError(f"no library machine named {name!r} (machines: none)")
+            return self.described[name]
+        if request_type == "factory.validate":
+            return {"errors": list(self.validate_errors), "max_transitions": self.max_transitions_bound}
         if request_type == "agent_message.send":
             if self.on_message is not None:
                 self.on_message(payload or {})
@@ -3193,6 +1359,24 @@ class DeleteFailsHost(FakeHost):
             self.calls.append((request_type, payload or {}))
             raise RuntimeError("delete_subagent: child already gone")
         return await super().__call__(request_type, payload)
+
+
+class StaleCollectHost(FakeHost):
+    """FakeHost whose ``stale_collect``-th collect computes its results, then
+    suspends until ``release`` is set: the caller reads them stale."""
+
+    def __init__(self, clock: "FakeClock | None" = None, *, stale_collect: int):
+        super().__init__(clock=clock)
+        self.stale_collect = stale_collect
+        self.computed = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def __call__(self, request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        result = await super().__call__(request_type, payload)
+        if request_type == "rlm.collect" and self.collects == self.stale_collect:
+            self.computed.set()
+            await self.release.wait()
+        return result
 
 
 class LateAnswerHost(FakeHost):
@@ -3541,10 +1725,11 @@ class FactoryExecutorTest(_ExecutorTestCase):
                 ]
             },
         )
+        self.host.validate_errors = ["factory dag must declare at least one node"]
         for spec_id in ("empty", "cyclic"):
             with self.assertRaisesRegex(ValueError, "factory"):
                 await self.start(spec_id)
-        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.host.calls_of("rlm.run"), [])
 
     @async_test
     async def test_run_lists_all_missing_subagent_references(self) -> None:
@@ -3561,7 +1746,7 @@ class FactoryExecutorTest(_ExecutorTestCase):
             await self.start()
         self.assertIn("ghost-a", str(ctx.exception))
         self.assertIn("ghost-b", str(ctx.exception))
-        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.host.calls_of("rlm.run"), [])
 
     @async_test
     async def test_run_rejects_unknown_spec(self) -> None:
@@ -4547,6 +2732,25 @@ class FactoryExecutorTest(_ExecutorTestCase):
     # -- failure policies ---------------------------------------------------------
 
     @async_test
+    async def test_a_busy_owner_adds_no_poll_sleep_while_another_child_runs(self) -> None:
+        # The collect of the running child already waits, so the owner's
+        # background work adds no extra sleep on top of it.
+        self.host.outcomes["a"] = {"status": "done", "answer": "a", "factory_task_busy": True}
+        self.host.outcomes["b"] = {"status": "running"}
+        self.store_factory(
+            {"nodes": [{"id": "a", "subagent": "worker"}, {"id": "b", "subagent": "worker"}]}
+        )
+        held = self.host.gate("rlm.collect", 4)
+        result = await self.start()
+        await self.host.gate_entered("rlm.collect", 4).wait()
+        self.host.outcomes["a"]["factory_task_busy"] = False
+        self.host.outcomes["b"] = {"status": "done", "answer": "b"}
+        held.set()
+        status = await self.settle(result)
+        self.assertEqual(status["state"], "done")
+        self.assertNotIn(factory_module.REPAIR_POLL_SECONDS, self.sleeps.sleeps)
+
+    @async_test
     async def test_fail_fast_cancels_running_children(self) -> None:
         self.host.outcomes["a"] = {"status": "error", "error": "boom"}
         self.host.outcomes["b"] = {"status": "running"}
@@ -5488,6 +3692,24 @@ class FactoryExecutorTest(_ExecutorTestCase):
         kinds = [event["kind"] for event in status["events"]]
         self.assertLess(kinds.index("cancelled"), kinds.index("run_stopped"))
         self.assertNotIn("spawned", kinds[kinds.index("run_stopped") + 1 :])
+
+    @async_test
+    async def test_stop_during_an_in_flight_admission_that_fails_finishes_the_stop(self) -> None:
+        # stop() waits for the in-flight spawn; when that spawn fails, no
+        # child exists and the run must not stay stopping.
+        self.host.rate_limit_first["a"] = 2
+        spawn_gate = self.host.gate("rlm.run", 2)
+        gate_entered = self.host.gate_entered("rlm.run", 2)
+        self.store_factory({"nodes": [{"id": "a", "subagent": "worker"}]})
+        result = await self.start()
+        await gate_entered.wait()
+        stopped = await rlm_module.rlm.factory.stop(result["run_id"])
+        self.assertEqual(stopped["state"], "stopping")
+        spawn_gate.set()  # the admission fails into a stopping run
+        await self.executor._runs[result["run_id"]].task
+        status = await rlm_module.rlm.factory.status(result["run_id"])
+        self.assertEqual(status["state"], "stopped")
+        self.assertEqual(self.host.deleted_targets(), [])
 
     @async_test
     async def test_stop_during_admission_backoff_cancels_the_instance(self) -> None:
@@ -7056,6 +5278,10 @@ class FactoryExecutorTest(_ExecutorTestCase):
             dep["entries"][0]["error"],
         )
         self.assertEqual(self.host.spawn_calls("dep"), [])
+        node = await self.executor.activity(
+            {"action": "node", "runId": result["run_id"], "specId": "dep"}
+        )
+        self.assertEqual(node["entry"]["error"], dep["entries"][0]["error"])
 
     @async_test
     async def test_machine_optional_input_over_a_settled_source_with_no_captured_value_binds_the_null_sentinel(self) -> None:
@@ -7453,111 +5679,6 @@ def slow(inputs):
 
 
 class FactoryNodeActivityTest(_ExecutorTestCase):
-    @async_test
-    async def test_node_activity_reports_run_template_before_and_after_entry(self) -> None:
-        prompt = "Template α"
-        self.harness.create_subagent("Template worker", prompt, id="template-worker")
-        for source in ("inline", "reference"):
-            for cap in (len(prompt.encode("utf-8")), len(prompt.encode("utf-8")) - 1):
-                with self.subTest(source=source, cap=cap), patch.object(
-                    factory_module, "NODE_PROMPT_CAP", cap
-                ):
-                    spec_id = f"template-{source}-{cap}"
-                    self.host.outcomes["block"] = {"status": "running"}
-                    self.store_machine({
-                        "states": [
-                            {"id": "block", "entry": True, "subagent": "worker"},
-                            {"id": "work", "subagent": (
-                                {"prompt": prompt} if source == "inline" else "template-worker"
-                            )},
-                        ],
-                        "transitions": [{"from": "block", "to": "work"}],
-                    }, spec_id=spec_id)
-                    result = await self.start(spec_id)
-                    request = {"action": "node", "runId": result["run_id"], "specId": "work"}
-                    expected = prompt.encode("utf-8")[:cap].decode("utf-8", errors="ignore")
-                    before = await self.executor.activity(request)
-                    self.assertIsNone(before["entry"])
-                    self.assertEqual(
-                        (before["template"], before["templateTruncated"]),
-                        (expected, cap < len(prompt.encode("utf-8"))),
-                    )
-
-                    self.host.outcomes["block"] = {"status": "done", "answer": "ready"}
-                    await self.executor._runs[result["run_id"]].task
-                    after = await self.executor.activity(request)
-                    self.assertIsNotNone(after["instance"])
-                    self.assertEqual(
-                        (after["template"], after["templateTruncated"]),
-                        (expected, cap < len(prompt.encode("utf-8"))),
-                    )
-
-    @async_test
-    async def test_node_activity_flags_same_prefix_answer_growth_past_cap(self) -> None:
-        answer = "x" * ANSWER_BINDING_CAP
-        self.host.outcomes["work"] = {"status": "done", "answer": answer}
-        refresh = self.host.gate("rlm.collect", 2)
-        self.store_factory({"nodes": [
-            self.node("work", outputs=[{"name": "out", "type": "json"}]),
-        ]})
-        result = await self.start()
-        await self.host.gate_entered("rlm.collect", 2).wait()
-        request = {"action": "node", "runId": result["run_id"], "specId": "work"}
-        initial = await self.executor.activity(request)
-        self.assertEqual(initial["instance"]["answer"], answer)
-        self.assertFalse(initial["instance"]["answerTruncated"])
-
-        self.host.outcomes["work"]["answer"] = answer + "more"
-        refresh.set()
-        await self.executor._runs[result["run_id"]].task
-        refreshed = await self.executor.activity(request)
-        self.assertEqual(refreshed["instance"]["answer"], answer)
-        self.assertTrue(refreshed["instance"]["answerTruncated"])
-
-    @async_test
-    async def test_node_activity_tracks_subagent_answer_truncation_at_capture(self) -> None:
-        long_answer = "x" * (ANSWER_BINDING_CAP + 1)
-        clipped = long_answer[:ANSWER_BINDING_CAP]
-        cases = {
-            "done": (clipped, True, False),
-            "provisional": (clipped, True, True),
-            "refresh": (clipped, True, False),
-            "retry-short": ("short", False, False),
-            # The retry's exit carries no text: the clipped provisional
-            # answer and its warning both stay.
-            "retry-silent": (clipped, True, True),
-        }
-        for capture, expected in cases.items():
-            with self.subTest(capture=capture):
-                host = (
-                    LateAnswerHost(clock=self.clock, late_children={"child-1"})
-                    if capture == "refresh" else FakeHost(clock=self.clock)
-                )
-                host.outcomes["work"] = {"status": "done", "answer": long_answer}
-                if capture in ("provisional", "retry-short", "retry-silent"):
-                    host.child_outcomes["child-1"] = {
-                        "status": "error", "error": "task exited", "answer": long_answer,
-                    }
-                if capture == "retry-short":
-                    host.child_outcomes["child-2"] = {"status": "done", "answer": "short"}
-                if capture == "retry-silent":
-                    host.child_outcomes["child-2"] = {"status": "error", "error": "task exited"}
-                spec_id = f"capture-{capture}"
-                self.store_factory({"run": {"failure_policy": "continue"}, "nodes": [
-                    self.node("work", retries=1 if capture.startswith("retry") else 0,
-                              outputs=[{"name": "out", "type": "text"}]),
-                ]}, spec_id=spec_id)
-                with patch.object(rlm_module, "host_request", host):
-                    result = await self.start(spec_id)
-                    await self.executor._runs[result["run_id"]].task
-                reply = await self.executor.activity({
-                    "action": "node", "runId": result["run_id"], "specId": "work",
-                })
-                self.assertEqual(
-                    (reply["instance"]["answer"], reply["instance"]["answerTruncated"],
-                     reply["instance"]["provisional"]),
-                    expected,
-                )
 
     @async_test
     async def test_node_activity_reports_resolved_subagent_inputs(self) -> None:
@@ -7640,35 +5761,6 @@ class FactoryPythonStateTest(_ExecutorTestCase):
 
     def node_status(self, status: dict[str, Any], node_id: str) -> dict[str, Any]:
         return next(entry for entry in status["nodes"] if entry["id"] == node_id)
-
-    @async_test
-    async def test_node_activity_flags_python_answer_clipped_before_reporting(self) -> None:
-        outputs = {"items": ["a", "b"], "mode": "go"}
-        answer = json.dumps(outputs, separators=(",", ":"))
-        for cap in (len(answer) - 1, len(answer)):
-            with self.subTest(cap=cap), patch.object(factory_module, "ANSWER_BINDING_CAP", cap):
-                spec_id = f"cap-{cap}"
-                self.store_machine({"states": [{
-                    "id": "plan", "entry": True, "python": self.py("plan"),
-                    "outputs": [
-                        {"name": "items", "type": "json"},
-                        {"name": "mode", "type": "text"},
-                    ],
-                }]}, spec_id=spec_id)
-                result = await self.start(spec_id)
-                status = await self.finish(result)
-                self.assertEqual(status["state"], "done")
-                reply = await self.executor.activity({
-                    "action": "node", "runId": result["run_id"], "specId": "plan",
-                })
-                self.assertEqual(
-                    (reply["instance"]["answer"], reply["instance"]["answerTruncated"]),
-                    (answer[:cap], len(answer) > cap),
-                )
-                # A python state declares no prompt: the reply sends no
-                # template, so the view keeps its "no prompt template" text.
-                self.assertIsNone(reply["template"])
-                self.assertEqual(json.loads(reply["entry"]["outputs"]), outputs)
 
     @async_test
     async def test_python_states_route_and_bind_like_agent_states(self) -> None:
@@ -7805,6 +5897,29 @@ class FactoryPythonStateTest(_ExecutorTestCase):
         self.assertEqual(self.host.spawn_calls("build"), [])
 
     @async_test
+    async def test_a_node_file_named_like_a_loaded_stdlib_module_runs(self) -> None:
+        nodes = Path(os.getcwd(), "nodes")
+        nodes.mkdir()
+        (nodes / "select.py").write_text("def pick(inputs):\n    return {'picked': 'a'}\n", encoding="utf-8")
+        self.store_machine(
+            {
+                "states": [
+                    {
+                        "id": "pick",
+                        "entry": True,
+                        "python": {"import": "select", "callable": "pick", "path": str(nodes)},
+                        "outputs": [{"name": "picked", "type": "text"}],
+                    }
+                ],
+            }
+        )
+        result = await self.start()
+        status = await self.finish(result)
+
+        self.assertEqual(status["state"], "done")
+        self.assertEqual(self.executor._runs[result["run_id"]].states["pick"].entries[0].outputs, {"picked": "a"})
+
+    @async_test
     async def test_failed_calls_retry_then_apply_the_failure_policy(self) -> None:
         for callable_name, expected in (
             ("boom", "python state exited with code 1: "),
@@ -7927,16 +6042,16 @@ class FactoryMachineDirectoryTest(_ExecutorTestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        self.library = user_machines_dir()
-        self.machine_dir = self.library / "review"
+        self.machine_dir = Path(os.environ["PRIME_AGENT_CODING_AGENT_DIR"]) / "machines" / "review"
         (self.machine_dir / "nodes").mkdir(parents=True)
         (self.machine_dir / "machine.toml").write_text("format = 1\n", encoding="utf-8")
         (self.machine_dir / "nodes" / "review_nodes.py").write_text(
             "def plan(inputs):\n    return {'items': [inputs['task'], inputs['max_loc']]}\n",
             encoding="utf-8",
         )
-        self.host.compiled[str(self.machine_dir)] = {
+        self.host.compiled["review"] = {
             "name": "review",
+            "path": str(self.machine_dir),
             "version": 3,
             "description": "Plan and review",
             "author": None,
@@ -7975,7 +6090,7 @@ class FactoryMachineDirectoryTest(_ExecutorTestCase):
         self.assertEqual(result["machine_path"], str(self.machine_dir))
         self.assertEqual(
             self.host.calls_of("factory.compile"),
-            [{"path": str(self.machine_dir), "params": {"task": "ship it"}}],
+            [{"name": "review", "params": {"task": "ship it"}}],
         )
         # The python state imported from the directory and received the
         # params; the prompt rendered both, and no unused param was
@@ -7987,18 +6102,20 @@ class FactoryMachineDirectoryTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_project_factory_directory_is_refused(self) -> None:
-        project = self.library.parent / "proj" / ".prime" / "machines" / "draft"
+        root = self.machine_dir.parent.parent
+        project = root / "proj" / ".prime" / "machines" / "draft"
         project.mkdir(parents=True)
         (project / "machine.toml").write_text("format = 1\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Project factories run through the Captain after approval"):
             await rlm_module.rlm.factory.run(str(project))
         self.assertEqual(self.host.calls_of("factory.compile"), [])
         # A copy outside such a tree (the Captain's approved run copy) still runs.
-        copy = self.library.parent / "captains" / "runs" / "m1" / "machine" / "review"
+        copy = root / "captains" / "runs" / "m1" / "machine" / "review"
         copy.parent.mkdir(parents=True)
         import shutil
         shutil.copytree(self.machine_dir, copy)
-        self.host.compiled[str(copy)] = self.host.compiled[str(self.machine_dir)]
+        copy = copy.resolve()
+        self.host.compiled[str(copy)] = {**self.host.compiled["review"], "path": str(copy)}
         self.host.outcomes["work"] = {"status": "done", "answer": "done"}
         result = await rlm_module.rlm.factory.run(str(copy), params={"task": "ship it"})
         self.assertEqual(result["machine_path"], str(copy))
@@ -8009,70 +6126,23 @@ class FactoryMachineDirectoryTest(_ExecutorTestCase):
         with self.assertRaisesRegex(ValueError, "params apply to machine directories"):
             await rlm_module.rlm.factory.run("sw", params={"task": "x"})
 
-    def test_directories_resolve_per_level_before_machine_files(self) -> None:
-        repo = self.library.parent / "repo"
-        user = self.library
-        bundled = repo_machines_dir() / "builder" / MACHINE_FILE_NAME
-        (repo / "builder").mkdir(parents=True)
-        shutil.copy(bundled, repo / "builder" / MACHINE_FILE_NAME)
-        (user / "builder").mkdir()
-        (user / "builder" / "machine.toml").write_text("format = 1\n", encoding="utf-8")
-        (repo / "both").mkdir()
-        (repo / "both" / MACHINE_FILE_NAME).write_text("broken", encoding="utf-8")
-        (repo / "both" / "machine.toml").write_text("format = 1\n", encoding="utf-8")
-        resolve = lambda name: _resolve_machine_dir(name, repo_dir=repo, user_dir=user)  # noqa: E731
-        # A valid MACHINE.md at an earlier level keeps its name.
-        self.assertIsNone(resolve("builder"))
-        self.assertEqual(resolve("review"), user / "review")
-        self.assertEqual(resolve("both"), repo / "both")
-        self.assertIsNone(resolve("absent"))
-
-
-class FactoryMachineDirectoryAssetsTest(_ExecutorTestCase):
-    """A machine-directory run binds an asset input from the directory's
-    assets/ tree and reads each asset one time in the run."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.machine_dir = user_machines_dir() / "outline-draft"
-        (self.machine_dir / "assets").mkdir(parents=True)
-        (self.machine_dir / "machine.toml").write_text("format = 1\n", encoding="utf-8")
-        (self.machine_dir / "assets" / "style.md").write_text("Be brief.", encoding="utf-8")
-
-    def compiled(self, asset: str) -> None:
-        self.host.compiled[str(self.machine_dir)] = {
-            "name": "outline-draft",
-            "version": 1,
-            "description": "Outline, then draft",
-            "author": None,
-            "spec": {
-                "run": {},
-                "states": [
-                    {"id": "draft", "entry": True, "subagent": {"prompt": "Draft. Style: {style}"},
-                     "inputs": [{"name": "style", "type": "text", "from": asset}]},
-                ],
-                "transitions": [],
-            },
-        }
+    @async_test
+    async def test_a_run_asks_the_host_validator_before_it_starts(self) -> None:
+        spec = {"run": {"max_parallel": 65}, "states": [state("a", entry=True)]}
+        self.store_machine(spec)
+        self.host.validate_errors = ["run max_parallel must be an integer between 1 and 64"]
+        with self.assertRaisesRegex(ValueError, "run max_parallel must be an integer between 1 and 64"):
+            await rlm_module.rlm.factory.run("sw")
+        self.assertEqual(self.host.calls_of("factory.validate"), [{"spec": spec}])
+        self.assertEqual(self.host.calls_of("rlm.run"), [])
 
     @async_test
-    async def test_the_run_binds_the_asset_text_into_the_prompt(self) -> None:
-        self.compiled("assets/style.md")
-        self.host.outcomes["draft"] = {"status": "done", "answer": "done"}
-        result = await rlm_module.rlm.factory.run("outline-draft")
-        run = self.executor._runs[result["run_id"]]
-        await run.task
-
-        self.assertEqual((await rlm_module.rlm.factory.status(result["run_id"]))["state"], "done")
-        self.assertEqual([call["prompt"] for call in self.host.spawn_calls("draft")], ["Draft. Style: Be brief."])
-        self.assertEqual(run.assets, {"assets/style.md": "Be brief."})
-
-    @async_test
-    async def test_a_dot_dot_asset_fails_the_run_before_it_starts(self) -> None:
-        self.compiled("assets/../machine.toml")
-        with self.assertRaisesRegex(ValueError, "'assets/../machine.toml' must be a relative path inside"):
-            await rlm_module.rlm.factory.run("outline-draft")
-        self.assertEqual(self.executor._runs, {})
+    async def test_the_default_max_transitions_is_capped_at_the_host_bound(self) -> None:
+        # Two states default to 20 transitions; the host's bound caps it.
+        self.store_machine({"states": [state("a", entry=True), state("b")], "transitions": [{"from": "a", "to": "b"}]})
+        self.host.max_transitions_bound = 15
+        result = await rlm_module.rlm.factory.run("sw")
+        self.assertEqual(self.executor._runs[result["run_id"]].max_transitions, 15)
 
 
 class FactoryEmitTest(_ExecutorTestCase):
@@ -8362,6 +6432,114 @@ class FactoryEmitTest(_ExecutorTestCase):
         self.assertEqual(len(self.host.spawn_calls("build")), 1)
 
     @async_test
+    async def test_a_background_work_hold_tells_the_parent_once_and_ends_with_the_work(self) -> None:
+        self.host.emitted["design"] = {"design": "the design", "risk": "low"}
+        self.host.outcomes["design"]["factory_task_busy"] = True
+        owner_poll = self.host.gate("rlm.collect", 3)
+        started = await self.start()
+        await self.host.gate_entered("rlm.collect", 3).wait()
+
+        held = [notice for notice in self.host.notices if notice["kind"] == factory_module.TASK_WORK_HELD]
+        self.assertEqual(len(held), 1)
+        [design] = self.executor._runs[started["run_id"]].states["design"].entries[0].instances
+        self.assertIn(design.child_name, held[0]["detail"])
+        self.assertEqual(self.host.spawn_calls("build"), [])
+
+        self.host.outcomes["design"]["factory_task_busy"] = False
+        owner_poll.set()
+        status = await self.settle(started)
+        self.assertEqual(status["state"], "done")
+        self.assertEqual(len(self.host.spawn_calls("build")), 1)
+
+    @async_test
+    async def test_each_settled_childs_background_work_hold_is_announced(self) -> None:
+        self.store_machine(
+            {
+                "states": [state("a", entry=True), state("b", entry=True), state("c")],
+                "transitions": [{"from": ["a", "b"], "to": "c"}],
+            },
+            spec_id="holds",
+        )
+        self.host.outcomes["a"] = {"status": "done", "answer": "a", "factory_task_busy": True}
+        self.host.outcomes["b"] = {"status": "done", "answer": "b", "factory_task_busy": True}
+        owner_poll = self.host.gate("rlm.collect", 3)
+        started = await self.start("holds")
+        await self.host.gate_entered("rlm.collect", 3).wait()
+        held = [notice for notice in self.host.notices if notice["kind"] == factory_module.TASK_WORK_HELD]
+        self.assertEqual(len(held), 2, held)
+
+        self.host.outcomes["a"]["factory_task_busy"] = False
+        self.host.outcomes["b"]["factory_task_busy"] = False
+        owner_poll.set()
+        status = await self.settle(started)
+        self.assertEqual(status["state"], "done")
+
+    @async_test
+    async def test_a_repaired_child_that_keeps_background_work_is_announced(self) -> None:
+        self.host.emitted["design"] = {"design": "the design"}
+        self.host.outcomes["design"] = {"status": "done", "factory_task_busy": False}
+
+        def repair(payload: dict[str, Any]) -> None:
+            (self.host.session_root / "child-1" / FACTORY_OUTPUTS_FILE).write_text(
+                json.dumps({"design": "the design", "risk": "high"}), encoding="utf-8"
+            )
+            self.host.outcomes["design"]["factory_task_busy"] = True  # a job outlives the repair
+
+        self.host.on_message = repair
+        later_poll = self.host.gate("rlm.collect", 4)
+        started = await self.start()
+        await self.host.gate_entered("rlm.collect", 4).wait()
+
+        held = [notice for notice in self.host.notices if notice["kind"] == factory_module.TASK_WORK_HELD]
+        self.assertEqual(len(held), 1, self.host.notices)
+        self.assertEqual(self.host.spawn_calls("build"), [])
+        self.host.outcomes["design"]["factory_task_busy"] = False
+        later_poll.set()
+        status = await self.settle(started)
+        self.assertEqual(status["state"], "done")
+
+    @async_test
+    async def test_deleting_the_held_child_starts_the_next_state(self) -> None:
+        self.host.emitted["design"] = {"design": "the design", "risk": "low"}
+        self.host.outcomes["design"]["factory_task_busy"] = True
+        owner_poll = self.host.gate("rlm.collect", 2)
+        started = await self.start()
+        await self.host.gate_entered("rlm.collect", 2).wait()
+
+        await rlm_module.rlm.delete_subagent("child-1")
+        owner_poll.set()
+        status = await self.settle(started)
+
+        self.assertEqual(status["state"], "done")
+        self.assertEqual(len(self.host.spawn_calls("build")), 1)
+
+    @async_test
+    async def test_a_stale_owner_poll_cannot_reopen_a_stopped_run(self) -> None:
+        # stop() lands while an owner poll's busy result is in flight.
+        stale = StaleCollectHost(clock=self.clock, stale_collect=3)
+        stale.session_root = self.host.session_root
+        stale.outcomes = self.host.outcomes
+        self.host = stale
+        repatch = patch.object(rlm_module, "host_request", self.host)
+        repatch.start()
+        self.addCleanup(repatch.stop)
+        self.host.emitted["design"] = {"design": "the design", "risk": "low"}
+        self.host.outcomes["design"]["factory_task_busy"] = True
+        started = await self.start()
+        run = self.executor._runs[started["run_id"]]
+        await self.host.computed.wait()
+
+        await rlm_module.rlm.factory.stop(started["run_id"])
+        self.host.release.set()
+        await run.task
+
+        [design] = run.states["design"].entries[0].instances
+        self.assertEqual(
+            (run.state, design.status, design.factory_task_activity),
+            ("stopped", "cancelled", "idle"),
+        )
+
+    @async_test
     async def test_valid_emit_with_unverified_activity_is_stored_but_holds_successor(self) -> None:
         self.host.emitted["design"] = {"design": "the design", "risk": "low"}
         self.host.outcomes["design"]["factory_task_busy"] = None
@@ -8442,9 +6620,11 @@ class FactoryEmitTest(_ExecutorTestCase):
         self.host.emitted["design"] = {"design": "the design"}
         self.host.factory_task_busy_until_collect["design"] = 2
         repair_sent_after_collect = []
+        sleeps_before_repair = []
 
         def repair(payload: dict[str, Any]) -> None:
             repair_sent_after_collect.append(self.host.collects)
+            sleeps_before_repair.append(list(self.sleeps.sleeps))
             child_dir = self.host.session_root / "child-1"
             (child_dir / FACTORY_OUTPUTS_FILE).write_text(
                 json.dumps({"design": "the design", "risk": "high"}), encoding="utf-8"
@@ -8456,6 +6636,9 @@ class FactoryEmitTest(_ExecutorTestCase):
         self.assertEqual(status["state"], "done", status)
         self.assertGreaterEqual(repair_sent_after_collect[0], 3)
         self.assertEqual(len(self.host.spawn_calls("design")), 1)
+        # The settled child's collect returned at once, so the wait for its
+        # background work is a poll interval, never a tight loop.
+        self.assertEqual(sleeps_before_repair[0], [factory_module.REPAIR_POLL_SECONDS] * 2)
 
     @async_test
     async def test_unknown_task_activity_pauses_unverified_without_replacing_child(self) -> None:
@@ -8479,28 +6662,31 @@ class FactoryEmitTest(_ExecutorTestCase):
         self.assertEqual(len(self.host.deleted_targets()), 0)
         self.assertEqual(len(self.host.calls_of("agent_message.send")), 1)
         self.assertIn("factory_task_activity_unverified", [event["kind"] for event in status["events"]])
+        notices = self.host.calls_of("factory.progress")
+        self.assertEqual([notice["kind"] for notice in notices], ["paused"])
+        self.assertIn("UNVERIFIED", notices[0]["detail"])
 
         stopped = await rlm_module.rlm.factory.stop(started["run_id"])
         self.assertEqual(stopped["state"], "stopped")
         self.assertNotIn("child-1", self.host.children)
 
     @async_test
-    async def test_active_repair_is_not_failed_at_the_wall_deadline(self) -> None:
+    async def test_a_repair_turn_that_runs_long_is_decided_only_when_it_ends(self) -> None:
         self.host.emitted["design"] = {"design": "the design"}
         self.host.outcomes["design"] = {"status": "done", "factory_task_busy": False}
 
         def repair(payload: dict[str, Any]) -> None:
-            self.host.outcomes["design"]["factory_task_busy"] = True
+            self.host.outcomes["design"]["factory_task_busy"] = True  # the repair turn runs
 
         self.host.on_message = repair
         started = await self.start()
         run = self.executor._runs[started["run_id"]]
-        deadline = self.clock.now + factory_module.REPAIR_WAIT_SECONDS
-        await self.wait_until(lambda: self.clock.now >= deadline or run.state != "running")
+        hour_later = self.clock.now + 3600
+        await self.wait_until(lambda: self.clock.now >= hour_later or run.state != "running")
 
         self.assertEqual(run.state, "running", run.last_error)
         self.assertEqual(len(self.host.spawn_calls("design")), 1)
-        self.host.outcomes["design"]["factory_task_busy"] = False
+        self.host.outcomes["design"]["factory_task_busy"] = False  # the repair turn ended
         await run.task
         status = await rlm_module.rlm.factory.status(started["run_id"])
         self.assertEqual(status["state"], "paused")
@@ -8510,7 +6696,12 @@ class FactoryEmitTest(_ExecutorTestCase):
     @async_test
     async def test_a_child_still_owing_after_the_repair_fails_without_a_new_child(self) -> None:
         self.host.emitted["design"] = {"design": "the design"}
+        started_at = self.clock.now
         status = await self.finish()
+
+        # The repair turn ended (the child reads idle), so the verdict
+        # comes at the next read, not after a fixed wait.
+        self.assertLess(self.clock.now - started_at, 2 * factory_module.REPAIR_POLL_SECONDS)
 
         self.assertEqual(status["state"], "paused")
         self.assertEqual(len(self.host.spawn_calls("design")), 1)
@@ -8535,75 +6726,13 @@ class FactoryEmitTest(_ExecutorTestCase):
         self.assertNotIn("child-1", self.host.children)
         self.assertEqual(len(self.host.spawn_calls("design")), 2)
 
-    @async_test
-    async def test_repairing_child_error_settle_fails_without_waiting_the_wall_deadline(self) -> None:
-        self.host.emitted["design"] = {"design": "the design"}
-        self.host.outcomes["design"] = {"status": "done", "factory_task_busy": False}
-
-        def repair_errors(payload: dict[str, Any]) -> None:
-            self.host.outcomes["design"] = {
-                "status": "error",
-                "error": "repair turn failed",
-                "factory_task_busy": False,
-            }
-
-        self.host.on_message = repair_errors
-        start_time = self.clock.now
-        status = await self.finish()
-
-        self.assertEqual(status["state"], "paused")
-        self.assertLess(self.clock.now - start_time, factory_module.REPAIR_WAIT_SECONDS)
-        self.assertIn(
-            "missing_output: the child still owes risk after a repair request", status["last_error"]
-        )
-
-    @async_test
-    async def test_daemonless_repair_fails_once_the_repair_turn_settles_idle(self) -> None:
-        previous = os.environ.get("RLM_DAEMONLESS")
-        os.environ["RLM_DAEMONLESS"] = "1"
-        try:
-            self.host.emitted["design"] = {"design": "the design"}
-            self.host.outcomes["design"] = {"status": "done", "factory_task_busy": False}
-
-            def repair_runs(payload: dict[str, Any]) -> None:
-                self.host.outcomes["design"] = {
-                    "status": "running",
-                    "settled": False,
-                    "factory_task_busy": True,
-                }
-
-            self.host.on_message = repair_runs
-            start_time = self.clock.now
-            started = await self.start()
-            run = self.executor._runs[started["run_id"]]
-            await self.wait_until(lambda: len(self.host.calls_of("agent_message.send")) == 1)
-            self.assertEqual(run.state, "running")
-            self.host.outcomes["design"] = {
-                "status": "done",
-                "settled": True,
-                "factory_task_busy": False,
-            }
-            await run.task
-            status = await rlm_module.rlm.factory.status(started["run_id"])
-            self.assertEqual(status["state"], "paused")
-            self.assertLess(self.clock.now - start_time, factory_module.REPAIR_WAIT_SECONDS)
-            self.assertIn(
-                "missing_output: the child still owes risk after a repair request",
-                status["last_error"],
-            )
-        finally:
-            if previous is None:
-                os.environ.pop("RLM_DAEMONLESS", None)
-            else:
-                os.environ["RLM_DAEMONLESS"] = previous
-
 
 class FactoryCliOutputsTest(_ExecutorTestCase):
     """CLI-backed children (antigravity/, cursor/, claude-cli/) have no
     Python REPL: they hand back outputs in a fenced ``factory-outputs``
     block or an emit file, checked like an emit and bound without repair."""
 
-    MODEL = "antigravity/gemini-4-argon"
+    MODEL = "antigravity/gemini-4-carbon"
     EMIT = {
         "outputs": [
             {"name": "summary", "type": "text"},
@@ -8676,7 +6805,7 @@ class FactoryCliOutputsTest(_ExecutorTestCase):
 
     def test_cli_backed_model_detection(self) -> None:
         for model in (
-            "antigravity/gemini-4-argon",
+            "antigravity/gemini-4-carbon",
             "Antigravity/gemini-4-neon",
             "antigravity-cli/x",
             "cursor/composer",
@@ -8923,6 +7052,83 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
                 os.environ["RLM_SESSION_DIR"] = previous
 
         self.addCleanup(restore)
+
+    @async_test
+    async def test_resume_saves_the_running_state_before_it_returns(self) -> None:
+        self.host.outcomes["a"] = {"status": "error", "error": "boom"}
+        self.store_machine({"states": [state("a", entry=True)]}, spec_id="resume")
+        result = await self.start("resume")
+        run_id = result["run_id"]
+        await self.wait_until(lambda: self.executor._runs[run_id].state == "paused")
+        snapshot = factory_module._runs_dir() / f"{run_id}.json"
+        self.assertEqual(json.loads(snapshot.read_text())["state"], "paused")
+        self.host.outcomes["a"] = {"status": "running"}
+        await rlm_module.rlm.factory.resume(run_id)
+        self.assertEqual(json.loads(snapshot.read_text())["state"], "running")
+        self.executor._runs[run_id].task.cancel()
+
+    @async_test
+    async def test_a_restart_after_one_join_source_settled_still_fires_the_join(self) -> None:
+        # The snapshot never holds a half-applied settle: a restart while
+        # the join waits on its other source continues the run.
+        self.store_machine(
+            {
+                "run": {"max_parallel": 4},
+                "states": [state("a", entry=True), state("b", entry=True), state("c")],
+                "transitions": [{"from": ["a", "b"], "to": "c"}],
+            },
+            spec_id="join",
+        )
+        self.host.outcomes["a"] = {"status": "done", "answer": "a"}
+        self.host.outcomes["b"] = {"status": "running"}
+        first = self.host.gate("rlm.collect", 1)
+        second = self.host.gate("rlm.collect", 2)
+        result = await self.start("join")
+        run_id = result["run_id"]
+        await self.host.gate_entered("rlm.collect", 1).wait()
+        self.clock.advance(5.0)  # the loop sat in its collect for a while
+        first.set()
+        await self.host.gate_entered("rlm.collect", 2).wait()
+        run = self.executor._runs[run_id]
+        self.assertEqual(run.states["a"].entries[0].status, "done")
+        run.task.cancel()
+
+        restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
+        restarted.rehydrate_registry()
+        factory_module._DEFAULT_EXECUTOR = restarted
+        self.host.outcomes["b"] = {"status": "done", "answer": "b"}
+        second.set()
+        await rlm_module.rlm.factory.status(run_id)
+        await restarted._runs[run_id].task
+        status = await rlm_module.rlm.factory.status(run_id)
+        self.assertEqual(status["state"], "done")
+        self.assertEqual(len(self.host.spawn_calls("c")), 1)
+
+    @async_test
+    async def test_a_done_run_with_a_running_resident_stays_stoppable_after_a_restart(self) -> None:
+        self.host.outcomes["watcher"] = {"status": "running"}
+        self.store_factory(
+            {
+                "nodes": [
+                    {"id": "t", "subagent": "worker"},
+                    {"id": "watcher", "subagent": "worker", "lifecycle": "resident"},
+                ],
+            },
+            spec_id="resident",
+        )
+        result = await self.start("resident")
+        run_id = result["run_id"]
+        await self.executor._runs[run_id].task
+        self.assertEqual(self.executor._runs[run_id].state, "done")
+
+        restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
+        restarted.rehydrate_registry()
+        factory_module._DEFAULT_EXECUTOR = restarted
+        stopped = await rlm_module.rlm.factory.stop(run_id)
+        self.assertEqual(stopped["state"], "stopped")
+        self.assertEqual(stopped["cancelled"], ["watcher"])
+        self.assertEqual(self.host.deleted_targets(), ["child-2"])
+        self.assertFalse((factory_module._runs_dir() / f"{run_id}.json").exists(), "the stopped run retires its files")
 
     @async_test
     async def test_a_snapshotted_run_rehydrates_and_the_childs_emit_still_routes(self) -> None:
@@ -9275,7 +7481,7 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
         self.addCleanup(process._kill)
         # The call is mid-flight and durable as running: the snapshot is
         # the state the restart recovers.
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         run.task.cancel()
         restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         restarted.rehydrate_registry()
@@ -9371,6 +7577,193 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
             restarted._runs[run_id].task,
             "the peek read never starts the re-armed control loop",
         )
+        # Inspecting a machine's template (the machines page's drill-in)
+        # never re-arms either.
+        self.host.described["sweep"] = {
+            "name": "sweep",
+            "description": "Sweep a branch.",
+            "version": 1,
+            "spec": {"states": [{"id": "plan", "entry": True, "subagent": {"prompt": "Plan."}}]},
+        }
+        await restarted.activity({"action": "library", "specId": "sweep"})
+        self.assertIn(run_id, restarted._rehydrated, "the library read never drains the re-arm queue")
+        # The peek created the executor; the next executed command still
+        # releases the boot arm.
+        factory_module._BOOT_ARM_TASK = None
+        try:
+            self.assertTrue(factory_module.boot_arm_persisted_runs(), "a peek disabled the boot arm")
+            await factory_module._BOOT_ARM_TASK
+            self.assertNotIn(run_id, restarted._rehydrated)
+            self.assertIsNotNone(restarted._runs[run_id].task)
+            restarted._runs[run_id].task.cancel()
+        finally:
+            factory_module._BOOT_ARM_TASK = None
+
+
+class FactoryEmitRetryTest(_ExecutorTestCase):
+    """Typed emit outputs a child left out: the failure is the producing
+    entry's, retried per instance, and resume re-admits every omitted one."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.host.session_root = Path(temp.name)
+
+    def emitted(self, child_id: str, outputs: dict[str, Any]) -> None:
+        child_dir = self.host.session_root / child_id
+        child_dir.mkdir(parents=True, exist_ok=True)
+        (child_dir / factory_module.FACTORY_OUTPUTS_FILE).write_text(json.dumps(outputs), encoding="utf-8")
+
+    def machine(self) -> dict[str, Any]:
+        return {
+            "params": {"task": "ship it"},
+            "states": [
+                state(
+                    "plan",
+                    entry=True,
+                    subagent={"prompt": "Plan {task}."},
+                    outputs=[{"name": "plan", "type": "json"}],
+                    emit={"outputs": [{"name": "plan", "type": "plan"}], "records": {"plan": [["steps", "int"]]}},
+                    retries=0,
+                ),
+                state(
+                    "build",
+                    subagent={"prompt": "Build {plan}."},
+                    inputs=[{"name": "plan", "type": "json", "from": "plan.plan"}],
+                    outputs=[{"name": "report", "type": "text"}],
+                    emit={"outputs": [{"name": "report", "type": "text"}], "records": {}},
+                    retries=0,
+                ),
+            ],
+            "transitions": [{"from": "plan", "to": "build"}],
+        }
+
+    async def run_to_end(self) -> dict[str, Any]:
+        result = await self.start()
+        await self.executor._runs[result["run_id"]].task
+        return await rlm_module.rlm.factory.status(result["run_id"])
+
+    async def settle(self, run_result: dict[str, Any]) -> dict[str, Any]:
+        """Yield to the control loop until the run leaves the running state."""
+        run_id = run_result["run_id"]
+        for _ in range(50_000):
+            run = self.executor._runs[run_id]
+            if run.state != "running":
+                return await rlm_module.rlm.factory.status(run_id)
+            await yield_loop_turn()
+        self.fail(f"run {run_id} never left the running state")
+
+    @async_test
+    async def test_an_optional_output_may_be_left_out(self) -> None:
+        machine = self.machine()
+        machine["states"][0]["outputs"].append({"name": "note", "type": "text"})
+        machine["states"][0]["emit"]["outputs"].append({"name": "note", "type": "text?"})
+        self.emitted("child-1", {"plan": {"steps": 2}})
+        self.emitted("child-2", {"report": "built"})
+        self.store_machine(machine)
+        status = await self.run_to_end()
+
+        self.assertEqual(status["state"], "done")
+
+    @async_test
+    async def test_resume_readmits_every_foreach_instance_that_omitted_its_port(self) -> None:
+        # Cursor finding: with retries=0, the first omitted instance failed
+        # the entry and the other omitted instances stayed done, so resume
+        # re-admitted only the first and the entry failed again on the rest.
+        self.emitted("child-1", {"items": ["a", "b"]})
+        self.emitted("child-4", {"report": "a"})  # fan i0 resume emit
+        self.emitted("child-5", {"report": "b"})  # fan i1 resume emit
+        self.store_machine(
+            {
+                "params": {"task": "ship it"},
+                "states": [
+                    state(
+                        "plan",
+                        entry=True,
+                        subagent={"prompt": "Plan {task}."},
+                        outputs=[{"name": "items", "type": "json"}],
+                        emit={"outputs": [{"name": "items", "type": "json"}], "records": {}},
+                    ),
+                    state(
+                        "fan",
+                        subagent={"prompt": "Do {items}."},
+                        inputs=[{"name": "items", "type": "json", "from": "plan.items"}],
+                        outputs=[{"name": "report", "type": "text"}],
+                        emit={"outputs": [{"name": "report", "type": "text"}], "records": {}},
+                        foreach={"over": "items", "max": 2},
+                        retries=0,
+                    ),
+                ],
+                "transitions": [{"from": "plan", "to": "fan"}],
+            }
+        )
+        result = await self.start()
+        paused = await self.settle(result)
+
+        self.assertEqual(paused["state"], "paused")
+        fan = next(node for node in paused["nodes"] if node["id"] == "fan")
+        self.assertEqual([instance["status"] for instance in fan["instances"]], ["error", "error"])
+        resumed = await rlm_module.rlm.factory.resume(result["run_id"])
+        self.assertEqual(resumed["state"], "running")
+        final = await self.settle(result)
+
+        self.assertEqual(final["state"], "done")
+        names = [call["kwargs"]["name"] for call in self.host.spawn_calls("fan")]
+        self.assertEqual(len(names), 4)
+        self.assertEqual(sum("-i0-a2" in name for name in names), 1)
+        self.assertEqual(sum("-i1-a2" in name for name in names), 1)
+
+    @async_test
+    async def test_a_python_state_output_goes_through_the_contract_check(self) -> None:
+        nodes = Path(self.host.session_root) / "nodes"
+        nodes.mkdir()
+        (nodes / "plan_nodes.py").write_text("def plan(inputs):\n    return {'plan': {'steps': 'two'}}\n", encoding="utf-8")
+        machine = self.machine()
+        machine["states"][0] = {
+            **machine["states"][0],
+            "python": {"import": "plan_nodes", "callable": "plan", "path": str(nodes)},
+        }
+        del machine["states"][0]["subagent"]
+        self.host.check_errors[json.dumps({"plan": {"steps": "two"}}, sort_keys=True)] = (
+            "plan.steps: expected int, got text \"two\""
+        )
+        self.store_machine(machine)
+        status = await self.run_to_end()
+
+        plan = next(entry for entry in status["nodes"] if entry["id"] == "plan")
+        self.assertEqual(plan["error"], 'python state output: plan.steps: expected int, got text "two"')
+
+    @async_test
+    async def test_a_stop_during_the_python_output_check_keeps_the_entry_cancelled(self) -> None:
+        nodes = Path(self.host.session_root) / "nodes"
+        nodes.mkdir()
+        (nodes / "plan_nodes.py").write_text("def plan(inputs):\n    return {'plan': {'steps': 2}}\n", encoding="utf-8")
+        machine = self.machine()
+        machine["states"][0] = {
+            **machine["states"][0],
+            "python": {"import": "plan_nodes", "callable": "plan", "path": str(nodes)},
+        }
+        del machine["states"][0]["subagent"]
+        check_gate = self.host.gate("factory.check", 1)
+        self.store_machine(machine)
+        result = await self.start()
+        await self.host.gate_entered("factory.check", 1).wait()  # the python call exited; its check is in flight
+        await rlm_module.rlm.factory.stop(result["run_id"])
+        # The stop pass itself claims the call whose check is in flight.
+        instance = self.executor._runs[result["run_id"]].states["plan"].entries[0].instances[0]
+        self.assertEqual(instance.status, "cancelled")
+        check_gate.set()
+        await self.executor._runs[result["run_id"]].task
+        status = await rlm_module.rlm.factory.status(result["run_id"])
+
+        plan = next(entry for entry in status["nodes"] if entry["id"] == "plan")
+        self.assertEqual(status["state"], "stopped")
+        self.assertEqual(plan["status"], "cancelled")
+        self.assertEqual(plan["instances"][0]["status"], "cancelled")
+        cancelled = [e for e in self.executor._runs[result["run_id"]].events if e["kind"] == "cancelled"]
+        self.assertEqual([(e["node"], e["instance"]) for e in cancelled], [("plan", 0)])
+        self.assertEqual(self.host.spawn_calls("build"), [])
 
 
 class FactoryEmitApiTest(unittest.TestCase):
@@ -9391,7 +7784,9 @@ class FactoryEmitApiTest(unittest.TestCase):
             with self.assertRaisesRegex(FactoryEmitError, 'risk: "medium" is not one of low, high'):
                 await rlm_module.rlm.factory.emit(risk="medium")
         self.assertEqual(reply, {"accepted": ["design", "risk"], "missing": []})
-        self.assertEqual(sent[0], ("factory.emit", {"outputs": {"design": "DESIGN.md", "risk": "low"}}))
+        self.assertEqual(
+            sent[0], ("factory.emit", {"outputs": {"design": "DESIGN.md", "risk": "low"}, "cwd": os.getcwd()})
+        )
 
     @async_test
     async def test_outside_a_factory_child_the_error_says_so(self) -> None:
@@ -9402,6 +7797,80 @@ class FactoryEmitApiTest(unittest.TestCase):
             for call in (rlm_module.rlm.factory.emit(x=1), rlm_module.rlm.factory.inputs()):
                 with self.assertRaisesRegex(FactoryEmitError, "work only in a child spawned by a machine"):
                     await call
+
+    @async_test
+    async def test_emit_sends_the_kernel_current_directory(self) -> None:
+        sent: list[dict[str, Any]] = []
+
+        async def record(request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+            sent.append(payload or {})
+            return {"accepted": ["design"], "missing": []}
+
+        previous = os.getcwd()
+        with TemporaryDirectory() as moved, patch.object(rlm_module, "host_request", record):
+            os.chdir(moved)
+            try:
+                await rlm_module.rlm.factory.emit(design=Path("PLAN.md"))
+            finally:
+                os.chdir(previous)
+            self.assertEqual(sent, [{"outputs": {"design": "PLAN.md"}, "cwd": os.path.realpath(moved)}])
+
+    @async_test
+    async def test_emit_accepts_an_output_named_self(self) -> None:
+        sent: list[dict[str, Any]] = []
+
+        async def record(request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+            sent.append(payload or {})
+            return {"accepted": ["self"], "missing": []}
+
+        with patch.object(rlm_module, "host_request", record):
+            await rlm_module.rlm.factory.emit(self="ok")
+        self.assertEqual(sent[0]["outputs"], {"self": "ok"})
+
+
+class FactoryLibraryDrillInTest(_ExecutorTestCase):
+    """The machines page's drill-in: ``library`` with a machine name answers
+    the Rust loader's template in a stored spec's graph shape."""
+
+    @async_test
+    async def test_library_answers_one_machines_graph_from_the_rust_loader(self) -> None:
+        self.host.described["sweep"] = {
+            "name": "sweep",
+            "description": "Sweep a branch.",
+            "version": 2,
+            "author": None,
+            "params": [{"name": "task", "type": "text"}],
+            "files": [{"path": "MACHINE.md \u00b7 plan", "text": "Plan {task}."}],
+            "state_files": [{"state": "plan", "paths": ["MACHINE.md \u00b7 plan"]}],
+            "spec": {"states": [{"id": "plan", "entry": True, "subagent": {"prompt": "Plan {task}."}}]},
+        }
+        graph = await self.executor.activity({"action": "library", "specId": "sweep"})
+        self.assertIn(("factory.describe", {"name": "sweep"}), self.host.calls)
+        self.assertIsNone(graph["runId"])
+        self.assertEqual(graph["specId"], "sweep")
+        self.assertEqual([state["id"] for state in graph["machine"]["states"]], ["plan"])
+        self.assertEqual(graph["version"], "2")
+        self.assertEqual(graph["author"], "")
+        self.assertEqual(graph["params"], [{"name": "task", "type": "text"}])
+        self.assertEqual(graph["stateFiles"], [{"state": "plan", "paths": ["MACHINE.md \u00b7 plan"]}])
+        self.assertEqual(len(graph["files"]), 1)
+
+    @async_test
+    async def test_library_keeps_json_param_defaults_verbatim(self) -> None:
+        self.host.described["sweep"] = {
+            "name": "sweep",
+            "description": "Sweep a branch.",
+            "version": 1,
+            "params": [{"name": "weights", "type": "json", "default": {"risk_score": 1}}],
+            "spec": {"states": [{"id": "plan", "entry": True, "subagent": {"prompt": "Plan."}}]},
+        }
+        graph = await self.executor.activity({"action": "library", "specId": "sweep"})
+        self.assertEqual(graph["params"][0]["default"], {"risk_score": 1})
+
+    @async_test
+    async def test_library_needs_a_machine_name(self) -> None:
+        with self.assertRaises(ValueError):
+            await self.executor.activity({"action": "library"})
 
 
 class FactoryGraphWatchTest(_ExecutorTestCase):
@@ -9686,13 +8155,9 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         self.harness.create_factory("Dag factory", "content", id="dag", dag=valid_dag())
         dag_graph = await rlm_module.rlm.factory.graph("dag")
         self.assertEqual(dag_graph["machine"]["order"], ["collect", "fan-out", "review"])
-        # unknown refs fail loudly; a corrupt spec names itself
+        # unknown refs fail loudly
         with self.assertRaisesRegex(ValueError, "unknown factory run or spec 'missing'"):
             await rlm_module.rlm.factory.graph("missing")
-        self.harness.create_factory("Broken", "content", id="broken", dag={"nodes": [node("a")]})
-        self.corrupt_spec("broken", {"nodes": []})
-        with self.assertRaisesRegex(ValueError, "does not validate"):
-            await rlm_module.rlm.factory.graph("broken")
 
     @async_test
     async def test_compact_snapshot_sheds_answers_and_carries_the_short_tail(self) -> None:
@@ -9935,6 +8400,7 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
             "states": [{"id": "a", "entry": True, "subagent": "worker"}],
             "transitions": [{"from": "a", "to": f"missing{i}"} for i in range(6_000)],
         }
+        self.host.validate_errors = [f"transitions[{i}] references unknown to-state 'missing{i}'" for i in range(6_000)]
         sent: list[dict[str, Any]] = []
         patcher = patch("rlm.repl._send", sent.append)
         patcher.start()
@@ -10118,292 +8584,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
 # ---------------------------------------------------------------------------
 
 
-class FactoryLibraryLaneTest(_ExecutorTestCase):
-    """The activity lane's library actions: the machine list and one
-    machine's graph payload — the TUI library view's lane, riding the same
-    opt-in gate as every activity action."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        # Isolate the repo library level from this checkout's bundled
-        # seeds; the user level is the isolated agent dir's own machines
-        # directory (the shared executor setUp already points the agent dir
-        # at a temp dir with the enabled settings file).
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.repo = Path(temp.name).resolve() / "repo-machines"
-        self.user = self.settings_path.parent / "machines"
-        env = patch.dict(os.environ, {"PRIME_AGENT_MACHINES_DIR": str(self.repo)})
-        env.start()
-        self.addCleanup(env.stop)
-        self.store_library(
-            "sweep",
-            "The repo machine.",
-            {
-                "states": [
-                    {
-                        "id": "source",
-                        "entry": True,
-                        "subagent": {"prompt": "P."},
-                        "outputs": [{"name": "o", "type": "json"}],
-                    },
-                    {"id": "sink", "subagent": {"prompt": "P."}},
-                ],
-                "transitions": [
-                    {"from": "source", "to": "sink", "when": {"output": "o", "op": "eq", "value": True}},
-                ],
-            },
-        )
-
-    def store_library(self, name: str, description: str, spec: dict[str, Any]) -> Path:
-        directory = self.repo / name
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / "MACHINE.md"
-        path.write_text(
-            machine_file_text(name=name, description=description, spec_json=json.dumps(spec)),
-            encoding="utf-8",
-        )
-        return path
-
-    @async_test
-    async def test_activity_library_lists_the_machines(self) -> None:
-        listed = await factory_module.default_factory_executor().activity(
-            {"action": "library"}
-        )
-        self.assertEqual(
-            listed["machines"],
-            [{"name": "sweep", "description": "The repo machine.", "source": "repo", "kind": "file"}],
-        )
-        # A user-level machine rides the same list with its own source;
-        # repo wins on a name conflict.
-        self.store_library("shared", "The repo machine.", {
-            "states": [{"id": "a", "entry": True, "subagent": {"prompt": "P."}}]
-        })
-        (self.user / "mine").mkdir(parents=True, exist_ok=True)
-        (self.user / "mine" / "MACHINE.md").write_text(
-            machine_file_text(
-                name="mine",
-                description="The user machine.",
-                spec_json=json.dumps({"states": [{"id": "a", "entry": True, "subagent": {"prompt": "P."}}]}),
-            ),
-            encoding="utf-8",
-        )
-        (self.user / "shared").mkdir(parents=True, exist_ok=True)
-        (self.user / "shared" / "MACHINE.md").write_text(
-            machine_file_text(
-                name="shared",
-                description="The user machine.",
-                spec_json=json.dumps({"states": [{"id": "a", "entry": True, "subagent": {"prompt": "P."}}]}),
-            ),
-            encoding="utf-8",
-        )
-        listed = await factory_module.default_factory_executor().activity(
-            {"action": "library"}
-        )
-        self.assertEqual(
-            listed["machines"],
-            [
-                {"name": "mine", "description": "The user machine.", "source": "user", "kind": "file"},
-                {"name": "shared", "description": "The repo machine.", "source": "repo", "kind": "file"},
-                {"name": "sweep", "description": "The repo machine.", "source": "repo", "kind": "file"},
-            ],
-        )
-
-    @async_test
-    async def test_activity_library_lists_machine_directories_through_the_rust_loader(self) -> None:
-        def directory(level: Path, name: str, declared: str | None = None) -> str:
-            (level / name).mkdir(parents=True, exist_ok=True)
-            (level / name / "machine.toml").write_text("format = 1\n", encoding="utf-8")
-            path = str((level / name).resolve())
-            self.host.compiled[path] = {
-                "name": declared or name,
-                "description": f"The {name} directory.",
-                "version": 2,
-                "author": None,
-                "params": [{"name": "task", "type": "text"}],
-                "spec": {"states": [{"id": "plan", "entry": True, "subagent": {"prompt": "Plan {task}."}}]},
-            }
-            return path
-
-        directory(self.user, "rsi")
-        directory(self.repo, "sweep")  # beside the repo's sweep MACHINE.md: the directory wins
-        directory(self.user, "misnamed", declared="other")
-        listed = await factory_module.default_factory_executor().activity({"action": "library"})
-        self.assertEqual(
-            listed["machines"],
-            [
-                {"name": "rsi", "description": "The rsi directory.", "source": "user", "kind": "directory"},
-                {"name": "sweep", "description": "The sweep directory.", "source": "repo", "kind": "directory"},
-            ],
-        )
-        self.assertEqual(len(listed["warnings"]), 1)
-        self.assertIn("declares the name 'other'", listed["warnings"][0])
-        graph = await factory_module.default_factory_executor().activity(
-            {"action": "library", "specId": "rsi"}
-        )
-        self.assertEqual(graph["params"], [{"name": "task", "type": "text"}])
-        # A directory's node files ride through as the Rust loader read them.
-        self.assertEqual(graph["files"], [])
-        self.assertEqual([state["id"] for state in graph["machine"]["states"]], ["plan"])
-        self.assertTrue(graph["mermaid"].startswith("stateDiagram-v2"))
-
-    @async_test
-    async def test_activity_library_sheds_descriptions_before_losing_machine_rows(self) -> None:
-        machines = [
-            {"name": f"machine-{i}", "description": "x" * 1024, "source": "repo", "kind": "file"}
-            for i in range(250)
-        ]
-
-        async def fake_listing() -> tuple[list[dict[str, Any]], list[str]]:
-            return machines, []
-
-        with (
-            patch.object(factory_module, "library_listing", side_effect=fake_listing),
-            patch("rlm.repl._send") as send,
-        ):
-            await factory_module._run_activity({"id": "library-list", "action": "library"})
-        frame = send.call_args.args[0]
-        self.assertEqual(frame["status"], "ok")
-        self.assertLessEqual(len(json.dumps(frame)), factory_module.FACTORY_FRAME_CAP)
-        self.assertEqual(
-            frame["result"]["machines"],
-            [{**machine, "description": ""} for machine in machines],
-        )
-
-    @async_test
-    async def test_library_detail_bounds_metadata_without_losing_its_graph(self) -> None:
-        path = self.repo / "sweep" / "MACHINE.md"
-        for field in ("author", "version"):
-            with self.subTest(field=field):
-                metadata = {"author": "Tester", "version": "1"}
-                metadata[field] = "x" * factory_module.FACTORY_FRAME_CAP
-                path.write_text(machine_file_text(**metadata), encoding="utf-8")
-                with patch("rlm.repl._send") as send:
-                    await factory_module._run_activity(
-                        {"id": "library-detail", "action": "library", "specId": "sweep"}
-                    )
-                frame = send.call_args.args[0]
-                self.assertEqual(frame["status"], "ok")
-                self.assertLessEqual(len(json.dumps(frame)), factory_module.FACTORY_FRAME_CAP)
-                detail = frame["result"]
-                self.assertEqual(len(detail[field]), factory_module.LIBRARY_METADATA_MAX_LENGTH)
-                self.assertTrue(detail[field].endswith("…"))
-                self.assertEqual(detail["machine"]["states"][0]["id"], "a")
-                self.assertIn("stateDiagram-v2", detail["mermaid"])
-                self.assertEqual(factory_module.library_graph("sweep")[field], metadata[field])
-
-    @async_test
-    async def test_library_detail_sheds_mermaid_before_losing_its_graph(self) -> None:
-        machine = {
-            "states": [
-                {"id": "source", "entry": True, "subagent": {"prompt": "P."},
-                 "outputs": [{"name": "o", "type": "json"}]},
-                {"id": "sink", "subagent": {"prompt": "P."}},
-            ],
-            "transitions": [{
-                "from": "source", "to": "sink",
-                "when": {"output": "o", "op": "eq", "value": "=" * 55_000},
-            }],
-        }
-        self.assertEqual(validate_factory_spec(machine), [])
-        self.store_library("sweep", "The repo machine.", machine)
-        request = {"id": "library-detail", "action": "library", "specId": "sweep"}
-        expected = await factory_module.default_factory_executor().activity(request)
-        frame = {"event": "done", "id": request["id"], "status": "ok", "result": expected}
-        self.assertGreater(len(json.dumps(frame)), factory_module.FACTORY_FRAME_CAP)
-        mermaid = expected.pop("mermaid")
-        self.assertLessEqual(len(json.dumps(frame)), factory_module.FACTORY_FRAME_CAP)
-        with patch("rlm.repl._send") as send:
-            await factory_module._run_activity(request)
-        self.assertEqual(send.call_args.args[0], frame)
-        self.assertEqual(factory_module.library_graph("sweep")["mermaid"], mermaid)
-
-        machine["transitions"][0]["when"]["value"] = "=" * factory_module.FACTORY_FRAME_CAP
-        self.store_library("sweep", "The repo machine.", machine)
-        with patch("rlm.repl._send") as send:
-            await factory_module._run_activity(request)
-        self.assertEqual(send.call_args.args[0], {
-            "event": "done", "id": request["id"], "status": "error",
-            "reason": "factory activity reply exceeds the wire cap",
-        })
-
-    @async_test
-    async def test_activity_library_serves_one_machines_graph_payload(self) -> None:
-        graph = await factory_module.default_factory_executor().activity(
-            {"action": "library", "specId": "sweep"}
-        )
-        # The same snapshot shape a stored spec's graph answers (camelCase
-        # on the wire), plus the machine file's fields and the mermaid.
-        self.assertIsNone(graph["runId"])
-        self.assertEqual(graph["specId"], "sweep")
-        self.assertIsNone(graph["state"])
-        self.assertEqual(graph["description"], "The repo machine.")
-        self.assertEqual(graph["version"], "1")
-        self.assertEqual(graph["author"], "Tester")
-        # A MACHINE.md's nodes carry their inline prompts as files.
-        self.assertEqual(
-            graph["stateFiles"],
-            [
-                {"state": "source", "paths": ["MACHINE.md \u00b7 source"]},
-                {"state": "sink", "paths": ["MACHINE.md \u00b7 sink"]},
-            ],
-        )
-        self.assertEqual(len(graph["files"]), 2)
-        self.assertEqual(
-            [state["id"] for state in graph["machine"]["states"]], ["source", "sink"]
-        )
-        guarded = graph["machine"]["transitions"][0]
-        self.assertEqual(guarded["from"], "source")
-        # the guard rides verbatim (the wire never re-keys it)
-        self.assertEqual(guarded["when"], {"output": "o", "op": "eq", "value": True})
-        self.assertEqual(graph["nodes"], [])
-        self.assertEqual(graph["lastFired"], [])
-        self.assertEqual(
-            graph["mermaid"],
-            """stateDiagram-v2
-    state "source" as source
-    state "sink" as sink
-    [*] --> source
-    source --> sink: o eq true
-""",
-        )
-
-    @async_test
-    async def test_activity_library_refuses_while_disabled(self) -> None:
-        self.disable_factory()
-        with self.assertRaises(ValueError) as raised:
-            await factory_module.default_factory_executor().activity({"action": "library"})
-        self.assertEqual(str(raised.exception), factory_module.FACTORY_DISABLED_MESSAGE)
-        with self.assertRaises(ValueError) as raised:
-            await factory_module.default_factory_executor().activity(
-                {"action": "library", "specId": "sweep"}
-            )
-        self.assertEqual(str(raised.exception), factory_module.FACTORY_DISABLED_MESSAGE)
-
-    @async_test
-    async def test_activity_library_names_unknown_and_broken_machines(self) -> None:
-        with self.assertRaisesRegex(ValueError, "unknown machine 'missing'"):
-            await factory_module.default_factory_executor().activity(
-                {"action": "library", "specId": "missing"}
-            )
-        broken = self.repo / "broken" / "MACHINE.md"
-        broken.parent.mkdir(parents=True, exist_ok=True)
-        broken.write_text(
-            "---\nname: broken\n---\n\n```machine-spec\n{}\n```\n", encoding="utf-8"
-        )
-        with self.assertRaises(ValueError) as raised:
-            await factory_module.default_factory_executor().activity(
-                {"action": "library", "specId": "broken"}
-            )
-        self.assertIn("frontmatter description is required", str(raised.exception))
-
-
-
-# ---------------------------------------------------------------------------
-# Out-of-band frame plumbing
-# ---------------------------------------------------------------------------
-
-
 class FactoryFrameCapTest(unittest.TestCase):
     """The reply frame's wire cap: event tails trim from the oldest end
     first (one reply's tail, or each run row's), the all-runs drop takes
@@ -10559,215 +8739,18 @@ class FactoryFrameCapTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Machine library: MACHINE.md parse, render, gate, resolution, run.
-#
-# New-feature coverage (the machine library): the file format round-trips
-# (export -> import -> identical validated spec), the import gate refuses
-# invalid specs with the write-time validator's exact errors and never
-# persists, library resolution is repo-first/user-second, and
-# rlm.factory.run falls back to the library for machine names.
+# MACHINE.md render, export, the import gate's spec check, and running a
+# library machine by name (the Rust scan answers through factory.compile).
 # ---------------------------------------------------------------------------
 
 
-def machine_file_text(
-    *,
-    name: str = "sweep",
-    description: str = "A machine that sweeps.",
-    version: str = "1",
-    author: str = "Tester",
-    spec_json: str | None = None,
-    frontmatter: str | None = None,
-    body: str | None = None,
-) -> str:
-    """Build MACHINE.md text; ``frontmatter``/``body`` override the defaults."""
-    if frontmatter is None:
-        frontmatter = (
-            "---\n"
-            f"name: {name}\n"
-            f"description: {description}\n"
-            f"version: {version}\n"
-            f"author: {author}\n"
-            "---"
-        )
-    if body is None:
-        spec_json = spec_json or json.dumps({"run": {"failure_policy": "continue"}, "states": [
-            {"id": "a", "entry": True, "subagent": {"prompt": "Do the work."}}
-        ]})
-        body = f"# {name}\n\n```machine-spec\n{spec_json}\n```"
-    return f"{frontmatter}\n\n{body}"
-
-
-class MachineFileParseTest(unittest.TestCase):
-    """The strict MACHINE.md format: frontmatter + one machine-spec fence."""
-
-    def parse(self, text: str) -> "tuple[MachineFile | None, list[str]]":
-        return parse_machine_file(text, source="test-MACHINE.md")
-
-    def test_parses_frontmatter_and_spec(self) -> None:
-        machine, errors = self.parse(machine_file_text())
-        self.assertEqual(errors, [])
-        assert machine is not None
-        self.assertEqual(machine.name, "sweep")
-        self.assertEqual(machine.description, "A machine that sweeps.")
-        self.assertEqual(machine.version, "1")
-        self.assertEqual(machine.author, "Tester")
-        self.assertEqual(machine.spec["states"][0]["id"], "a")
-
-    def test_parses_quoted_frontmatter_values(self) -> None:
-        text = machine_file_text(
-            frontmatter=(
-                "---\n"
-                'name: "sweep"\n'
-                "description: 'It: reviews things.'\n"
-                "version: 1\n"
-                "author: Prime Agent\n"
-                "---"
-            )
-        )
-        machine, errors = self.parse(text)
-        self.assertEqual(errors, [])
-        assert machine is not None
-        self.assertEqual(machine.name, "sweep")
-        self.assertEqual(machine.description, "It: reviews things.")
-
-    def test_missing_frontmatter_is_an_exact_error(self) -> None:
-        machine, errors = self.parse("# just prose\n\n```machine-spec\n{}\n```")
-        self.assertIsNone(machine)
-        self.assertEqual(
-            errors, ["test-MACHINE.md: MACHINE.md must start with a `---` frontmatter block"]
-        )
-
-    def test_unclosed_frontmatter_is_an_exact_error(self) -> None:
-        machine, errors = self.parse("---\nname: sweep\nno close")
-        self.assertIsNone(machine)
-        self.assertEqual(
-            errors, ["test-MACHINE.md: frontmatter is not closed (end it with a `---` line)"]
-        )
-
-    def test_unknown_and_duplicate_frontmatter_keys_are_exact_errors(self) -> None:
-        machine, errors = self.parse(
-            machine_file_text(frontmatter="---\nname: sweep\ndescription: A machine.\n---", body="x")
-        )
-        # Missing the spec fence is reported too, but the frontmatter still parsed:
-        self.assertIsNone(machine)
-        machine2, errors2 = self.parse(
-            machine_file_text(frontmatter="---\nname: sweep\nname: again\ndescription: A machine.\n---")
-        )
-        self.assertIsNone(machine2)
-        self.assertTrue(any("declared more than once" in error for error in errors2), errors2)
-        machine3, errors3 = self.parse(
-            machine_file_text(frontmatter="---\nname: sweep\ndescription: A machine.\nlicense: MIT\n---")
-        )
-        self.assertIsNone(machine3)
-        self.assertTrue(any("unknown frontmatter key 'license'" in error for error in errors3), errors3)
-
-    def test_missing_name_and_description_are_exact_errors(self) -> None:
-        machine, errors = self.parse(
-            machine_file_text(frontmatter="---\nversion: 1\nauthor: Tester\n---")
-        )
-        self.assertIsNone(machine)
-        self.assertTrue(any("machine name must be a non-empty string" in error for error in errors), errors)
-        self.assertTrue(any("frontmatter description is required" in error for error in errors), errors)
-
-    def test_multiline_descriptions_are_rejected(self) -> None:
-        # The description is one listing row by contract, so a quoted
-        # frontmatter value that decodes an embedded line break is a format
-        # error with its own sentence — not a machine whose listing renders
-        # across several terminal lines.
-        for description in ('"A machine that\\nsweeps."', '"A machine that\\rsweeps."'):
-            machine, errors = self.parse(machine_file_text(frontmatter=(
-                "---\nname: sweep\n"
-                f"description: {description}\n"
-                "version: 1\nauthor: Tester\n---"
-            )))
-            self.assertIsNone(machine, description)
-            self.assertEqual(
-                errors, ["frontmatter description must be a single line"]
-            )
-        self.assertEqual(
-            machine_description_errors("One line, as the format requires."), []
-        )
-
-    def test_name_rules_mirror_the_skill_library(self) -> None:
-        for bad in ("Sweep", "sweep x", "-sweep", "sweep-", "a" * 65):
-            machine, errors = self.parse(machine_file_text(name=bad))
-            self.assertIsNone(machine, bad)
-            self.assertTrue(errors, bad)
-        self.assertEqual(machine_name_errors("sweep-2"), [])
-        self.assertEqual(machine_name_errors(""), ["machine name must be a non-empty string"])
-        self.assertEqual(machine_name_errors(7), ["machine name must be a non-empty string"])
-        self.assertIn("must not end with a hyphen", machine_name_errors("sweep-")[0])
-
-    def test_plain_value_with_colon_demands_quotes(self) -> None:
-        machine, errors = self.parse(
-            machine_file_text(
-                frontmatter="---\nname: sweep\ndescription: Reviews: everything\n---",
-                body="# sweep\n\n```machine-spec\n{\"run\": {}}\n```",
-            )
-        )
-        self.assertIsNone(machine)
-        self.assertTrue(any("quote the value" in error for error in errors), errors)
-
-    def test_no_fence_is_an_exact_error(self) -> None:
-        machine, errors = self.parse(machine_file_text(body="# sweep\n\nNo spec here."))
-        self.assertIsNone(machine)
-        self.assertEqual(
-            errors,
-            ["test-MACHINE.md: MACHINE.md requires exactly one fenced ```machine-spec block; found none"],
-        )
-
-    def test_multiple_fences_are_an_exact_error(self) -> None:
-        spec_json = '{"run": {"failure_policy": "continue"}, "states": [{"id": "a", "entry": true, "subagent": {"prompt": "P."}}]}'
-        text = machine_file_text(body=f"# sweep\n\n```machine-spec\n{spec_json}\n```\n\n```machine-spec\n{spec_json}\n```")
-        machine, errors = self.parse(text)
-        self.assertIsNone(machine)
-        self.assertEqual(
-            errors,
-            ["test-MACHINE.md: MACHINE.md requires exactly one fenced ```machine-spec block; found 2"],
-        )
-
-    def test_unterminated_fence_is_an_exact_error(self) -> None:
-        text = machine_file_text(body="# sweep\n\n```machine-spec\n{\"run\": {}}")
-        machine, errors = self.parse(text)
-        self.assertIsNone(machine)
-        self.assertEqual(errors, ["test-MACHINE.md: the ```machine-spec fence is never closed"])
-
-    def test_fence_payload_must_be_a_json_object(self) -> None:
-        machine, errors = self.parse(machine_file_text(body="# sweep\n\n```machine-spec\n[1, 2]\n```"))
-        self.assertIsNone(machine)
-        self.assertIn(
-            "must contain a JSON object, got a list", errors[0]
-        )
-        machine2, errors2 = self.parse(machine_file_text(body="# sweep\n\n```machine-spec\nnot json\n```"))
-        self.assertIsNone(machine2)
-        self.assertTrue(errors2[0].startswith("test-MACHINE.md: the ```machine-spec block must contain a JSON object"), errors2)
-
-    def test_other_fenced_blocks_do_not_confuse_the_scan(self) -> None:
-        spec_json = '{"run": {"failure_policy": "continue"}, "states": [{"id": "a", "entry": true, "subagent": {"prompt": "P."}}]}'
-        text = machine_file_text(
-            body=(
-                "# sweep\n\n"
-                "Example prose with a json block:\n\n"
-                "```json\n{\"not\": \"a machine\"}\n```\n\n"
-                "```text\nplain text\n```\n\n"
-                f"```machine-spec\n{spec_json}\n```"
-            )
-        )
-        machine, errors = self.parse(text)
-        self.assertEqual(errors, [])
-        assert machine is not None
-        self.assertEqual(machine.spec["run"]["failure_policy"], "continue")
-
-    def test_crlf_and_bom_are_normalized(self) -> None:
-        text = machine_file_text().replace("\n", "\r\n")
-        machine, errors = self.parse("\ufeff" + text)
-        self.assertEqual(errors, [])
-        assert machine is not None
-        self.assertEqual(machine.name, "sweep")
+def rendered_spec(text: str) -> dict[str, Any]:
+    """The JSON spec inside a rendered MACHINE.md's machine-spec fence."""
+    return json.loads(text.split(f"```{MACHINE_SPEC_FENCE}\n", 1)[1].rsplit("\n```", 1)[0])
 
 
 class MachineFileRenderTest(unittest.TestCase):
-    """render_machine_file is byte-stable and parse-identical."""
+    """render_machine_file is byte-stable (the Rust parser reads it back)."""
 
     def render(self, spec: dict[str, Any]) -> str:
         machine = MachineFile(
@@ -10782,14 +8765,12 @@ class MachineFileRenderTest(unittest.TestCase):
     def test_render_is_byte_stable_and_round_trips(self) -> None:
         text = self.render(valid_machine())
         self.assertEqual(text, self.render(valid_machine()))
-        machine, errors = parse_machine_file(text, source="rendered")
-        self.assertEqual(errors, [])
-        assert machine is not None
-        self.assertEqual(machine.name, "sweep")
-        self.assertEqual(machine.description, "A machine that sweeps.")
-        self.assertEqual(machine.version, "1")
-        self.assertEqual(machine.author, "Tester")
-        self.assertEqual(machine.spec, valid_machine())
+        self.assertTrue(
+            text.startswith(
+                "---\nname: sweep\ndescription: A machine that sweeps.\nversion: 1\nauthor: Tester\n---\n"
+            )
+        )
+        self.assertEqual(rendered_spec(text), valid_machine())
 
     def test_render_quotes_non_plain_values(self) -> None:
         machine = MachineFile(
@@ -10801,10 +8782,6 @@ class MachineFileRenderTest(unittest.TestCase):
         )
         text = render_machine_file(machine)
         self.assertIn('description: "Reviews: everything, carefully."', text)
-        reparsed, errors = parse_machine_file(text, source="rendered")
-        self.assertEqual(errors, [])
-        assert reparsed is not None
-        self.assertEqual(reparsed.description, "Reviews: everything, carefully.")
 
     def test_render_generates_contract_prose_from_both_forms(self) -> None:
         machine_text = self.render(valid_machine())
@@ -10827,937 +8804,16 @@ class MachineFileRenderTest(unittest.TestCase):
         self.assertIn('\n  "run": {\n    "failure_policy": "continue"\n  },', fence)
 
 
-class MachineFileRoundTripTest(unittest.TestCase):
-    """export -> import -> identical validated spec (the format round-trip)."""
-
-    def setUp(self) -> None:
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name).resolve()
-        self.library = root / "machines"
-        self.out_dir = root / "out"
-
-    def test_exported_file_imports_to_the_identical_spec(self) -> None:
-        spec = valid_dag()
-        out = self.out_dir / "shared.MACHINE.md"
-        export_factory_spec(spec, out, name="sweep", description="A machine that sweeps.")
-        imported = import_machine(out, target_dir=self.library)
-        self.assertEqual(imported["name"], "sweep")
-        self.assertTrue(imported["created"])
-        stored, errors = parse_machine_file(
-            (self.library / "sweep" / "MACHINE.md").read_text(encoding="utf-8"), source="stored"
-        )
-        self.assertEqual(errors, [])
-        assert stored is not None
-        self.assertEqual(validate_factory_spec(stored.spec), [])
-        self.assertEqual(
-            canonicalize_factory_spec(stored.spec), canonicalize_factory_spec(spec)
-        )
-
-    def test_library_export_import_export_is_byte_identical(self) -> None:
-        spec = valid_machine()
-        first = self.out_dir / "first.MACHINE.md"
-        export_factory_spec(spec, first, name="sweep", description="A machine that sweeps.")
-        import_machine(first, target_dir=self.library)
-        # Export the imported library machine (verbatim copy) and re-import: bytes never move.
-        second = self.out_dir / "second.MACHINE.md"
-        export_machine("sweep", second, repo_dir=None, user_dir=self.library)
-        self.assertEqual(first.read_text(encoding="utf-8"), second.read_text(encoding="utf-8"))
-        imported = import_machine(second, target_dir=self.library)
-        self.assertFalse(imported["created"])
-
-
-class ImportGateTest(unittest.TestCase):
-    """The import gate: invalid specs never persist, with exact errors."""
-
-    def setUp(self) -> None:
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.library = Path(temp.name) / "machines"
-        self.sources = Path(temp.name) / "sources"
-
-    def write_source(self, text: str) -> Path:
-        self.sources.mkdir(parents=True, exist_ok=True)
-        path = self.sources / "machine.MACHINE.md"
-        path.write_text(text, encoding="utf-8")
-        return path
-
-    def test_import_persists_valid_files_verbatim(self) -> None:
-        text = machine_file_text(
-            description="A machine that sweeps.",
-            spec_json=json.dumps(valid_dag()),
-        )
-        path = self.write_source(text)
-        result = import_machine(path, target_dir=self.library)
-        self.assertEqual(result["name"], "sweep")
-        stored = self.library / "sweep" / "MACHINE.md"
-        self.assertTrue(stored.is_file())
-        self.assertEqual(stored.read_text(encoding="utf-8"), text)
-
-    def test_import_preserves_crlf_and_cr_files_byte_for_byte(self) -> None:
-        # The import persists the SUPPLIED file: a valid CRLF or CR machine
-        # keeps its exact bytes (a read_text/write_text round trip would
-        # silently rewrite every line ending), and the stored copy still
-        # parses.
-        text = machine_file_text(spec_json=json.dumps(valid_dag()))
-        self.sources.mkdir(parents=True, exist_ok=True)
-        for line_ending in ("\r\n", "\r"):
-            source = self.sources / f"{len(line_ending)}-byte-newline.MACHINE.md"
-            source.write_bytes(text.replace("\n", line_ending).encode("utf-8"))
-            result = import_machine(source, target_dir=self.library)
-            stored = Path(result["path"])
-            self.assertEqual(stored.read_bytes(), source.read_bytes())
-            stored_machine, errors = parse_machine_file(
-                stored.read_text(encoding="utf-8"), source=str(stored)
-            )
-            self.assertEqual(errors, [])
-            assert stored_machine is not None
-            self.assertEqual(stored_machine.name, "sweep")
-
-    def test_import_rejects_invalid_spec_with_exact_errors_and_persists_nothing(self) -> None:
-        invalid_spec = {
-            "run": {"max_parallel": None},
-            "states": [{"id": "a", "entry": True, "subagent": {"prompt": "P."}}],
-        }
-        path = self.write_source(machine_file_text(spec_json=json.dumps(invalid_spec)))
-        with self.assertRaises(ValueError) as ctx:
-            import_machine(path, target_dir=self.library)
-        self.assertIn(
-            "run max_parallel must be an integer between 1 and 64", str(ctx.exception)
-        )
-        self.assertFalse(self.library.exists())
-
-    def test_import_rejects_both_forms_and_guaranteed_dead_specs(self) -> None:
-        both_forms = {
-            "nodes": [{"id": "a", "subagent": {"prompt": "P."}}],
-            "states": [{"id": "s", "subagent": {"prompt": "P."}}],
-        }
-        path = self.write_source(machine_file_text(spec_json=json.dumps(both_forms)))
-        with self.assertRaises(ValueError) as ctx:
-            import_machine(path, target_dir=self.library)
-        self.assertIn("pass either dag or machine form, not both", str(ctx.exception))
-        dead = {"states": [
-            {"id": "start", "entry": True, "subagent": {"prompt": "P."}},
-            {
-                "id": "loop",
-                "subagent": {"prompt": "P."},
-                "inputs": [{"name": "v", "type": "text", "from": "loop.v"}],
-                "outputs": [{"name": "v", "type": "text"}],
-            },
-        ]}
-        path = self.write_source(machine_file_text(spec_json=json.dumps(dead)))
-        with self.assertRaises(ValueError) as ctx:
-            import_machine(path, target_dir=self.library)
-        self.assertIn("cannot require itself", str(ctx.exception))
-        self.assertFalse(self.library.exists())
-
-    def test_import_rejects_malformed_files_with_format_errors(self) -> None:
-        path = self.write_source("# no frontmatter here")
-        with self.assertRaises(ValueError) as ctx:
-            import_machine(path, target_dir=self.library)
-        self.assertIn("must start with a `---` frontmatter block", str(ctx.exception))
-        self.assertFalse(self.library.exists())
-
-    def test_import_rejects_multiline_descriptions_and_persists_nothing(self) -> None:
-        # A quoted description decoding an embedded newline renders the
-        # machine across several listing rows: the import gate refuses it
-        # with the format's own sentence, exactly like any other parse
-        # failure.
-        path = self.write_source(machine_file_text(frontmatter=(
-            "---\nname: multiline\n"
-            'description: "A machine that\\nsweeps the branch."\n'
-            "version: 1\nauthor: Tester\n---"
-        )))
-        with self.assertRaises(ValueError) as ctx:
-            import_machine(path, target_dir=self.library)
-        self.assertIn("frontmatter description must be a single line", str(ctx.exception))
-        self.assertFalse(self.library.exists())
-
-    def test_import_rejects_missing_files_and_overwrites_renamed(self) -> None:
-        with self.assertRaises(ValueError) as ctx:
-            import_machine(self.sources / "nope.MACHINE.md", target_dir=self.library)
-        self.assertIn("machine file not found", str(ctx.exception))
-        text = machine_file_text()
-        first = self.write_source(text)
-        import_machine(first, target_dir=self.library)
-        result = import_machine(first, target_dir=self.library)
-        self.assertFalse(result["created"])
-
-    def test_import_gate_is_the_write_time_validator(self) -> None:
-        # The exact sentences import_machine raises are the write-time
-        # validator's: bypassing the gate must fail the reject test above.
-        invalid_spec = {"states": [{"id": "a", "entry": True, "subagent": 5}]}
-        path = self.write_source(machine_file_text(spec_json=json.dumps(invalid_spec)))
-        with self.assertRaises(ValueError) as ctx:
-            import_machine(path, target_dir=self.library)
-        self.assertIn(
-            "state a requires a subagent", str(ctx.exception)
-        )
-        self.assertFalse(self.library.exists())
-
-
-class MachineLibraryResolutionTest(unittest.TestCase):
-    """Repo directory first, user directory second."""
-
-    def setUp(self) -> None:
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name).resolve()
-        self.repo = root / "repo-machines"
-        self.user = root / "user-machines"
-
-    def store(self, root: Path, name: str, description: str, spec: dict[str, Any] | None = None) -> Path:
-        directory = root / name
-        directory.mkdir(parents=True, exist_ok=True)
-        spec = spec if spec is not None else {"states": [
-            {"id": "a", "entry": True, "subagent": {"prompt": "P."}}
-        ]}
-        text = machine_file_text(name=name, description=description, spec_json=json.dumps(spec))
-        path = directory / "MACHINE.md"
-        path.write_text(text, encoding="utf-8")
-        return path
-
-    def test_repo_dir_wins_over_user_dir(self) -> None:
-        repo_path = self.store(self.repo, "sweep", "The repo machine.")
-        user_path = self.store(self.user, "sweep", "The user machine.")
-        machine, path = resolve_machine("sweep", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(path, repo_path)
-        self.assertEqual(machine.description, "The repo machine.")
-
-    def test_frontmatter_name_wins_over_the_directory_name(self) -> None:
-        # Mirrors the skill library: the declared name is the machine's
-        # name even when its directory is named differently.
-        directory = self.user / "renamed-dir"
-        directory.mkdir(parents=True)
-        (directory / "MACHINE.md").write_text(
-            machine_file_text(name="sweep", description="The renamed machine."),
-            encoding="utf-8",
-        )
-        machine, path = resolve_machine("sweep", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(path, directory / "MACHINE.md")
-        self.assertEqual(machine.description, "The renamed machine.")
-        listed = list_machines(repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual([entry["name"] for entry in listed], ["sweep"])
-
-    def test_the_declared_name_wins_over_the_directory_name(self) -> None:
-        # The fast path reads <dir>/<name>/MACHINE.md but only returns it
-        # when its DECLARED name matches: a directory named `misdir`
-        # holding `name: actual` is not the machine `misdir` — it resolves
-        # as `actual` (and a repo machine declared `sweep` is never
-        # shadowed by a `sweep/` directory that declares another name).
-        directory = self.user / "misdir"
-        directory.mkdir(parents=True)
-        (directory / "MACHINE.md").write_text(
-            machine_file_text(name="actual", description="Declared, not directory-named."),
-            encoding="utf-8",
-        )
-        machine, path = resolve_machine("actual", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(path, directory / "MACHINE.md")
-        with self.assertRaises(ValueError) as raised:
-            resolve_machine("misdir", repo_dir=self.repo, user_dir=self.user)
-        self.assertIn("unknown machine 'misdir'", str(raised.exception))
-
-    def test_a_directory_named_machine_shadowing_is_refused(self) -> None:
-        # repo/sweep/ declares `other`: asking for `sweep` must not return
-        # that file, and a user machine legitimately named `sweep` wins.
-        misnamed = self.repo / "sweep"
-        misnamed.mkdir(parents=True)
-        (misnamed / "MACHINE.md").write_text(
-            machine_file_text(name="other", description="Not sweep."),
-            encoding="utf-8",
-        )
-        self.store(self.user, "sweep", "The real sweep.")
-        machine, path = resolve_machine("sweep", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(path, self.user / "sweep" / "MACHINE.md")
-        self.assertEqual(machine.description, "The real sweep.")
-
-    def test_user_dir_serves_names_the_repo_does_not_have(self) -> None:
-        self.store(self.repo, "repo-only", "The repo machine.")
-        user_path = self.store(self.user, "mine", "The user machine.")
-        machine, path = resolve_machine("mine", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(path, user_path)
-        self.assertEqual(machine.description, "The user machine.")
-
-    def test_unknown_name_lists_available_machines(self) -> None:
-        self.store(self.repo, "builder", "Builds.")
-        self.store(self.user, "sweep", "Sweeps.")
-        with self.assertRaises(ValueError) as ctx:
-            resolve_machine("missing", repo_dir=self.repo, user_dir=self.user)
-        self.assertIn("unknown machine 'missing'", str(ctx.exception))
-        self.assertIn("builder", str(ctx.exception))
-        self.assertIn("sweep", str(ctx.exception))
-
-    def test_invalid_machine_name_is_rejected_before_scanning(self) -> None:
-        with self.assertRaises(ValueError) as ctx:
-            resolve_machine("Not A Name", repo_dir=self.repo, user_dir=self.user)
-        self.assertIn("invalid characters", str(ctx.exception))
-
-    def test_list_machines_dedupes_repo_first_and_sorts_by_name(self) -> None:
-        self.store(self.repo, "sweep", "The repo machine.")
-        self.store(self.user, "sweep", "The user machine.")
-        self.store(self.user, "alpha", "An early machine.")
-        listed = list_machines(repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual([entry["name"] for entry in listed], ["alpha", "sweep"])
-        sweep = next(entry for entry in listed if entry["name"] == "sweep")
-        self.assertEqual(sweep["source"], "repo")
-        self.assertEqual(sweep["description"], "The repo machine.")
-        self.assertEqual(listed[0]["source"], "user")
-
-    def test_list_machines_skips_broken_files(self) -> None:
-        good = self.store(self.user, "good", "Good machine.")
-        broken = self.user / "broken" / "MACHINE.md"
-        broken.parent.mkdir(parents=True, exist_ok=True)
-        broken.write_text("no frontmatter", encoding="utf-8")
-        listed = list_machines(repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual([entry["name"] for entry in listed], ["good"])
-
-    def test_list_machines_excludes_spec_invalid_files_with_their_errors(self) -> None:
-        # The listing reports only machines resolve/run can use: a repo
-        # file whose spec fails the write-time validator never wins the
-        # name, a valid user machine shows instead, and the exact
-        # validator sentences ride the scan warnings (the CLI list
-        # surface) naming the broken file.
-        invalid = self.store(self.repo, "sweep", "The broken repo machine.", spec={"states": []})
-        self.store(self.user, "sweep", "The user machine.")
-        listed, warnings = _scan_machine_library(repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual([entry["name"] for entry in listed], ["sweep"])
-        self.assertEqual(listed[0]["source"], "user")
-        self.assertEqual(listed[0]["description"], "The user machine.")
-        self.assertEqual(
-            warnings,
-            [f"{invalid}: factory machine must declare between 1 and 1024 states, got 0"],
-        )
-        self.assertEqual(list_machines(repo_dir=self.repo, user_dir=self.user)[0]["source"], "user")
-
-    def test_resolve_machine_raises_exact_parse_errors_for_broken_files(self) -> None:
-        broken = self.user / "broken" / "MACHINE.md"
-        broken.parent.mkdir(parents=True, exist_ok=True)
-        broken.write_text("---\nname: broken\n---\n\n```machine-spec\n{}\n```\n", encoding="utf-8")
-        with self.assertRaises(ValueError) as ctx:
-            resolve_machine("broken", repo_dir=self.repo, user_dir=self.user)
-        self.assertIn("frontmatter description is required", str(ctx.exception))
-
-    def test_resolve_machine_reports_non_utf8_files_as_broken(self) -> None:
-        # A machine file that exists but does not decode is a broken library
-        # file, exactly like one that fails to parse: the decode error rides
-        # the broken frame with the SAME sentence the listing scan warns
-        # with (the shared verdict's wording, path-prefixed).
-        # (UnicodeDecodeError is a ValueError, so an unguarded read would
-        # instead surface through run_factory's name-rule arm as an
-        # invalid id.)
-        corrupt = self.user / "broken" / "MACHINE.md"
-        corrupt.parent.mkdir(parents=True, exist_ok=True)
-        corrupt.write_bytes(b"\xff\xfe\xff not utf-8")
-        with self.assertRaises(MachineResolutionError) as ctx:
-            resolve_machine("broken", repo_dir=self.repo, user_dir=self.user)
-        self.assertTrue(ctx.exception.broken)
-        self.assertIn("not valid UTF-8", str(ctx.exception))
-        self.assertIn(str(corrupt), str(ctx.exception))
-
-    def test_resolve_machine_reports_spec_invalid_files_as_broken(self) -> None:
-        # A file that parses but carries a spec the write-time validator
-        # rejects is the exists-but-broken case at resolve time when it is
-        # the name's only carrier — the exact broken frame naming the file,
-        # never a usable machine the run rejects late, and never a missing
-        # frame. The scan path below skips one in a differently-named
-        # directory, so an unknown name keeps the missing frame instead of
-        # resolving a spec-invalid file, and a file at the name's directory
-        # that DECLARES another name never carried the requested one: the
-        # invalid file claims no name on either surface.
-        invalid = self.store(self.repo, "sweep", "The broken repo machine.", spec={"states": []})
-        with self.assertRaises(MachineResolutionError) as ctx:
-            resolve_machine("sweep", repo_dir=self.repo, user_dir=self.user)
-        self.assertTrue(ctx.exception.broken)
-        message = str(ctx.exception)
-        self.assertIn(str(invalid), message)
-        self.assertIn("factory machine must declare between 1 and 1024 states, got 0", message)
-        renamed = self.repo / "renamed-dir"
-        renamed.mkdir(parents=True)
-        (renamed / "MACHINE.md").write_text(
-            machine_file_text(
-                name="ghost", description="Ghost.", spec_json=json.dumps({"states": []})
-            ),
-            encoding="utf-8",
-        )
-        with self.assertRaises(MachineResolutionError) as scan_ctx:
-            resolve_machine("ghost", repo_dir=self.repo, user_dir=self.user)
-        self.assertFalse(scan_ctx.exception.broken)
-        self.assertIn("unknown machine 'ghost'", str(scan_ctx.exception))
-        misnamed = self.repo / "warp"
-        misnamed.mkdir(parents=True)
-        (misnamed / "MACHINE.md").write_text(
-            machine_file_text(
-                name="other", description="Not warp.", spec_json=json.dumps({"states": []})
-            ),
-            encoding="utf-8",
-        )
-        with self.assertRaises(MachineResolutionError) as misnamed_ctx:
-            resolve_machine("warp", repo_dir=self.repo, user_dir=self.user)
-        self.assertFalse(misnamed_ctx.exception.broken)
-        self.assertIn("unknown machine 'warp'", str(misnamed_ctx.exception))
-
-    def test_list_and_resolve_agree_on_spec_invalid_files(self) -> None:
-        # Cursor's finding: the scan skips a spec-invalid repo machine so
-        # the listing surfaces a valid user machine of the same name, but
-        # resolve still raised broken on the repo file — `factory list`
-        # advertised a machine that run and export refused. Both surfaces
-        # now share _read_library_machine's verdict: an invalid file never
-        # claims its name, so the valid user machine serves exactly where
-        # the listing shows it, and export copies it verbatim.
-        self.store(self.repo, "sweep", "The broken repo machine.", spec={"states": []})
-        user_path = self.store(self.user, "sweep", "The user machine.")
-        listed = list_machines(repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual([entry["name"] for entry in listed], ["sweep"])
-        self.assertEqual(listed[0]["source"], "user")
-        machine, path = resolve_machine("sweep", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(path, user_path)
-        self.assertEqual(machine.description, "The user machine.")
-        self.assertEqual(validate_factory_spec(machine.spec), [])
-        out = self.user.parent / "exported.MACHINE.md"
-        result = export_library_machine("sweep", out, repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(result["source"], "library")
-        self.assertEqual(out.read_text(encoding="utf-8"), user_path.read_text(encoding="utf-8"))
-
-    def test_resolve_falls_through_parse_broken_files_to_valid_user_machines(self) -> None:
-        # The shared verdict covers every invalidity class: a repo file
-        # that fails to parse claims its name no more than a spec-invalid
-        # one, so the valid user machine serves on both surfaces (the
-        # listing always skipped it) instead of resolve raising broken on
-        # the repo file.
-        broken = self.repo / "sweep" / "MACHINE.md"
-        broken.parent.mkdir(parents=True)
-        broken.write_text("no frontmatter", encoding="utf-8")
-        user_path = self.store(self.user, "sweep", "The user machine.")
-        listed = list_machines(repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual([entry["name"] for entry in listed], ["sweep"])
-        machine, path = resolve_machine("sweep", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(path, user_path)
-        self.assertEqual(machine.description, "The user machine.")
-
-    def test_one_non_utf8_file_never_poisons_the_listing_scan(self) -> None:
-        # The shared scan skips a non-decodable file like any other broken
-        # one (its warning rides the CLI list surface), so it can neither
-        # break the listing nor reframe an unrelated unknown name.
-        self.store(self.repo, "builder", "Builds.")
-        corrupt = self.user / "zz-corrupt" / "MACHINE.md"
-        corrupt.parent.mkdir(parents=True, exist_ok=True)
-        corrupt.write_bytes(b"\xff\xfe")
-        listed, warnings = _scan_machine_library(repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual([entry["name"] for entry in listed], ["builder"])
-        self.assertTrue(any("not valid UTF-8" in warning for warning in warnings), warnings)
-        with self.assertRaises(MachineResolutionError) as ctx:
-            resolve_machine("missing", repo_dir=self.repo, user_dir=self.user)
-        self.assertFalse(ctx.exception.broken)
-        self.assertIn("unknown machine 'missing'", str(ctx.exception))
-        self.assertIn("builder", str(ctx.exception))
-
-    def test_env_overrides_drive_the_production_dirs(self) -> None:
-        env = patch.dict(os.environ, {
-            "PRIME_AGENT_MACHINES_DIR": str(self.repo),
-            "PRIME_AGENT_CODING_AGENT_DIR": str(Path(self.repo).parent / "agent-home"),
-        })
-        env.start()
-        self.addCleanup(env.stop)
-        self.store(self.repo, "sweep", "The repo machine.")
-        self.assertEqual(repo_machines_dir(), self.repo)
-        self.assertEqual(user_machines_dir(), Path(self.repo).parent / "agent-home" / "machines")
-        machine, path = resolve_machine("sweep")
-        self.assertEqual(path, self.repo / "sweep" / "MACHINE.md")
-
-    def test_the_bundled_library_ships_inside_the_runtime_package(self) -> None:
-        # The repo level is the packaged library: the machines directory
-        # beside this module (site-packages/rlm/machines in an installed
-        # kernel, src/rlm/machines in a checkout), so an installed kernel
-        # resolves the seeds a checkout does. The env override still wins.
-        packaged = Path(factory_module.__file__).resolve().parent / "machines"
-        repo_dir = repo_machines_dir()
-        self.assertEqual(repo_dir, packaged)
-        self.assertTrue(packaged.is_dir())
-        with patch.dict(os.environ, {"PRIME_AGENT_MACHINES_DIR": str(self.repo)}):
-            self.assertEqual(repo_machines_dir(), self.repo)
-
-    def test_the_shipped_seed_machines_validate_clean(self) -> None:
-        # The repo-level library resolves as the packaged directory and the
-        # shipped examples parse, validate, and canonicalize: a broken seed
-        # fails here before it can ship.
-        repo_dir = repo_machines_dir()
-        names = {entry["name"] for entry in list_machines(repo_dir=repo_dir, user_dir=Path("/nonexistent-user-machines"))}
-        self.assertIn("review-sweep", names)
-        self.assertIn("builder", names)
-        self.assertIn("pr-manager", names)
-        for name in ("review-sweep", "builder", "pr-manager"):
-            machine, path = resolve_machine(name, repo_dir=repo_dir, user_dir=Path("/nonexistent-user-machines"))
-            self.assertEqual(machine.name, name)
-            self.assertEqual(validate_factory_spec(machine.spec), [], name)
-            self.assertEqual(validate_factory_spec(canonicalize_factory_spec(machine.spec)), [], name)
-            machine_two = parse_machine_file(path.read_text(encoding="utf-8"), source=str(path))[0]
-            assert machine_two is not None
-            self.assertEqual(machine_two.spec, machine.spec, name)
-
-
-class MachineCliDispatchTest(unittest.TestCase):
-    """The JSON facade the CLI's factory subcommands drive.
-
-    The payload carries only what the user typed (an op, a path, a name, an
-    out target); the dispatch process resolves every library directory
-    itself through the production env seams (`PRIME_AGENT_MACHINES_DIR`,
-    `PRIME_AGENT_CODING_AGENT_DIR`), so these tests exercise the same
-    resolution a real CLI invocation runs.
-    """
-
-    def setUp(self) -> None:
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name).resolve()
-        self.repo = root / "repo-machines"
-        self.agent_home = root / "agent-home"
-        self.sources = root / "sources"
-        self.out_dir = root / "out"
-        self.source_text = machine_file_text(
-            description="A machine that sweeps.", spec_json=json.dumps(valid_dag())
-        )
-        self.sources.mkdir(parents=True, exist_ok=True)
-        self.source_path = self.sources / "machine.MACHINE.md"
-        self.source_path.write_text(self.source_text, encoding="utf-8")
-        env = patch.dict(os.environ, {
-            "PRIME_AGENT_MACHINES_DIR": str(self.repo),
-            "PRIME_AGENT_CODING_AGENT_DIR": str(self.agent_home),
-        })
-        env.start()
-        self.addCleanup(env.stop)
-
-    def test_list_answers_the_levels_and_read_answers_one_machine(self) -> None:
-        listed = cli_dispatch({"op": "list"})
-        self.assertEqual(
-            listed["levels"],
-            [
-                {"source": "repo", "path": str(self.repo)},
-                {"source": "user", "path": str(self.agent_home / "machines")},
-            ],
-        )
-        read = cli_dispatch({"op": "read", "path": str(self.source_path)})
-        self.assertEqual(
-            read,
-            {
-                "ok": True,
-                "name": "sweep",
-                "description": "A machine that sweeps.",
-                "version": read["version"],
-                "author": read["author"],
-                "spec": valid_dag(),
-            },
-        )
-        self.assertEqual(
-            cli_dispatch({"op": "read", "name": "absent"})["ok"],
-            False,
-        )
-        self.assertEqual(
-            cli_dispatch({"op": "read"}),
-            {"ok": False, "errors": ["factory read requires a `path` or `name` string"]},
-        )
-
-    def test_import_dispatch_persists_into_the_user_library(self) -> None:
-        result = cli_dispatch({"op": "import", "path": str(self.source_path)})
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(result["name"], "sweep")
-        destination = self.agent_home / "machines" / "sweep" / "MACHINE.md"
-        self.assertEqual(Path(result["path"]), destination)
-        self.assertEqual(destination.read_text(encoding="utf-8"), self.source_text)
-
-    def test_import_dispatch_surfaces_gate_errors_as_data(self) -> None:
-        bad = self.sources / "bad.MACHINE.md"
-        bad.write_text(
-            machine_file_text(spec_json=json.dumps({"run": {"max_parallel": None}, "states": [
-                {"id": "a", "entry": True, "subagent": {"prompt": "P."}}
-            ]})),
-            encoding="utf-8",
-        )
-        result = cli_dispatch({"op": "import", "path": str(bad)})
-        self.assertFalse(result["ok"])
-        self.assertFalse((self.agent_home / "machines").exists())
-        self.assertTrue(any("max_parallel must be an integer between 1 and 64" in e for e in result["errors"]), result)
-
-    def test_export_dispatch_resolves_library_machines(self) -> None:
-        import_machine(self.source_path, target_dir=self.repo)
-        result = cli_dispatch({
-            "op": "export",
-            "name": "sweep",
-            "out": str(self.out_dir / "shared.MACHINE.md"),
-        })
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(result["source"], "library")
-        self.assertEqual(
-            Path(result["path"]).read_text(encoding="utf-8"), self.source_text
-        )
-
-    def test_export_dispatch_refuses_to_overwrite_the_target(self) -> None:
-        import_machine(self.source_path, target_dir=self.repo)
-        target = self.out_dir / "shared.MACHINE.md"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("keep me", encoding="utf-8")
-        result = cli_dispatch({
-            "op": "export",
-            "name": "sweep",
-            "out": str(target),
-        })
-        self.assertFalse(result["ok"])
-        self.assertTrue(any("already exists" in e for e in result["errors"]), result)
-        self.assertEqual(target.read_text(encoding="utf-8"), "keep me")
-
-    def test_export_dispatch_resolves_the_library_only(self) -> None:
-        # A fresh CLI process has no session state, so the dispatch resolves
-        # library machines only: a stored factory entry never intercepts
-        # the CLI's export, even when one exists.
-        self.agent_home.mkdir(parents=True, exist_ok=True)
-        (self.agent_home / "settings.json").write_text(
-            json.dumps({"factory": {"enabled": True}}), encoding="utf-8"
-        )
-        harness = HarnessState(Path(self.agent_home) / "harness_state.json")
-        previous_executor = factory_module._DEFAULT_EXECUTOR
-        factory_module._DEFAULT_EXECUTOR = FactoryExecutor(harness=harness)
-        self.addCleanup(lambda: setattr(factory_module, "_DEFAULT_EXECUTOR", previous_executor))
-        harness.create_factory(
-            "sweep", "Stored.",
-            machine={"states": [{"id": "a", "entry": True, "subagent": {"prompt": "P."}}]},
-        )
-        result = cli_dispatch({"op": "export", "name": "sweep", "out": str(self.out_dir / "s.MACHINE.md")})
-        self.assertFalse(result["ok"])
-        self.assertTrue(any("unknown machine 'sweep'" in e for e in result["errors"]), result)
-
-    def test_export_dispatch_reports_unknown_machines(self) -> None:
-        result = cli_dispatch({
-            "op": "export",
-            "name": "ghost",
-            "out": str(self.out_dir / "ghost.MACHINE.md"),
-        })
-        self.assertFalse(result["ok"])
-        self.assertTrue(any("unknown machine 'ghost'" in e for e in result["errors"]), result)
-
-    def test_list_dispatch_lists_the_library_with_warnings(self) -> None:
-        (self.repo / "sweep").mkdir(parents=True)
-        (self.repo / "sweep" / "MACHINE.md").write_text(self.source_text, encoding="utf-8")
-        broken = self.agent_home / "machines" / "broken"
-        broken.mkdir(parents=True)
-        (broken / "MACHINE.md").write_text("no frontmatter", encoding="utf-8")
-        result = cli_dispatch({"op": "list"})
-        self.assertTrue(result["ok"], result)
-        self.assertEqual([m["name"] for m in result["machines"]], ["sweep"])
-        self.assertEqual(result["machines"][0]["source"], "repo")
-        self.assertTrue(any("broken" in warning for warning in result["warnings"]), result)
-
-    def test_dispatch_rejects_bad_payloads(self) -> None:
-        self.assertEqual(cli_dispatch("nope")["ok"], False)
-        missing = cli_dispatch({"op": "import"})
-        self.assertFalse(missing["ok"])
-        self.assertIn("requires a `path` string", missing["errors"][0])
-        unknown_op = cli_dispatch({"op": "wat"})
-        self.assertFalse(unknown_op["ok"])
-        self.assertIn("unknown factory cli op", unknown_op["errors"][0])
-        self.assertIn("'list'", unknown_op["errors"][0])
-
-
 # ---------------------------------------------------------------------------
 # The mermaid renderer and the library graph seam (the TUI library view's
 # kernel surface).
 # ---------------------------------------------------------------------------
 
 
-class SpecToMermaidTest(unittest.TestCase):
-    """One spec as diagram text: pure, form-driven, deterministic."""
-
-    def test_the_shipped_pr_manager_seed_renders_its_guarded_transitions(self) -> None:
-        machine, _path = resolve_machine("pr-manager")
-        self.assertEqual(
-            spec_to_mermaid(machine.spec),
-            """stateDiagram-v2
-    state "entry" as entry
-    state "reviewing" as reviewing
-    state "fixing" as fixing
-    state "monitoring" as monitoring
-    [*] --> entry
-    entry --> reviewing
-    reviewing --> fixing: verdict.approved eq false
-    reviewing --> monitoring: verdict.approved eq true
-    fixing --> reviewing
-""",
-        )
-
-    def test_the_shipped_review_sweep_seed_renders_the_foreach_annotation(self) -> None:
-        machine, _path = resolve_machine("review-sweep")
-        self.assertEqual(
-            spec_to_mermaid(machine.spec),
-            """flowchart TB
-    files
-    review["review<br/>foreach: over files (max 256)"]
-    report
-    files --> review
-    files --> report
-    review --> report
-""",
-        )
-
-    def test_guard_text_cannot_add_mermaid_syntax(self) -> None:
-        output = 'result;%%"\n'
-        machine = {
-            "states": [
-                {"id": "source", "entry": True, "subagent": "worker",
-                 "outputs": [{"name": output, "type": "json"}]},
-                {"id": "sink", "subagent": "worker"},
-            ],
-            "transitions": [{
-                "from": "source", "to": "sink",
-                "when": {"output": output, "path": "item;%%", "op": "eq", "value": "x;#<>&"},
-            }],
-        }
-        self.assertEqual(validate_factory_spec(machine), [])
-        self.assertEqual(
-            spec_to_mermaid(machine).splitlines()[-1],
-            "    source --> sink: result#59;#37;#37;#34;#10;.item#59;#37;#37; "
-            "eq #34;x#59;#35;#60;#62;#38;#34;",
-        )
-        self.assertEqual(len(spec_to_mermaid(machine).splitlines()), 5)
-
-    def test_foreach_text_cannot_close_its_mermaid_label(self) -> None:
-        over = 'items"]\nrogue-->node;%%'
-        dag = {"nodes": [
-            {"id": "source", "subagent": "worker",
-             "outputs": [{"name": "items", "type": "json"}]},
-            {"id": "review", "subagent": "worker",
-             "inputs": [{"name": over, "type": "json", "from": "source.items"}],
-             "foreach": {"over": over, "max": 2}},
-        ]}
-        self.assertEqual(validate_factory_spec(dag), [])
-        self.assertEqual(
-            spec_to_mermaid(dag),
-            'flowchart TB\n'
-            '    source\n'
-            '    review["review<br/>foreach: over '
-            'items#34;#93;#10;rogue--#62;node#59;#37;#37; (max 2)"]\n'
-            '    source --> review\n',
-        )
-
-    def test_exists_guard_ignores_a_declared_value_in_its_label(self) -> None:
-        machine = valid_machine()
-        guard = machine["transitions"][2]["when"]
-        guard["value"] = False
-        self.assertEqual(validate_factory_spec(machine), [])
-        self.assertTrue(_guard_passes(guard, {"verdict": True}))
-        self.assertEqual(
-            spec_to_mermaid(machine).splitlines()[-2],
-            "    reviewing --> reviewing: verdict exists",
-        )
-
-    def test_ids_mermaid_cannot_read_alias_with_their_spelling_as_the_label(self) -> None:
-        # Keywords parse as statements, so a state or node spelled like one
-        # aliases; a generated dag alias skips ids the spec already uses.
-        machine = {
-            "states": [
-                {"id": "end", "entry": True, "subagent": {"prompt": "P."}},
-                {"id": "note", "subagent": {"prompt": "P."}},
-            ],
-            "transitions": [{"from": "end", "to": "note"}],
-        }
-        self.assertEqual(
-            spec_to_mermaid(machine),
-            'stateDiagram-v2\n'
-            '    state "end" as end_state\n'
-            '    state "note" as note_state\n'
-            '    [*] --> end_state\n'
-            '    end_state --> note_state\n',
-        )
-        dag = {"nodes": [
-            {"id": "m0", "subagent": "worker"},
-            {"id": "end", "subagent": "worker", "depends_on": ["m0"]},
-        ]}
-        self.assertEqual(validate_factory_spec(dag), [])
-        self.assertEqual(spec_to_mermaid(dag), 'flowchart TB\n    m0\n    m1["end"]\n    m0 --> m1\n')
-
-    def test_every_guard_shape_renders_its_own_label(self) -> None:
-        rendered = spec_to_mermaid(valid_machine())
-        self.assertIn("collect --> reviewing\n", rendered)
-        # the valued guard with a path, the valueless exists guard
-        self.assertIn("reviewing --> fixing: verdict.approved eq false\n", rendered)
-        self.assertIn("reviewing --> reviewing: verdict exists\n", rendered)
-        self.assertIn("fixing --> reviewing\n", rendered)
-        self.assertIn("[*] --> collect\n", rendered)
-    def test_hyphenated_state_ids_alias_without_merging_nodes(self) -> None:
-        # stateDiagram-v2 ids cannot carry hyphens, so a hyphenated id
-        # aliases to its underscored form — and two ids aliasing to the
-        # same spelling (`a-b` and `a_b`) disambiguate, never merge.
-        machine = {
-            "states": [
-                {"id": "a-b", "entry": True, "subagent": {"prompt": "P."}},
-                {"id": "a_b", "subagent": {"prompt": "P."}},
-                {"id": "c", "subagent": {"prompt": "P."}},
-            ],
-            "transitions": [
-                {"from": "a-b", "to": "c"},
-                {"from": "a_b", "to": "c", "when": {"output": "o", "op": "exists"}},
-            ],
-        }
-        rendered = spec_to_mermaid(machine)
-        self.assertIn('    state "a-b" as a_b\n', rendered)
-        self.assertIn('    state "a_b" as a_b_2\n', rendered)
-        self.assertIn("    a_b --> c\n", rendered)
-        self.assertIn("    a_b_2 --> c: o exists\n", rendered)
-
-    def test_a_join_renders_one_edge_per_source(self) -> None:
-        # stateDiagram-v2 has no multi-source edge: a join renders its
-        # connectivity, one edge per source state.
-        machine = {
-            "states": [
-                {"id": "a", "entry": True, "subagent": {"prompt": "P."}},
-                {"id": "b", "entry": True, "subagent": {"prompt": "P."}},
-                {"id": "c", "subagent": {"prompt": "P."}},
-            ],
-            "transitions": [{"from": ["a", "b"], "to": "c"}],
-        }
-        rendered = spec_to_mermaid(machine)
-        self.assertIn("    a --> c\n", rendered)
-        self.assertIn("    b --> c\n", rendered)
-
-    def test_every_entry_state_is_marked_and_edgeless_states_stay_nodes(self) -> None:
-        machine = {
-            "states": [
-                {"id": "one", "entry": True, "subagent": {"prompt": "P."}},
-                {"id": "two", "entry": True, "subagent": {"prompt": "P."}},
-                # No transitions at all: the edge-less states still render
-                # as declared nodes.
-                {"id": "orphan", "subagent": {"prompt": "P."}},
-            ],
-        }
-        rendered = spec_to_mermaid(machine)
-        self.assertIn("    [*] --> one\n", rendered)
-        self.assertIn("    [*] --> two\n", rendered)
-        self.assertIn('    state "orphan" as orphan\n', rendered)
-
-    def test_dag_effective_edges_include_every_input_source(self) -> None:
-        dag = valid_dag()
-        rendered = spec_to_mermaid(dag)
-        self.assertTrue(rendered.startswith("flowchart TB\n"), rendered)
-        self.assertIn("    collect --> fan-out\n", rendered)
-        self.assertIn("    collect --> review\n", rendered)
-        self.assertIn("    fan-out --> review\n", rendered)
-
-    def test_neither_form_renders_the_machine_header_alone(self) -> None:
-        # The pure renderer renders the shape it is given (the seams feed
-        # it validated specs only): an unrecognized spec renders the
-        # machine header with nothing after it, never a crash.
-        self.assertEqual(spec_to_mermaid(None), "stateDiagram-v2\n")
-        self.assertEqual(spec_to_mermaid({"run": {}}), "stateDiagram-v2\n")
-
-
-class MachineLibraryGraphTest(unittest.TestCase):
-    """The library graph seam: one machine's fields plus its rendering."""
-
-    def setUp(self) -> None:
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name).resolve()
-        self.repo = root / "repo-machines"
-        self.user = root / "user-machines"
-
-    def store(self, root: Path, name: str, description: str, spec: dict[str, Any]) -> Path:
-        directory = root / name
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / "MACHINE.md"
-        path.write_text(
-            machine_file_text(
-                name=name,
-                description=description,
-                spec_json=json.dumps(spec),
-            ),
-            encoding="utf-8",
-        )
-        return path
-
-    def test_library_graph_returns_the_machine_fields_and_its_mermaid(self) -> None:
-        machine = {
-            "run": {"max_parallel": 2},
-            "states": [
-                {
-                    "id": "source",
-                    "entry": True,
-                    "subagent": {"prompt": "P."},
-                    "outputs": [{"name": "o", "type": "json"}],
-                },
-                {"id": "sink", "subagent": {"prompt": "P."}},
-            ],
-            "transitions": [
-                {"from": "source", "to": "sink", "when": {"output": "o", "op": "eq", "value": 1}},
-            ],
-        }
-        self.store(self.repo, "sweep", "The repo machine.", machine)
-        graph = library_graph("sweep", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(
-            graph["name"], "sweep",
-        )
-        self.assertEqual(graph["description"], "The repo machine.")
-        self.assertEqual(graph["version"], "1")
-        self.assertEqual(graph["author"], "Tester")
-        # the spec is the file's own payload, and the mermaid renders it
-        self.assertEqual(graph["spec"], machine)
-        self.assertEqual(
-            graph["mermaid"],
-            """stateDiagram-v2
-    state "source" as source
-    state "sink" as sink
-    [*] --> source
-    source --> sink: o eq 1
-""",
-        )
-
-    def test_library_graph_resolves_repo_machines_first(self) -> None:
-        machine = {"states": [{"id": "a", "entry": True, "subagent": {"prompt": "P."}}]}
-        self.store(self.repo, "sweep", "The repo machine.", machine)
-        self.store(self.user, "sweep", "The user machine.", machine)
-        graph = library_graph("sweep", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(graph["description"], "The repo machine.")
-        graph = library_graph("sweep", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(graph["mermaid"], spec_to_mermaid(machine))
-
-    def test_listing_matches_graph_for_exact_directory_name_conflicts(self) -> None:
-        machine = {"states": [{"id": "a", "entry": True, "subagent": "worker"}]}
-        renamed = self.store(self.repo, "build", "Declared-name machine.", machine)
-        renamed.parent.rename(self.repo / "alias")
-        for root in (self.user, self.repo):
-            with self.subTest(exact_directory=root):
-                exact = self.store(root, "build", "Exact-directory machine.", machine)
-                listed = list_machines(repo_dir=self.repo, user_dir=self.user)
-                graph = library_graph("build", repo_dir=self.repo, user_dir=self.user)
-                self.assertEqual(listed[0]["path"], str(exact))
-                self.assertEqual(listed[0]["description"], graph["description"])
-                self.assertEqual(graph["description"], "Exact-directory machine.")
-    def test_library_graph_serves_user_machines_the_repo_lacks(self) -> None:
-        machine = {"nodes": [{"id": "a", "subagent": {"prompt": "P."}}]}
-        self.store(self.user, "mine", "The user machine.", machine)
-        graph = library_graph("mine", repo_dir=self.repo, user_dir=self.user)
-        self.assertEqual(graph["description"], "The user machine.")
-        self.assertTrue(graph["mermaid"].startswith("flowchart TB\n"))
-
-    def test_library_graph_names_the_library_for_an_unknown_machine(self) -> None:
-        with self.assertRaises(MachineResolutionError) as raised:
-            library_graph("missing", repo_dir=self.repo, user_dir=self.user)
-        self.assertFalse(raised.exception.broken)
-        self.assertIn("unknown machine 'missing'", str(raised.exception))
-        self.assertIn("machines: none", str(raised.exception))
-
-    def test_library_graph_reports_a_broken_machine_as_broken(self) -> None:
-        broken = self.user / "broken" / "MACHINE.md"
-        broken.parent.mkdir(parents=True, exist_ok=True)
-        broken.write_text(
-            "---\nname: broken\n---\n\n```machine-spec\n{}\n```\n", encoding="utf-8"
-        )
-        with self.assertRaises(MachineResolutionError) as raised:
-            library_graph("broken", repo_dir=self.repo, user_dir=self.user)
-        self.assertTrue(raised.exception.broken)
-        self.assertIn("frontmatter description is required", str(raised.exception))
-
-    def test_library_graph_rejects_an_invalid_name_before_scanning(self) -> None:
-        with self.assertRaises(ValueError) as raised:
-            library_graph("Not A Name", repo_dir=self.repo, user_dir=self.user)
-        self.assertIn("machine name contains invalid characters", str(raised.exception))
-
+# ---------------------------------------------------------------------------
+# The mermaid renderer and the library graph seam (the TUI library view's
+# kernel surface).
+# ---------------------------------------------------------------------------
 
 
 class ExportMachineTest(unittest.TestCase):
@@ -11811,47 +8867,17 @@ class ExportMachineTest(unittest.TestCase):
 
         self.addCleanup(restore)
 
-    def test_exports_a_library_machine_verbatim(self) -> None:
-        text = machine_file_text(description="A machine that sweeps.", spec_json=json.dumps(valid_dag()))
-        directory = self.library / "sweep"
-        directory.mkdir(parents=True)
-        (directory / "MACHINE.md").write_text(text, encoding="utf-8")
-        out = self.out_dir / "shared.MACHINE.md"
-        result = export_machine("sweep", out, repo_dir=None, user_dir=self.library)
-        self.assertEqual(result["source"], "library")
-        self.assertEqual(out.read_text(encoding="utf-8"), text)
-
-    def test_export_refuses_to_silently_overwrite_the_target(self) -> None:
-        # A fresh target only: an existing file refuses (overwrite=True is
-        # the explicit opt-in), so an export never clobbers a user file.
-        text = machine_file_text(description="A machine that sweeps.", spec_json=json.dumps(valid_dag()))
-        directory = self.library / "sweep"
-        directory.mkdir(parents=True)
-        (directory / "MACHINE.md").write_text(text, encoding="utf-8")
-        out = self.out_dir / "shared.MACHINE.md"
-        out.write_text("keep me", encoding="utf-8")
-        with self.assertRaises(ValueError) as raised:
-            export_machine("sweep", out, repo_dir=None, user_dir=self.library)
-        self.assertIn("already exists", str(raised.exception))
-        self.assertEqual(out.read_text(encoding="utf-8"), "keep me")
-        result = export_machine("sweep", out, repo_dir=None, user_dir=self.library, overwrite=True)
-        self.assertEqual(result["source"], "library")
-        self.assertEqual(out.read_text(encoding="utf-8"), text)
-
     def test_export_refuses_a_symlinked_target_without_following_it(self) -> None:
         # The no-overwrite path creates the file exclusively, so a symlink
         # planted at the target refuses instead of being followed and its
         # victim keeps its bytes.
-        text = machine_file_text(description="A machine that sweeps.", spec_json=json.dumps(valid_dag()))
-        directory = self.library / "sweep"
-        directory.mkdir(parents=True)
-        (directory / "MACHINE.md").write_text(text, encoding="utf-8")
+        self.harness.create_factory("Sweep", "A machine that sweeps.", id="sweep", dag=valid_dag())
         victim = self.out_dir / "victim.txt"
         victim.write_text("keep me", encoding="utf-8")
         link = self.out_dir / "link.MACHINE.md"
         link.symlink_to(victim)
         with self.assertRaises(ValueError) as raised:
-            export_machine("sweep", link, repo_dir=None, user_dir=self.library)
+            export_machine("sweep", link)
         self.assertIn("already exists", str(raised.exception))
         self.assertEqual(victim.read_text(encoding="utf-8"), "keep me")
         self.assertTrue(link.is_symlink())
@@ -11884,10 +8910,29 @@ class ExportMachineTest(unittest.TestCase):
         export_factory_spec(valid_machine(), out, name="sweep", description="Overwrite.", overwrite=True)
         self.assertIn("Overwrite.", out.read_text(encoding="utf-8"))
 
-    def test_spec_export_multiline_description_is_one_sentence(self) -> None:
-        # The single-line rule lives in machine_description_errors alone:
-        # one defect, one sentence, whether the description arrives as a
-        # parsed frontmatter value or an export argument.
+    def test_a_spec_that_is_not_json_data_is_refused_before_the_host(self) -> None:
+        calls = len(FACTORY_VALIDATOR.calls)
+        tuple_dep = {"nodes": [node("a"), node("b", depends_on=("a",))]}
+        self.assertEqual(
+            factory_module.check_factory_spec(tuple_dep),
+            ["factory spec must be JSON data: lists, objects with string keys, strings, finite numbers, booleans, null"],
+        )
+        self.assertEqual(len(FACTORY_VALIDATOR.calls), calls)
+
+    def test_a_missing_export_name_reaches_the_validator(self) -> None:
+        export_factory_spec_name_none = lambda: export_factory_spec(  # noqa: E731
+            valid_machine(), self.out_dir / "n.MACHINE.md", name=None, description=None
+        )
+        FACTORY_VALIDATOR.errors = ["machine name must be a non-empty string"]
+        self.addCleanup(setattr, FACTORY_VALIDATOR, "errors", [])
+        with self.assertRaisesRegex(ValueError, "machine name must be a non-empty string"):
+            export_factory_spec_name_none()
+        self.assertEqual(FACTORY_VALIDATOR.calls[-1], {"spec": valid_machine(), "name": None, "description": None})
+
+    def test_spec_export_refuses_with_the_validator_errors(self) -> None:
+        # The spec, name, and description go to the host's validator together.
+        FACTORY_VALIDATOR.errors = ["frontmatter description must be a single line"]
+        self.addCleanup(setattr, FACTORY_VALIDATOR, "errors", [])
         with self.assertRaises(ValueError) as raised:
             export_factory_spec(
                 valid_machine(),
@@ -11895,27 +8940,31 @@ class ExportMachineTest(unittest.TestCase):
                 name="sweep",
                 description="A machine that\nsweeps.",
             )
+        self.assertEqual(str(raised.exception), "frontmatter description must be a single line")
         self.assertEqual(
-            str(raised.exception), "frontmatter description must be a single line"
+            FACTORY_VALIDATOR.calls[-1],
+            {"spec": valid_machine(), "name": "sweep", "description": "A machine that\nsweeps."},
         )
+        self.assertFalse((self.out_dir / "x.MACHINE.md").exists())
 
     def test_exports_a_stored_entry_spec_byte_pretty(self) -> None:
         self.harness.create_factory("Sweep", "A machine that sweeps.", id="sweep", dag=valid_dag())
         out = self.out_dir / "sweep.MACHINE.md"
-        result = export_machine("sweep", out, repo_dir=None, user_dir=self.library)
+        result = export_machine("sweep", out)
         self.assertEqual(result["source"], "spec")
-        machine, errors = parse_machine_file(out.read_text(encoding="utf-8"), source=str(out))
-        self.assertEqual(errors, [])
-        assert machine is not None
-        self.assertEqual(machine.name, "sweep")
-        self.assertEqual(validate_factory_spec(machine.spec), [])
-        self.assertEqual(canonicalize_factory_spec(machine.spec), canonicalize_factory_spec(valid_dag()))
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("name: sweep\n", text)
+        spec = rendered_spec(text)
+        self.assertEqual(canonicalize_factory_spec(spec), canonicalize_factory_spec(valid_dag()))
 
     def test_entry_ids_that_are_not_machine_names_are_rejected(self) -> None:
         self.harness.create_factory("Sweep", "A machine that sweeps.", id="Sweep Entry", dag=valid_dag())
+        FACTORY_VALIDATOR.errors = ["machine name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)"]
+        self.addCleanup(setattr, FACTORY_VALIDATOR, "errors", [])
         with self.assertRaises(ValueError) as ctx:
-            export_machine("Sweep Entry", self.out_dir / "x.MACHINE.md", repo_dir=None, user_dir=self.library)
-        self.assertIn("invalid characters", str(ctx.exception))
+            export_machine("Sweep Entry", self.out_dir / "x.MACHINE.md")
+        self.assertIn("cannot become a machine name", str(ctx.exception))
+        self.assertEqual(FACTORY_VALIDATOR.calls[-1], {"name": "Sweep Entry"})
 
     def test_exports_a_runs_canonical_machine(self) -> None:
         self.harness.create_factory("Sweep", "A machine that sweeps.", id="sweep", machine=valid_machine())
@@ -11925,38 +8974,16 @@ class ExportMachineTest(unittest.TestCase):
         self.executor._runs[run.run_id] = run
         self.assertEqual(run.machine, canonicalize_factory_spec(valid_machine()))
         out = self.out_dir / "run-machine.MACHINE.md"
-        result = export_machine(run.run_id, out, repo_dir=None, user_dir=self.library)
+        result = export_machine(run.run_id, out)
         self.assertEqual(result["source"], "spec")
-        machine, errors = parse_machine_file(out.read_text(encoding="utf-8"), source=str(out))
-        self.assertEqual(errors, [])
-        assert machine is not None
-        self.assertEqual(machine.spec, canonicalize_factory_spec(valid_machine()))
+        self.assertEqual(
+            rendered_spec(out.read_text(encoding="utf-8")), canonicalize_factory_spec(valid_machine())
+        )
 
     def test_unknown_targets_list_every_source(self) -> None:
         with self.assertRaises(ValueError) as ctx:
-            export_machine("ghost", self.out_dir / "ghost.MACHINE.md", repo_dir=None, user_dir=self.library)
-        self.assertIn("unknown machine 'ghost'", str(ctx.exception))
-
-    def test_out_path_must_not_be_a_directory(self) -> None:
-        directory = self.library / "sweep"
-        directory.mkdir(parents=True)
-        (directory / "MACHINE.md").write_text(
-            machine_file_text(description="A machine that sweeps."), encoding="utf-8"
-        )
-        with self.assertRaises(ValueError) as ctx:
-            export_machine("sweep", self.out_dir, repo_dir=None, user_dir=self.library)
-        self.assertIn("is a directory", str(ctx.exception))
-
-    def test_export_rejects_invalid_specs(self) -> None:
-        with self.assertRaises(ValueError) as ctx:
-            export_factory_spec(
-                {"run": {"max_parallel": None}, "states": [{"id": "a", "entry": True, "subagent": {"prompt": "P."}}]},
-                self.out_dir / "bad.MACHINE.md",
-                name="sweep",
-                description="A machine that sweeps.",
-            )
-        self.assertIn("max_parallel must be an integer between 1 and 64", str(ctx.exception))
-        self.assertFalse((self.out_dir / "bad.MACHINE.md").exists())
+            export_machine("ghost", self.out_dir / "ghost.MACHINE.md")
+        self.assertIn("no stored factory entry or live run 'ghost'", str(ctx.exception))
 
 
 class FactoryRunFromLibraryTest(unittest.TestCase):
@@ -11997,13 +9024,17 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def store_machine_file(self, name: str, spec: dict[str, Any]) -> Path:
-        directory = self.library / name
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / "MACHINE.md"
-        path.write_text(
-            machine_file_text(name=name, description="A machine that sweeps.", spec_json=json.dumps(spec)),
-            encoding="utf-8",
-        )
+        """Script the host's library scan: ``factory.compile`` by name
+        answers this MACHINE.md machine."""
+        path = self.library / name / "MACHINE.md"
+        self.host.compiled[name] = {
+            "name": name,
+            "description": "A machine that sweeps.",
+            "version": "1",
+            "author": "Tester",
+            "spec": spec,
+            "path": str(path),
+        }
         return path
 
     @async_test
@@ -12032,6 +9063,7 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
         self.assertEqual(status["state"], "done")
         self.assertEqual(status["spec_id"], "sweep")
         self.assertEqual(len(self.host.calls_of("rlm.run")), 2)
+        self.assertEqual(self.host.calls_of("factory.compile"), [{"name": "sweep", "params": {}}])
 
     @async_test
     async def test_stored_entries_win_over_library_machines(self) -> None:
@@ -12051,6 +9083,15 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
         self.assertEqual(sorted(result["started"]), ["entry-a", "entry-b"])
 
     @async_test
+    async def test_a_stored_entry_id_that_looks_like_a_path_still_runs(self) -> None:
+        self.harness.create_factory(
+            "Team review", "A stored instance.", id="team/review",
+            dag={"nodes": [{"id": "only", "subagent": "worker"}]},
+        )
+        result = await rlm_module.rlm.factory.run("team/review")
+        self.assertEqual(result["started"], ["only"])
+
+    @async_test
     async def test_unknown_names_report_the_library(self) -> None:
         with self.assertRaisesRegex(ValueError, "unknown factory spec 'missing-spec'"):
             await rlm_module.rlm.factory.run("missing-spec")
@@ -12058,120 +9099,7 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
             await rlm_module.rlm.factory.run("missing-spec")
         except ValueError as error:
             self.assertIn("no stored factory entry", str(error))
-            self.assertIn("no library machine with that name", str(error))
-
-    @async_test
-    async def test_an_invalid_name_still_reports_the_unknown_spec_frame(self) -> None:
-        # A stored-entry id that is not a legal machine name (spaces,
-        # capitals) can never resolve from the library: the lookup must
-        # not surface the bare name-rule sentence, losing the unknown-spec
-        # frame.
-        with self.assertRaises(ValueError) as raised:
-            await rlm_module.rlm.factory.run("My Spec")
-        message = str(raised.exception)
-        self.assertIn("unknown factory spec 'My Spec'", message)
-        self.assertIn("not a valid machine name", message)
-        self.assertIn("lowercase a-z, 0-9, hyphens", message)
-        self.assertEqual(self.host.calls, [])
-
-    @async_test
-    async def test_a_broken_library_file_names_its_errors_not_a_missing_name(self) -> None:
-        # A file that exists but fails to parse reports the exact parse
-        # errors; it never pretends the name is unknown.
-        directory = self.library / "broken"
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / "MACHINE.md").write_text(
-            "---\nname: broken\n---\n\n```machine-spec\n{}\n```\n", encoding="utf-8"
-        )
-        with self.assertRaises(ValueError) as raised:
-            await rlm_module.rlm.factory.run("broken")
-        self.assertIn("exists but is broken", str(raised.exception))
-        self.assertIn("frontmatter description is required", str(raised.exception))
-        self.assertNotIn("no library machine with that name", str(raised.exception))
-        self.assertEqual(self.host.calls, [])
-
-    @async_test
-    async def test_a_spec_invalid_library_file_is_broken_not_a_late_rejection(self) -> None:
-        # A file that parses but carries a spec the write-time validator
-        # rejects is the exists-but-broken case at resolve time: the run
-        # refuses with the exact validator sentences naming the file,
-        # never a late canonicalize error after resolution, and nothing
-        # spawns.
-        path = self.store_machine_file("sweep", {"states": []})
-        with self.assertRaises(ValueError) as raised:
-            await rlm_module.rlm.factory.run("sweep")
-        message = str(raised.exception)
-        self.assertIn("exists but is broken", message)
-        self.assertIn("factory machine must declare between 1 and 1024 states, got 0", message)
-        self.assertIn(str(path), message)
-        self.assertNotIn("no library machine with that name", message)
-        self.assertEqual(self.host.calls, [])
-
-    @async_test
-    async def test_an_invalid_repo_machine_never_shadows_a_valid_user_machine(self) -> None:
-        # Cursor's follow-up finding: the listing scan skips a spec-invalid
-        # repo machine so a valid user machine of the same name surfaces,
-        # but the run still raised exists-but-broken on the repo file —
-        # `factory list` advertised a machine the run refused. Run, resolve,
-        # and export share the listing's verdict, so the run serves the
-        # user machine the listing advertises; the invalid repo file never
-        # shadows it and never masquerades as usable.
-        self.store_machine_file("sweep", {"states": []})
-        agent_home = Path(os.environ["PRIME_AGENT_CODING_AGENT_DIR"])
-        user_file = agent_home / "machines" / "sweep" / "MACHINE.md"
-        user_file.parent.mkdir(parents=True)
-        user_file.write_text(
-            machine_file_text(
-                name="sweep",
-                description="The user machine.",
-                spec_json=json.dumps({"nodes": [{"id": "a", "subagent": "worker"}]}),
-            ),
-            encoding="utf-8",
-        )
-        listed = list_machines()
-        self.assertEqual([entry["name"] for entry in listed], ["sweep"])
-        self.assertEqual(listed[0]["source"], "user")
-        result = await rlm_module.rlm.factory.run("sweep")
-        self.assertEqual(result["spec_id"], "sweep")
-        self.assertEqual(result["machine"], "sweep")
-        self.assertEqual(result["machine_path"], str(user_file))
-        self.assertEqual(result["started"], ["a"])
-        status = await self.settle(result)
-        self.assertEqual(status["state"], "done")
-        self.assertEqual(status["spec_id"], "sweep")
-
-    @async_test
-    async def test_a_non_utf8_library_file_is_broken_not_an_invalid_name(self) -> None:
-        # A machine file that exists but does not decode is a broken library
-        # file: the run reports it in the exists-but-broken frame, never as
-        # an invalid machine name (the name-rule arm must not swallow the
-        # decode error).
-        directory = self.library / "sweep"
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / "MACHINE.md").write_bytes(b"\xff\xfe\xff not utf-8")
-        with self.assertRaises(ValueError) as raised:
-            await rlm_module.rlm.factory.run("sweep")
-        message = str(raised.exception)
-        self.assertIn("exists but is broken", message)
-        self.assertIn("not valid UTF-8", message)
-        self.assertNotIn("not a valid machine name", message)
-        self.assertEqual(self.host.calls, [])
-
-    @async_test
-    async def test_one_corrupt_library_file_never_reframes_unknown_names(self) -> None:
-        # One non-decodable file skips in the listing scan like any broken
-        # file: an unrelated unknown name keeps the unknown-spec frame, never
-        # the name-rule arm the decode error would otherwise reach.
-        corrupt = self.library / "zz-corrupt"
-        corrupt.mkdir(parents=True, exist_ok=True)
-        (corrupt / "MACHINE.md").write_bytes(b"\xff\xfe")
-        with self.assertRaises(ValueError) as raised:
-            await rlm_module.rlm.factory.run("missing-spec")
-        message = str(raised.exception)
-        self.assertIn("unknown factory spec 'missing-spec'", message)
-        self.assertIn("no library machine with that name", message)
-        self.assertNotIn("not a valid machine name", message)
-        self.assertEqual(self.host.calls, [])
+            self.assertIn("no library machine named 'missing-spec'", str(error))
 
     @async_test
     async def test_the_opt_in_gate_refuses_library_runs_while_disabled(self) -> None:
@@ -12219,7 +9147,6 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
         # machine is exactly the canonicalized template.
         self.assertIn("states", run.machine)
         self.assertNotIn("nodes", run.machine)
-        self.assertEqual(validate_factory_spec(run.machine), [])
         self.assertEqual(run.machine, canonicalize_factory_spec(run.machine))
 
     # helpers ------------------------------------------------------------------
@@ -12234,196 +9161,7 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
         self.fail(f"run {run_id} never left the running state")
 
 
-# ---------------------------------------------------------------------------
-# The installed-runtime library: the wheel a kernel venv actually installs.
-# ---------------------------------------------------------------------------
 
-_INSTALLED_LIBRARY_RUNNER = r"""
-import asyncio
-import importlib
-import json
-
-
-class ScriptedHost:
-    # Deterministic fake for the rlm host bridge: spawn registers a child,
-    # collect settles it with the review-sweep node's scripted answer.
-    def __init__(self):
-        self.children = {}
-        self.counter = 0
-
-    @staticmethod
-    def answer_for(name):
-        # The spawn labels are run-prefixed (run-scoped names), so the
-        # configured name matches anywhere in the label.
-        if "files-source" in name:
-            return "```json\n{\"files\": [\"sample.ts\"]}\n```"
-        if "file-reviewer" in name:
-            return "sample.ts: clean"
-        if "review-aggregator" in name:
-            return "```json\n{\"issues\": [], \"clean\": 1}\n```"
-        return "done"
-
-    async def __call__(self, request_type, payload=None):
-        payload = payload or {}
-        if request_type == "rlm.run":
-            self.counter += 1
-            child_id = f"child-{self.counter}"
-            name = payload["kwargs"]["name"]
-            self.children[child_id] = name
-            return {
-                "rlm_child_id": child_id,
-                "name": name,
-                "session_dir": f"/tmp/{child_id}",
-                "model": "test/worker",
-            }
-        if request_type == "rlm.collect":
-            results = []
-            for target in payload["targets"]:
-                name = self.children.get(target)
-                if name is None:
-                    continue
-                results.append({
-                    "rlm_child_id": target,
-                    "session_name": name,
-                    "session_dir": f"/tmp/{target}",
-                    "status": "done",
-                    "settled": True,
-                    "answer_preview": self.answer_for(name),
-                    "tool_use_count": 1,
-                    "factory_task_busy": False,
-                    "duration_ms": 5,
-                })
-            return {"results": results}
-        if request_type == "rlm.delete_subagent":
-            self.children.pop(payload["target"], None)
-            return {"outcome": "deleted"}
-        return {}
-
-
-async def main():
-    import rlm as rlm_module
-    from rlm.factory import FactoryExecutor
-
-    factory_module = importlib.import_module("rlm.factory")
-
-    rlm_module.host_request = ScriptedHost()
-
-    async def instant_sleep(_seconds):
-        await asyncio.sleep(0)
-
-    factory_module._DEFAULT_EXECUTOR = FactoryExecutor(sleep=instant_sleep)
-    factory = rlm_module.rlm.factory
-    result = await factory.run("review-sweep")
-    status = None
-    for _ in range(500):
-        status = await factory.status(result["run_id"])
-        if status["state"] != "running":
-            break
-        await asyncio.sleep(0.02)
-    print(json.dumps({
-        "state": status["state"],
-        "spec_id": result["spec_id"],
-        "machine": result["machine"],
-        "machine_path": result["machine_path"],
-        "nodes": sorted(node["id"] for node in status["nodes"]),
-        "events": status["events"][-8:],
-    }))
-
-
-asyncio.run(main())
-"""
-
-
-class InstalledRuntimeLibraryTest(unittest.TestCase):
-    """A kernel venv built from a staged runtime runs the bundled machines.
-
-    The kernel installs prime-agent-runtime non-editably into its venv (the
-    bootstrap's ``uv pip install <staged runtime>`` builds the hatchling
-    wheel, whose target package is ``src/rlm``), so the machine library
-    must resolve from the installed package — ``site-packages/rlm/
-    machines`` — not from any source-checkout path. This stages the
-    runtime the way the release does, installs it into a fresh venv, and
-    runs ``rlm.factory.run("review-sweep")`` end-to-end in that interpreter
-    against a scripted host, asserting the machine came from the installed
-    wheel.
-    """
-
-    # Names the release staging drops from the runtime tree (the assemble
-    # script's RUNTIME_EXCLUDED_NAMES): the venv bootstrap installs the
-    # staged layout, so the test stages the same way.
-    STAGING_EXCLUDED = frozenset({"test", "uv.lock", ".venv", "__pycache__", ".pytest_cache"})
-
-    def setUp(self) -> None:
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
-
-    def stage_runtime(self) -> Path:
-        """Copy the runtime tree the release-staging way, minus its excludes."""
-        runtime_dir = Path(__file__).resolve().parents[1]
-        staged = self.root / "payload" / "prime-agent-runtime"
-        for source in runtime_dir.rglob("*"):
-            relative = source.relative_to(runtime_dir)
-            if any(part in self.STAGING_EXCLUDED for part in relative.parts):
-                continue
-            target = staged / relative
-            if source.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(source.read_bytes())
-        return staged
-
-    def test_kernel_venv_runs_review_sweep_from_the_installed_wheel(self) -> None:
-        if os.name != "posix":
-            self.skipTest("the staged kernel-venv path is POSIX-shaped")
-        uv = shutil.which("uv")
-        if uv is None:
-            self.skipTest("uv is not available to build the kernel venv")
-        staged = self.stage_runtime()
-        venv = self.root / "kernel-venv"
-        agent_home = self.root / "agent-home"
-        agent_home.mkdir(parents=True)
-        (agent_home / "settings.json").write_text(
-            json.dumps({"factory": {"enabled": True}}), encoding="utf-8"
-        )
-        for args in (
-            [uv, "venv", str(venv)],
-            [uv, "pip", "install", "--python", str(venv / "bin" / "python"), "--no-deps", str(staged)],
-        ):
-            install = subprocess.run(
-                args, capture_output=True, text=True, timeout=240, check=False
-            )
-            self.assertEqual(
-                install.returncode, 0,
-                f"{' '.join(args)} failed:\n{install.stdout}\n{install.stderr}",
-            )
-        run_result = subprocess.run(
-            [
-                str(venv / "bin" / "python"), "-I", "-c", _INSTALLED_LIBRARY_RUNNER,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-            env={**os.environ, "PRIME_AGENT_CODING_AGENT_DIR": str(agent_home)},
-        )
-        self.assertEqual(
-            run_result.returncode, 0,
-            f"the installed-runtime run failed:\n{run_result.stdout}\n{run_result.stderr}",
-        )
-        payload = json.loads(run_result.stdout)
-        self.assertEqual(payload["state"], "done", payload)
-        self.assertEqual(payload["spec_id"], "review-sweep")
-        self.assertEqual(payload["machine"], "review-sweep")
-        machine_path = Path(payload["machine_path"])
-        self.assertTrue(machine_path.is_file(), machine_path)
-        self.assertIn("site-packages", str(machine_path), machine_path)
-        self.assertIn(os.path.join("rlm", "machines"), str(machine_path), machine_path)
-        # The installed package is the wheel copy, not this checkout's source.
-        self.assertNotIn("prime-agent-runtime", str(machine_path), machine_path)
-        self.assertEqual(payload["nodes"], ["files", "report", "review"])
-        self.assertEqual(payload["nodes"], ["files", "report", "review"])
 class FactoryJoinLiveSourcesTest(_ExecutorTestCase):
     """A join waits for every source's CURRENT round: no firing while a
     source state has a live entry (the review-loop shape — one fresh
@@ -12552,7 +9290,8 @@ class FactoryClockRebaseTest(_ExecutorTestCase):
         # host reboots (the new clock starts at 50).
         old_mono = self.executor._runs[result["run_id"]].revision  # noqa: F841 — read for clarity
         run.admission_backoff_until = 1_600.0
-        self.executor._persist_run(run, force=True)
+        run.revision += 1
+        self.executor._persist_run(run)
         # The reboot: a NEW executor with a fresh clock at 50 (the fake
         # clock's base is 1000; the wall walked ~0 since the snapshot, so
         # the deadline's real remaining is ~600s).
@@ -12743,7 +9482,7 @@ class FactoryBootRearmTest(_ExecutorTestCase):
             assert time.monotonic() < deadline, "the child never admitted"
             await asyncio.sleep(0)
         old.task.cancel()
-        self.executor._persist_run(old, force=True)
+        self.executor._persist_run(old)
         # The new kernel: a FRESH executor (the module import shape) with
         # no factory call made — the boot arm alone re-arms the run.
         previous = factory_module._DEFAULT_EXECUTOR
@@ -12817,7 +9556,7 @@ class FactoryBootRearmTest(_ExecutorTestCase):
         # The kill-restart control's outcome on the graceful path: the
         # persisted run re-arms at the next kernel boot.
         run.task.cancel()
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         previous = factory_module._DEFAULT_EXECUTOR
         factory_module._DEFAULT_EXECUTOR = None
         factory_module._BOOT_ARM_TASK = None
@@ -12920,7 +9659,7 @@ class FactoryAdmissionIntentTest(_ExecutorTestCase):
         # retry already carries attempt 2, still holding the failed
         # attempt's child id.
         self.assertEqual(instance.attempt, 2)
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         retry_gate.set()
         deadline = time.monotonic() + 30
         while True:
@@ -12985,7 +9724,7 @@ class FactoryAdmissionIntentTest(_ExecutorTestCase):
         # orphan intent rides a fresh journal — the death-before-reply
         # shape: the snapshot predates the intent, the admission never
         # landed.
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         journal.write_text("\n".join(_json.dumps(row) for row in kept))
         # The fresh kernel: the resolver deletes the orphan before the
         # re-admission can collide with its name.
@@ -13336,7 +10075,7 @@ class FactoryJoinDeferredRestartTest(_ExecutorTestCase):
         # defer preceded the max_transitions pause in the same pass).
         self.assertEqual(first_state, "paused")
         self.assertTrue(run.deferred_join_rechecks, "the pause must have stashed the join holds")
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         snapshot = self.artifacts / "factory-runs" / f"{run_id}.json"
         self.assertTrue(snapshot.exists())
         # THE STASH RIDE: the snapshot carries the holds.
@@ -13542,7 +10281,7 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                 assert time.monotonic() < deadline, "the child never admitted"
                 await asyncio.sleep(0)
             run.task.cancel()
-            self.executor._persist_run(run, force=True)
+            self.executor._persist_run(run)
             runs.append(result["run_id"])
         self.host.outcomes = {}
         names = sorted(p.name for p in _runs_dir().glob("*.json"))
@@ -13581,7 +10320,7 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                 assert time.monotonic() < deadline, "the child never admitted"
                 await asyncio.sleep(0)
             run.task.cancel()
-            self.executor._persist_run(run, force=True)
+            self.executor._persist_run(run)
             runs.append(result["run_id"])
         self.host.outcomes = {}
         names = sorted(p.name for p in _runs_dir().glob("*.json"))
@@ -13626,7 +10365,7 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             assert time.monotonic() < deadline, "the child never admitted"
             await asyncio.sleep(0)
         run.task.cancel()
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         marker = _runs_dir() / f"{run_id}.persist-failed"
         marker.write_text("the disk was full\n", encoding="utf-8")
         stderr = StringIO()
@@ -13660,7 +10399,7 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                 assert time.monotonic() < deadline, "the child never admitted"
                 await asyncio.sleep(0)
             run.task.cancel()
-            self.executor._persist_run(run, force=True)
+            self.executor._persist_run(run)
             runs.append(result["run_id"])
         self.host.outcomes = {}
         names = sorted(p.name for p in _runs_dir().glob("*.json"))
@@ -13717,7 +10456,8 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
         blocker = runs_dir / f".{run_id}.json.tmp"
         blocker.mkdir()
         try:
-            self.executor._persist_run(run, force=True)
+            run.revision += 1
+            self.executor._persist_run(run)
             kinds = [e["kind"] for e in run.events]
             self.assertIn("persist_failed", kinds, "the failure left no ledger row")
             marker = runs_dir / f"{run_id}.persist-failed"
@@ -13725,7 +10465,7 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             # A recovered write clears the stale marker.
             shutil.rmtree(blocker)
             self.executor._persist_failed.discard((run_id, "snapshot"))
-            self.executor._persist_run(run, force=True)
+            self.executor._persist_run(run)
             self.assertFalse((runs_dir / f"{run_id}.persist-failed").exists(), "the marker outlived its failure")
             self.assertTrue((runs_dir / f"{run_id}.json").exists(), "the recovered write did not land")
         finally:
@@ -13758,7 +10498,7 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                 assert time.monotonic() < deadline, "the child never admitted"
                 await asyncio.sleep(0)
             run.task.cancel()
-            self.executor._persist_run(run, force=True)
+            self.executor._persist_run(run)
             runs.append(result["run_id"])
         self.host.outcomes = {}
         names = sorted(p.name for p in _runs_dir().glob("*.json"))
@@ -13820,7 +10560,7 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                 assert time.monotonic() < deadline, "the child never admitted"
                 await asyncio.sleep(0)
             run.task.cancel()
-            self.executor._persist_run(run, force=True)
+            self.executor._persist_run(run)
             runs.append(result["run_id"])
         self.host.outcomes = {}
         # Corrupt the FIRST run's journal: a parsed line whose counters
@@ -14074,15 +10814,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             self.assertNotEqual(arm_state["state"], "running", "the run never advanced after the execute released the arm")
         finally:
             pass
-    def test_the_boot_arm_needs_a_running_loop_but_no_ipython(self) -> None:
-        # The production kernel is `python -m rlm.repl` - no IPython is
-        # imported - and the arm's schedule must succeed there (the
-        # handle paths schedule it after the loop exists; the release is
-        # the clean restore or the first execute, never the boot).
-        import sys
-
-        self.assertNotIn("IPython", sys.modules)
-        self.assertTrue(factory_module.boot_arm_persisted_runs.__doc__)
 
     @async_test
     async def test_a_suspend_does_not_charge_the_budget(self) -> None:
@@ -14109,7 +10840,7 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             assert time.monotonic() < deadline, "the run never paused"
             await asyncio.sleep(0)
         # The paused run persisted its snapshot (with the clock pair).
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         from rlm.factory import _runs_dir
 
         snapshot_path = _runs_dir() / f"{run_id}.json"
@@ -14208,7 +10939,7 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
                 assert time.monotonic() < deadline, "the child never admitted"
                 await asyncio.sleep(0)
             run.task.cancel()
-            self.executor._persist_run(run, force=True)
+            self.executor._persist_run(run)
             runs.append(result["run_id"])
         self.host.outcomes = {}
         return runs[0], runs[1], runs[2]
@@ -14245,7 +10976,8 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
         blocker.mkdir()
         for suffix in (".json", ".admissions.jsonl"):
             (self._runs_dir() / f"{run_id}{suffix}").unlink(missing_ok=True)
-        self.executor._persist_run(run, force=True)
+        run.revision += 1
+        self.executor._persist_run(run)
         self.host.outcomes = {}
         # The gate now opens on the marker alone.
         self.assertTrue(_runs_dir_snapshots(), "the boot gate stayed closed on a lone marker")
@@ -14359,7 +11091,7 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
             assert time.monotonic() < deadline, "the chain never ran"
             await asyncio.sleep(0)
         run.task.cancel()
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         self.host.outcomes = {}
         snapshot = self._runs_dir() / f"{chained}.json"
         raw = snapshot.read_bytes()
@@ -14377,49 +11109,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
 
 
-
-    @async_test
-    async def test_an_undecodable_machine_dir_never_reaches_a_frame(self) -> None:
-        # Round-12 R12-02: the listing's OWN glob sent factory.describe
-        # with the raw surrogate path (PEP 383 hands it through with no
-        # raise). The undecodable entry skips with a safe warning.
-        import sys
-        from io import StringIO
-
-        from rlm.factory import library_listing
-
-        captured = StringIO()
-        undecodable = Path("/tmp/\udcb5machine")
-        def fake_glob(self, pattern, *args, **kwargs):
-            # The MACHINE.md scan returns nothing; the machine-DIR scan
-            # returns one undecodable entry (PEP 383 hands it through).
-            if "machine.toml" in str(pattern):
-                return [self / "\udcb5inner" / "machine.toml"]
-            return []
-
-        with patch.object(sys, "stderr", captured), \
-                patch.object(Path, "glob", fake_glob), \
-                patch.object(Path, "is_dir", lambda self: True):
-            machines, warnings = await library_listing(repo_dir=None, user_dir=None)
-        self.assertEqual(machines, [])
-        self.assertTrue(any("decodable" in w for w in warnings), warnings)
-        for w in warnings:
-            w.encode("utf-8")  # every warning is protocol-safe
-
-    def test_an_undecodable_library_entry_skips_with_a_warning(self) -> None:
-        # Round-11 R11-05 (round-9 R9-01's third trigger): an
-        # undecodable name in the machine library broke the listing's own
-        # request frame. The scan skips the fault and warns safely.
-        import sys
-        from io import StringIO
-
-        from rlm.factory import _scan_machine_library
-
-        with patch.object(Path, "glob", side_effect=OSError(5, "Input/output error")), \
-                patch.object(sys.modules["os"], "listdir", side_effect=OSError(5, "I/O")):
-            machines, warnings = _scan_machine_library()
-        self.assertEqual(machines, [])
-        self.assertTrue(any(":" in w for w in warnings))
 
     def test_the_lane_belt_refuses_a_lone_surrogate_frame(self) -> None:
         # Round-11 R11-04 (MD): the belt had no pin. A frame carrying a
@@ -14465,68 +11154,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
         self.assertIn("is unreadable", line)
         line.encode("utf-8")  # the site's print is protocol-safe
 
-
-    def test_an_undecodable_machine_md_dir_never_reaches_a_reply(self) -> None:
-        # Round-13 probe R13-01 (the v1/MACHINE.md half): an undecodable
-        # directory name in the library level reached
-        # _read_library_machine and the raw path rode the warning — and
-        # the CLI's `factory list` stdout. The scan skips it safely.
-        import pathlib
-
-        repo, user = TemporaryDirectory(), TemporaryDirectory()
-        self.addCleanup(repo.cleanup)
-        self.addCleanup(user.cleanup)
-        user_dir = Path(user.name)
-        bad_dir = user_dir / "\udcb5plan"
-        real_glob = pathlib.Path.glob
-        real_read = pathlib.Path.read_text
-
-        def glob(path, pattern):
-            found = list(real_glob(path, pattern))
-            if Path(path) == user_dir and str(pattern).endswith("MACHINE.md"):
-                found.append(bad_dir / "MACHINE.md")
-            return iter(found)
-
-        def read_text(path, *args, **kwargs):
-            if str(path).startswith(str(bad_dir)):
-                return "name: planner\ndescription: p\n"
-            return real_read(path, *args, **kwargs)
-
-        with patch.object(pathlib.Path, "glob", glob), patch.object(pathlib.Path, "read_text", read_text):
-            machines, warnings = factory_module._scan_machine_library(
-                repo_dir=repo.name, user_dir=user.name
-            )
-        from rlm.factory import _frame_has_lone_surrogate
-
-        self.assertFalse(
-            _frame_has_lone_surrogate({"machines": machines, "warnings": warnings}),
-            "an undecodable name rode the library reply",
-        )
-        self.assertTrue(any("decodable" in w for w in warnings), warnings)
-
-    @async_test
-    async def test_the_listings_own_glob_fault_warns(self) -> None:
-        # Round-13 pin MLGG: the listing's own glob guard (the EIO half)
-        # had no pin.
-        import pathlib
-
-        repo, user = TemporaryDirectory(), TemporaryDirectory()
-        self.addCleanup(repo.cleanup)
-        self.addCleanup(user.cleanup)
-        real_glob = pathlib.Path.glob
-
-        def glob(path, pattern):
-            if str(pattern).endswith("machine.toml"):
-                raise OSError(5, "Input/output error")
-            return real_glob(path, pattern)
-
-        from rlm.factory import library_listing
-
-        with patch.object(pathlib.Path, "glob", glob):
-            rows, warnings = await library_listing(
-                repo_dir=repo.name, user_dir=user.name
-            )
-        self.assertTrue(any("Input/output error" in w for w in warnings), warnings)
 
     @async_test
     async def test_a_childs_surrogate_json_output_binds_clean_at_the_decode_point(self) -> None:
@@ -14691,7 +11318,7 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
             assert time.monotonic() < deadline, "the child never admitted"
             await asyncio.sleep(0)
         run.task.cancel()
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         # Seed the journal with a batch row whose content carries a lone
         # surrogate (one flipped bit in an emoji escape).
         journal = _runs_dir() / f"{run_id}{ADMISSIONS_JOURNAL_SUFFIX}"
@@ -14862,7 +11489,7 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
             assert time.monotonic() < deadline, "the chain never ran"
             await asyncio.sleep(0)
         run.task.cancel()
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         self.host.outcomes = {}
         snapshot = self._runs_dir() / f"{chained}.json"
         raw = snapshot.read_bytes()
@@ -14951,7 +11578,8 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
         for suffix in (".json", ".admissions.jsonl"):
             path = self._runs_dir() / f"{run_id}{suffix}"
             path.unlink(missing_ok=True)
-        self.executor._persist_run(run, force=True)
+        run.revision += 1
+        self.executor._persist_run(run)
         self.host.outcomes = {}
         captured = StringIO()
         rebooted = self._fresh()
@@ -15342,20 +11970,20 @@ class FactoryPrintDurabilityTest(_ExecutorTestCase):
         run = self.executor._runs[run_id]
         await self.wait_until(lambda: run.state != "running")
         self.assertEqual(run.state, "paused")
-        self.executor._persist_run(run, force=True)
+        self.executor._persist_run(run)
         return run_id
 
     @async_test
-    async def test_resume_refuses_a_run_an_earlier_print_process_started(self) -> None:
+    async def test_a_print_run_is_never_saved_and_a_later_process_refuses_it(self) -> None:
         run_id = await self.paused_run()
+        self.assertFalse((Path(os.environ["RLM_SESSION_DIR"]) / factory_module.RUNS_DIR_NAME).exists())
         restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         restarted.rehydrate_registry()
         factory_module._DEFAULT_EXECUTOR = restarted
-        for target in (run_id, "never-started"):
-            with self.assertRaises(ValueError) as raised:
-                await rlm_module.rlm.factory.resume(target)
-            self.assertIn("run machines under the daemon", str(raised.exception))
-        self.assertEqual(restarted._runs[run_id].state, "paused")
+        self.assertNotIn(run_id, restarted._runs)
+        with self.assertRaises(ValueError) as raised:
+            await rlm_module.rlm.factory.resume(run_id)
+        self.assertIn("run machines under the daemon", str(raised.exception))
 
     @async_test
     async def test_resume_continues_a_run_this_print_process_started(self) -> None:
@@ -15371,36 +11999,14 @@ class FactoryPrintDurabilityTest(_ExecutorTestCase):
 
 
 class RunTuningKnobsTest(unittest.TestCase):
-    """repair_wait_ms, budget_tokens / budget_usd, and the retry helpers."""
-
-    def test_validator_accepts_and_checks_the_optional_run_keys(self) -> None:
-        good = {"run": {"repair_wait_ms": 1500, "budget_tokens": 10, "budget_usd": 2.5}, "nodes": [node("a")]}
-        self.assertEqual(validate_factory_spec(good), [])
-        bad = {"run": {"repair_wait_ms": 0, "budget_tokens": True, "budget_usd": -1}, "nodes": [node("a")]}
-        self.assertEqual(
-            validate_factory_spec(bad),
-            [
-                "run repair_wait_ms must be a positive integer",
-                "run budget_tokens must be a positive integer",
-                "run budget_usd must be a positive number",
-            ],
-        )
+    """budget_tokens / budget_usd and the retry helpers."""
 
     def test_canonicalization_carries_the_optional_run_keys(self) -> None:
         canonical = factory_module.canonicalize_factory_spec(
-            {"run": {"repair_wait_ms": 1500, "budget_tokens": 10, "budget_usd": 2.5}, "nodes": [node("a")]}
+            {"run": {"budget_tokens": 10, "budget_usd": 2.5}, "nodes": [node("a")]}
         )
-        for key, value in (("repair_wait_ms", 1500), ("budget_tokens", 10), ("budget_usd", 2.5)):
+        for key, value in (("budget_tokens", 10), ("budget_usd", 2.5)):
             self.assertEqual(canonical["run"][key], value)
-
-    def test_repair_wait_prefers_the_run_then_the_env_then_the_default(self) -> None:
-        run = factory_module.FactoryRun(run_id="r", spec_id="s", name=None, machine={"run": {"repair_wait_ms": 1500}})
-        bare = factory_module.FactoryRun(run_id="r", spec_id="s", name=None, machine={"run": {}})
-        with patch.dict(os.environ, {factory_module.REPAIR_WAIT_ENV: "2"}):
-            self.assertEqual(factory_module._repair_wait_seconds(run), 1.5)
-            self.assertEqual(factory_module._repair_wait_seconds(bare), 2.0)
-        with patch.dict(os.environ, {factory_module.REPAIR_WAIT_ENV: "nope"}):
-            self.assertEqual(factory_module._repair_wait_seconds(bare), factory_module.REPAIR_WAIT_SECONDS)
 
     def test_error_signature_ignores_incidental_noise(self) -> None:
         signature = factory_module._error_signature

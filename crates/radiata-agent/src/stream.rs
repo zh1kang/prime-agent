@@ -346,9 +346,15 @@ impl ModelStream for AssistantMessageEventStream {
                     return Ok(message);
                 }
                 if *self.shared.closed.lock().unwrap() {
-                    // `end` stores the result before `closed`, so a closed
-                    // stream without one ended without a terminal event;
-                    // unlike TS (which hangs forever), surface an error.
+                    // `end` stores the result before `closed`, but both can
+                    // land between the read above and this one: read the
+                    // result again before deciding the stream has none.
+                    if let Some(message) = self.shared.result.lock().unwrap().clone() {
+                        return Ok(message);
+                    }
+                    // A closed stream without a result ended without a
+                    // terminal event; unlike TS (which hangs forever),
+                    // surface an error.
                     return Err(anyhow::anyhow!(
                         "Assistant message event stream ended without a terminal done/error event"
                     ));

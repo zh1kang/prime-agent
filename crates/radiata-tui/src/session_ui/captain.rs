@@ -1941,7 +1941,7 @@ impl super::SessionUi {
             }
             OpenTarget::Factory => {
                 view.overlay = None;
-                self.open_factory_page(view);
+                self.open_factory_run_page(view);
             }
             OpenTarget::Draft(draft) => {
                 // The draft goes above what the chat already holds.
@@ -2033,9 +2033,9 @@ impl super::SessionUi {
             .is_some_and(|current| same_file(current, &path.to_string_lossy()))
         {
             if factory {
-                self.open_factory_page(view);
+                self.open_factory_run_page(view);
             } else {
-                if matches!(view.overlay, Some(Overlay::Factory(_))) {
+                if matches!(view.overlay, Some(Overlay::Factory { .. })) {
                     self.factory_selected_run = None;
                     self.factory_view_session = None;
                 }
@@ -2085,13 +2085,13 @@ impl super::SessionUi {
             prepend_draft(view, &draft);
         }
         if factory {
-            self.open_factory_page(view);
+            self.open_factory_run_page(view);
         } else {
-            if matches!(view.overlay, Some(Overlay::Factory(_))) {
+            if matches!(view.overlay, Some(Overlay::Factory { .. })) {
                 self.factory_selected_run = None;
                 self.factory_view_session = None;
             }
-            view.close_overlay_if(|overlay| matches!(overlay, Overlay::Factory(_)));
+            view.close_overlay_if(|overlay| matches!(overlay, Overlay::Factory { .. }));
         }
         // The breadcrumb and the Captain routing follow the opened chat now, before the
         // status call answers, so a message typed at once still reaches the Captain.
@@ -2409,7 +2409,7 @@ impl super::SessionUi {
                 member: Some(member),
             }),
         );
-        if let Some(Overlay::Factory(page)) = view.overlay.as_mut() {
+        if let Some(Overlay::Factory { run: page, .. }) = view.overlay.as_mut() {
             if let Some(found) = &resolved {
                 if found.active_session_id.is_none() && found.starting {
                     page.set_error(Some(format!(

@@ -722,7 +722,7 @@ fn state_rows_and_diagram_boxes_show_the_thinking_level_beside_the_model() {
     ]);
     page.apply(WorkspaceRequest::Draft, Ok(data));
     let graph = screen(&mut page, 110);
-    assert!(graph.contains("claude-opus-5-5 · medium"), "{graph}");
+    assert!(graph.contains("agent · x · high"), "{graph}");
     press(&mut page, &["g"]);
     let table = screen(&mut page, 110);
     assert!(

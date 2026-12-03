@@ -13,7 +13,9 @@ use std::time::SystemTime;
 use serde::Deserialize;
 
 use crate::captain_view::CrewStates;
-use crate::chrome::{CaptainDockActiveItem, CaptainDockState};
+use crate::chrome::{
+    CaptainDockActiveItem, CaptainDockCrewMember, CaptainDockSchedule, CaptainDockState,
+};
 
 pub(super) const HINT: &str = "No Captain for this project · F6 n to set one up";
 
@@ -70,6 +72,18 @@ pub(crate) struct CaptainStatusFile {
     pub toast_states: HashMap<String, CaptainToastEntry>,
     /// Unread crew updates across the project.
     pub unread_count: usize,
+    /// The project's schedules; a status file from an older backend has none.
+    pub schedules: Vec<CaptainStatusSchedule>,
+}
+
+/// One cron schedule that queues a Captain turn.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct CaptainStatusSchedule {
+    pub title: String,
+    /// ISO time of the next fire; empty while the schedule is paused.
+    pub next_run_at: Option<String>,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -109,6 +123,12 @@ pub(crate) enum CaptainItemTarget {
 }
 
 impl CaptainStatusActiveItem {
+    /// Whether the item is a crew thread: those list under the dock's crew group, and the
+    /// lead, the factory runs, and the project factories under `⚓ captain`.
+    fn is_crew_thread(&self) -> bool {
+        !matches!(self.kind.as_str(), "lead" | "factory" | "project_factory")
+    }
+
     /// The item's destination, from its kind and id (`<project>/<name>` for a factory).
     pub(crate) fn target(&self) -> CaptainItemTarget {
         match self.kind.as_str() {
@@ -176,7 +196,67 @@ impl CaptainStatusActiveItem {
     }
 }
 
+/// The short state text of a crew thread, from the state word the backend publishes.
+fn crew_state_text(state: &str) -> String {
+    match state {
+        "needs_you" => "needs you".into(),
+        "running" => "working".into(),
+        "ready" => "idle".into(),
+        "" => "unknown".into(),
+        other => other.replace('_', " "),
+    }
+}
+
 impl CaptainStatusFile {
+    /// The active items the dock lists under `⚓ captain`, in file order.
+    fn dock_active(&self) -> impl Iterator<Item = &CaptainStatusActiveItem> {
+        self.active.iter().filter(|item| !item.is_crew_thread())
+    }
+
+    /// Every crew thread of the project: the members of `toast_states` that are neither a
+    /// factory run nor a project factory. The ones that need the user come first, then the
+    /// working, the waiting, the idle, and the finished ones. A thread with a queued or
+    /// running job is in `active` as running whatever its own state says.
+    fn dock_crew(&self) -> Vec<CaptainDockCrewMember> {
+        let mut crew: Vec<(u8, &String, CaptainDockCrewMember)> = self
+            .toast_states
+            .iter()
+            .filter(|(_, entry)| !matches!(entry.kind.as_str(), "factory" | "project_factory"))
+            .map(|(id, entry)| {
+                let active = self.active.iter().find(|item| &item.id == id);
+                let state = active.map_or(entry.state.as_str(), |item| item.state.as_str());
+                let state_text = active
+                    .map(|item| item.state_text.clone())
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| crew_state_text(state));
+                let rank = match state {
+                    "needs_you" | "failed" | "unknown" | "" => 0,
+                    "running" => 1,
+                    "waiting" | "queued" => 2,
+                    "done" => 4,
+                    _ => 3,
+                };
+                let name = if entry.display_name.trim().is_empty() {
+                    &entry.label
+                } else {
+                    &entry.display_name
+                };
+                let member = CaptainDockCrewMember {
+                    label: if entry.unread {
+                        format!("• {name}")
+                    } else {
+                        name.clone()
+                    },
+                    state: state.to_owned(),
+                    state_text,
+                };
+                (rank, id, member)
+            })
+            .collect();
+        crew.sort_by(|a, b| (a.0, &a.2.label, a.1).cmp(&(b.0, &b.2.label, b.1)));
+        crew.into_iter().map(|(_, _, member)| member).collect()
+    }
+
     pub(crate) fn to_dock_state(&self) -> CaptainDockState {
         let unread = self.unread_count.max(
             self.toast_states
@@ -196,19 +276,31 @@ impl CaptainStatusFile {
             } else {
                 self.state.clone()
             },
-            working: self.counts.working,
+            lead_state: self.lead_state.clone(),
             needs_you: self.counts.needs_you,
             factory_running: self.counts.factory_running,
             factory_paused: self.counts.factory_paused,
             active: self
-                .active
-                .iter()
+                .dock_active()
                 .map(|item| CaptainDockActiveItem {
                     label: item.dock_label(self.toast_states.get(&item.id)),
                     kind: item.kind.clone(),
                     state: item.state.clone(),
                     state_text: item.state_text.clone(),
                     step: item.dock_step(),
+                })
+                .collect(),
+            crew: self.dock_crew(),
+            schedules: self
+                .schedules
+                .iter()
+                .map(|schedule| CaptainDockSchedule {
+                    label: schedule.title.clone(),
+                    next_run_at: schedule
+                        .next_run_at
+                        .clone()
+                        .filter(|at| schedule.enabled && !at.is_empty()),
+                    paused: !schedule.enabled,
                 })
                 .collect(),
         }
@@ -307,10 +399,10 @@ impl CaptainStatusWatcher {
         missing_in(self.hub.as_ref()?, &self.project_root)
     }
 
-    /// The status file's active item at `index`: the dock's `⚓ captain` sub-row with the
-    /// same index, with the id and kind the dock row does not carry.
+    /// The status file's active item behind the dock's `⚓ captain` sub-row at `index`, with
+    /// the id and kind the dock row does not carry.
     pub(crate) fn active_item(&self, index: usize) -> Option<&CaptainStatusActiveItem> {
-        self.cached.as_ref()?.active.get(index)
+        self.cached.as_ref()?.dock_active().nth(index)
     }
 
     /// The last parsed status file for this project's Captain, if any.
@@ -508,7 +600,11 @@ mod tests {
             panic!("the status file reads");
         };
         let dock = file.to_dock_state();
-        assert_eq!(dock.active.len(), 3, "one dock sub-row per active item");
+        assert_eq!(
+            dock.active.len(),
+            2,
+            "one dock sub-row per run or factory; the crew thread lists under the crew group"
+        );
         assert_eq!(dock.active[1].kind, "project_factory");
         assert_eq!(
             watcher.active_item(0).map(CaptainStatusActiveItem::target),
@@ -522,11 +618,7 @@ mod tests {
                 name: "ship".into()
             })
         );
-        assert_eq!(
-            watcher.active_item(2).map(CaptainStatusActiveItem::target),
-            Some(CaptainItemTarget::Panel)
-        );
-        assert_eq!(watcher.active_item(3), None);
+        assert_eq!(watcher.active_item(2), None);
         assert_eq!(factory_name("factory ship"), "ship");
         assert_eq!(factory_name("ship"), "ship");
     }
@@ -538,7 +630,7 @@ mod tests {
             "active": [
                 {"id": "d0e6edff", "label": "eigen-pipeline", "kind": "factory",
                  "state": "running", "state_text": "working", "step": "implement"},
-                {"id": "c1", "label": "parser-fix", "kind": "thread", "state": "running",
+                {"id": "lead", "label": "captain", "kind": "lead", "state": "running",
                  "state_text": "working"}
             ],
             "toast_states": {
@@ -552,8 +644,98 @@ mod tests {
         assert_eq!(dock.name, "eigen •3");
         assert_eq!(dock.active[0].label, "• eigen-pipeline · Phase 2");
         assert_eq!(dock.active[0].step.as_deref(), Some("▶ implement"));
-        assert_eq!(dock.active[1].label, "parser-fix");
+        assert_eq!(dock.active[1].label, "captain");
         assert_eq!(dock.active[1].step, None);
+    }
+
+    #[test]
+    fn the_dock_crew_is_every_crew_thread_with_attention_first() {
+        let member = |label: &str, state: &str, state_text: &str| CaptainDockCrewMember {
+            label: label.into(),
+            state: state.into(),
+            state_text: state_text.into(),
+        };
+        let status: CaptainStatusFile = serde_json::from_value(serde_json::json!({
+            "project_id": "p1", "name": "eigen", "lead_state": "running",
+            "counts": {"working": 3, "needs_you": 1, "total_crew": 6},
+            "active": [
+                {"id": "t-ask", "label": "ask", "kind": "thread", "state": "needs_you",
+                 "state_text": "needs you"},
+                {"id": "lead", "label": "captain", "kind": "lead", "state": "running",
+                 "state_text": "working"},
+                {"id": "t-busy", "label": "busy", "kind": "native", "state": "running",
+                 "state_text": "working"},
+                {"id": "t-run", "label": "run", "kind": "thread", "state": "running",
+                 "state_text": "working"}
+            ],
+            "toast_states": {
+                "t-done": {"label": "done-thread", "state": "done", "kind": "thread"},
+                "t-idle": {"label": "idle-thread", "state": "ready", "kind": "thread",
+                           "display_name": "Idle thread", "unread": true},
+                "t-run": {"label": "run", "state": "running", "kind": "thread"},
+                "t-busy": {"label": "busy", "state": "ready", "kind": "native"},
+                "t-wait": {"label": "wait", "state": "waiting", "kind": "thread"},
+                "t-ask": {"label": "ask", "state": "needs_you", "kind": "thread"},
+                "m-run": {"label": "pipeline", "state": "running", "kind": "factory"},
+                "p1/ship": {"label": "factory ship", "state": "approved",
+                            "kind": "project_factory"}
+            }
+        }))
+        .unwrap();
+        let dock = status.to_dock_state();
+        assert_eq!(
+            dock.crew,
+            vec![
+                member("ask", "needs_you", "needs you"),
+                member("busy", "running", "working"),
+                member("run", "running", "working"),
+                member("wait", "waiting", "waiting"),
+                member("• Idle thread", "ready", "idle"),
+                member("done-thread", "done", "done"),
+            ]
+        );
+        assert_eq!(dock.crew_working(), 2);
+        assert_eq!(dock.lead_state, "running");
+        assert_eq!(
+            dock.active
+                .iter()
+                .map(|i| i.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["lead"],
+            "the crew threads leave the Captain group's rows"
+        );
+    }
+
+    #[test]
+    fn the_dock_schedules_read_from_the_status_file_and_an_older_file_has_none() {
+        let status: CaptainStatusFile = serde_json::from_value(serde_json::json!({
+            "project_id": "p1", "name": "eigen",
+            "schedules": [
+                {"id": "s1", "title": "Nightly", "next_run_at": "2026-12-03T03:00:00+00:00",
+                 "enabled": true},
+                {"id": "s2", "title": "Weekly", "next_run_at": "", "enabled": false}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            status.to_dock_state().schedules,
+            vec![
+                CaptainDockSchedule {
+                    label: "Nightly".into(),
+                    next_run_at: Some("2026-12-03T03:00:00+00:00".into()),
+                    paused: false,
+                },
+                CaptainDockSchedule {
+                    label: "Weekly".into(),
+                    next_run_at: None,
+                    paused: true,
+                },
+            ]
+        );
+        let older: CaptainStatusFile =
+            serde_json::from_value(serde_json::json!({"project_id": "p1", "name": "eigen"}))
+                .unwrap();
+        assert!(older.to_dock_state().schedules.is_empty());
     }
 
     #[test]

@@ -387,56 +387,35 @@ async fn tool_call_turn_dispatches_and_feeds_result_back() {
 }
 
 #[tokio::test]
-async fn parallel_tool_calls_execute_concurrently_and_emit_in_order() {
+async fn tool_calls_overlap_only_in_parallel_mode_and_emit_in_order() {
     // Both calls target the same slow tool: overlap shows up as its
     // concurrent-execution high-water mark.
-    let slow = EchoTool::with_options("echo", 150, false);
-    let (agent, provider, _events) = scripted_agent(vec![slow.clone()]).await;
-    provider.push_tool_call_turn(
-        None,
-        vec![
-            ("call-a", "echo", serde_json::json!({ "text": "a" })),
-            ("call-b", "echo", serde_json::json!({ "text": "b" })),
-        ],
-    );
-    provider.push_text_turn("all done");
+    for (mode, delay_ms, overlaps) in [
+        (None, 150, true),
+        (Some(ToolExecutionMode::Sequential), 60, false),
+    ] {
+        let slow = EchoTool::with_options("echo", delay_ms, false);
+        let (agent, provider, _events) = scripted_agent_with(vec![slow.clone()], mode).await;
+        provider.push_tool_call_turn(
+            None,
+            vec![
+                ("call-a", "echo", serde_json::json!({ "text": "a" })),
+                ("call-b", "echo", serde_json::json!({ "text": "b" })),
+            ],
+        );
+        provider.push_text_turn("all done");
 
-    agent.prompt("go").await.unwrap();
-    agent.wait_for_idle().await;
+        agent.prompt("go").await.unwrap();
+        agent.wait_for_idle().await;
 
-    assert!(
-        slow.max_concurrent.load(Ordering::SeqCst) >= 2,
-        "parallel tool calls must overlap"
-    );
+        let max_concurrent = slow.max_concurrent.load(Ordering::SeqCst);
+        assert_eq!(max_concurrent >= 2, overlaps, "{mode:?}: {max_concurrent}");
 
-    // Tool-result messages are appended in assistant source order.
-    let state = agent.state().await;
-    assert_eq!(tool_result(&state.messages[2]).tool_call_id, "call-a");
-    assert_eq!(tool_result(&state.messages[3]).tool_call_id, "call-b");
-}
-
-#[tokio::test]
-async fn sequential_tool_calls_run_one_at_a_time() {
-    let tool = EchoTool::with_options("echo_seq", 60, false);
-    let (agent, provider, _events) =
-        scripted_agent_with(vec![tool.clone()], Some(ToolExecutionMode::Sequential)).await;
-    provider.push_tool_call_turn(
-        None,
-        vec![
-            ("call-1", "echo_seq", serde_json::json!({ "text": "1" })),
-            ("call-2", "echo_seq", serde_json::json!({ "text": "2" })),
-        ],
-    );
-    provider.push_text_turn("done");
-
-    agent.prompt("go").await.unwrap();
-    agent.wait_for_idle().await;
-
-    assert_eq!(
-        tool.max_concurrent.load(Ordering::SeqCst),
-        1,
-        "sequential mode must never overlap executions"
-    );
+        // Tool-result messages are appended in assistant source order.
+        let state = agent.state().await;
+        assert_eq!(tool_result(&state.messages[2]).tool_call_id, "call-a");
+        assert_eq!(tool_result(&state.messages[3]).tool_call_id, "call-b");
+    }
 }
 
 #[tokio::test]
@@ -716,20 +695,6 @@ async fn steering_message_injects_before_next_turn() {
         })
         .collect();
     assert!(user_texts.contains(&"steered"));
-}
-
-#[tokio::test]
-async fn terminate_tool_result_stops_the_run() {
-    let (agent, provider, _events) = scripted_agent(vec![Arc::new(TerminatingTool)]).await;
-    provider.push_tool_call_turn(None, vec![("call-1", "stop_tool", serde_json::json!({}))]);
-
-    agent.prompt("go").await.unwrap();
-    agent.wait_for_idle().await;
-
-    assert_eq!(provider.calls().len(), 1);
-    let state = agent.state().await;
-    assert_eq!(state.messages.len(), 3);
-    assert!(!state.is_streaming);
 }
 
 /// The batch terminate rule is ANY, not ALL: a message pairing work calls

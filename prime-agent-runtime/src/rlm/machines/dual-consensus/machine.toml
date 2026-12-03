@@ -14,7 +14,7 @@ failure_policy = "escalate"
 
 [roles]
 opus = { model = "anthropic/claude-opus-5-5", thinking = "high" }
-challenger = { model = "openai-codex/gpt-5.3-codex", thinking = "high" }
+challenger = { model = "openai-codex/gpt-6.1-sol", thinking = "high" }
 
 [types.vote]
 approve = "bool"

@@ -30,7 +30,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use radiata_core::session_engine::rlm_host::{RlmSpawnRequest, RlmSubagentHost};
+use radiata_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
 use radiata_daemon::rlm_children::{ParentIdentity, SupervisorChildSessions};
 use radiata_daemon::supervisor_link::SupervisorLink;
 use serde_json::{json, Value};
@@ -222,6 +222,7 @@ fn children(socket: &Path, agent_dir: &Path, script: &Path) -> SupervisorChildSe
         session_file: Some(agent_dir.join("parent.jsonl").to_string_lossy().to_string()),
         thinking: None,
         child_script: Some(script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     sessions
 }
@@ -233,6 +234,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         model: None,
         thinking: None,
         cwd: None,
+        kind: RlmSpawnKind::Subagent,
         spawned_by_request_id: None,
         factory: None,
     }

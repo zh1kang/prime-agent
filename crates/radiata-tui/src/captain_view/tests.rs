@@ -846,7 +846,7 @@ fn the_review_page_draws_a_valid_draft_and_approves_its_digest() {
             && screen.contains("! draft · needs approval")
             && screen.contains("digest abababababab")
             && screen.contains("Python nodes run code")
-            && screen.contains("│ plan")
+            && screen.contains("┃ plan")
             && screen.contains("python · checks.run_tests")
             && screen.contains(
                 "↑/↓ node · Enter files · m/M model · + stage · x remove · b chart · a approve"
@@ -1274,7 +1274,7 @@ fn the_factory_review_shows_the_resolved_default_and_m_changes_it() {
     });
     view.open_factory("p-alpha".into(), &data, true);
     let screen = text(&view.render(&theme(), 110, &kb())).join("\n");
-    assert!(screen.contains("│ inherit (claude-opus-5-5)"), "{screen}");
+    assert!(screen.contains("agent · inherit (claude-o"), "{screen}");
     assert!(
         screen.contains("default model: inherit (claude-opus-5-5)"),
         "{screen}"
@@ -2362,7 +2362,7 @@ fn x_keeps_the_last_stage() {
 fn live_run_snapshot() -> Value {
     let steps = json!([
         {"state": "implement", "role": "implementer",
-         "model": "antigravity/gemini-4-argon", "thinking": "high",
+         "model": "antigravity/gemini-4-carbon", "thinking": "high",
          "status": "running", "child_id": "sub-abc12345",
          "child_name": "eigen-pipeline › implement #1.1",
          "session": "/s/child-impl.jsonl", "progress_note": "▸ bash pytest"},
@@ -2436,7 +2436,7 @@ fn a_live_run_shows_its_stage_and_enter_on_a_step_row_opens_the_subagent() {
         "{run_row}"
     );
     assert!(
-        all.contains("└─ ◐ implement · gemini-4-argon · high · running")
+        all.contains("└─ ◐ implement · gemini-4-carbon · high · running")
             && all.contains("▸ bash pytest")
             && all.contains("└─ ✓ design · done"),
         "indented step rows:\n{all}"
@@ -2514,7 +2514,7 @@ fn the_crew_picker_lists_a_runs_step_subagents_and_enter_enters_one() {
         "{screen}"
     );
     assert!(
-        screen.contains("└─ ◐ implement · gemini-4-argon · high · running"),
+        screen.contains("└─ ◐ implement · gemini-4-carbon · high · running"),
         "{screen}"
     );
     assert!(!screen.contains("d0e6edff"), "{screen}");

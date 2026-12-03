@@ -32,7 +32,7 @@ SOCK = f"/tmp/pa-cd-{os.getpid()}.sock"
 env = dict(os.environ, PA_CAPTAIN_HOME=str(hub), PRIME_AGENT_CODING_AGENT_DIR=str(hub), PA_CAPTAIN_NATIVE_HOME=str(native),
            PRIME_AGENT_DAEMON_SOCKET=str(temp / "socket"), PA_CAPTAIN_NATIVE_SOCKET=SOCK, PRIME_AGENT_SESSION_DIR=str(sessions),
            DO_NOT_TRACK="1", PATH=str(mock) + ":" + os.environ["PATH"])
-for key in ("PRIME_AGENT_KERNEL_PYTHON", "PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION", "RLM_SESSION_ID"):
+for key in ("PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION", "RLM_SESSION_ID"):
     env.pop(key, None)
 
 

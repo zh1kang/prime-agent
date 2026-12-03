@@ -64,6 +64,7 @@ pub use mode::{AppMode, MissingSubsystem, RunOptions, Runtime, UnavailableRuntim
 pub(crate) mod piped_stdin;
 pub(crate) mod print_autonomous;
 pub(crate) mod print_boundary;
+pub(crate) mod print_daemon;
 pub(crate) mod print_goal;
 pub(crate) mod print_rlm;
 pub mod print_runtime;
@@ -184,10 +185,12 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
 
     if matches!(
         parsed.mode,
-        Some(args::Mode::Rpc | args::Mode::Daemon | args::Mode::Acp)
+        Some(args::Mode::Rpc | args::Mode::Daemon | args::Mode::Acp | args::Mode::A2a)
     ) && !parsed.file_args.is_empty()
     {
-        return Err("@file arguments are not supported in RPC, daemon, or ACP mode".to_string());
+        return Err(
+            "@file arguments are not supported in RPC, daemon, ACP, or A2A mode".to_string(),
+        );
     }
 
     // Daemon worker processes start with the worker role env var set: route
@@ -267,9 +270,13 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         .or_else(|| radiata_core::settings::SettingsManager::create(&cwd, &agent_dir).get_session_dir());
 
     let mut cli_messages = parsed.messages.clone();
-    // Startup branches read piped stdin for every mode but the stdio-protocol ones
-    // (rpc/acp/daemon keep stdin); the idle window keeps a silent pipe from hanging.
-    let stdin_content = if matches!(app_mode, AppMode::Rpc | AppMode::Acp | AppMode::Daemon) {
+    // Startup branches read piped stdin for every mode but the protocol ones
+    // (rpc/acp/daemon keep stdin, a2a serves HTTP); the idle window keeps a
+    // silent pipe from hanging.
+    let stdin_content = if matches!(
+        app_mode,
+        AppMode::Rpc | AppMode::Acp | AppMode::A2a | AppMode::Daemon
+    ) {
         None
     } else {
         piped_stdin::read_piped_stdin(piped_stdin::resolve_stdin_idle_timeout_ms(
@@ -326,6 +333,7 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         initial_images,
         file_args: parsed.file_args.clone(),
         daemon_socket: parsed.daemon_socket.clone(),
+        a2a: parsed.a2a.clone(),
         list_models: parsed.list_models,
         verbose: parsed.verbose,
         offline: parsed.offline,
@@ -346,8 +354,19 @@ fn run_runtime_bootstrap() -> Result<i32, String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
+    // The bundled Python skills go in too: the venv is shared, so a later
+    // kernel that reuses it must not depend on which session synced first.
+    let bundled = radiata_core::skills::load_skills_from_dir(
+        &radiata_core::packages::get_bundled_skills_dir(),
+        "builtin",
+    );
     match runtime.block_on(radiata_core::kernel::ensure_kernel_python(
-        radiata_core::kernel::EnsureKernelPythonOptions::default(),
+        radiata_core::kernel::EnsureKernelPythonOptions {
+            python_skills: radiata_core::session_engine::runtime_wiring::kernel_python_skills(
+                &bundled.skills,
+            ),
+            on_progress: None,
+        },
     )) {
         Ok(python) => {
             println!("kernel python: {}", python.display());

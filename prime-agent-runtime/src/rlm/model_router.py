@@ -65,8 +65,6 @@ _RECOGNIZED_PREFIXES = (
     "openai-codex/",
     "antigravity/",
     "antigravity-cli/",
-    "cursor/",
-    "cursor-cli/",
     "claude-cli/",
     "codex/",
 )
@@ -74,7 +72,6 @@ _PROVIDER_POOLS: dict[str, tuple[str, ...]] = {
     "claude": ("claude",),
     "codex": ("codex",),
     "antigravity": ("antigravity-gemini", "antigravity-claude-gpt"),
-    "cursor": ("cursor-total", "cursor", "cursor-third-party"),
 }
 _FRONTIER_PHRASES = (
     "architecture",
@@ -152,29 +149,20 @@ class ModelCandidate:
 
 # Relative output prices keep the ladder frugal inside a tier. The same model
 # can sit at more than one tier when only the thinking effort changes. The
-# thinking level is one the model accepts: a spawn refuses any other, so a
-# model with no thinking levels carries "off".
+# thinking level is one the model accepts: a spawn refuses any other.
 CATALOG: tuple[ModelCandidate, ...] = (
     ModelCandidate("anthropic/claude-opus-5-5", "frontier", "claude", "claude", 25.0, "high"),
     ModelCandidate("openai-codex/gpt-6.1-sol", "frontier", "codex", "codex", 16.0, "high"),
     ModelCandidate("antigravity/gemini-4-neon", "frontier", "antigravity-gemini", "antigravity", 15.0, "high"),
-    ModelCandidate("antigravity/claude-opus-5-5", "frontier", "antigravity-claude-gpt", "antigravity", 25.0, "high"),
-    ModelCandidate("cursor/claude-opus-5-5", "frontier", "cursor-third-party", "cursor", 25.0, "high"),
     ModelCandidate("anthropic/claude-sonnet-5-5", "strong", "claude", "claude", 15.0, "high"),
-    ModelCandidate("openai-codex/gpt-5.3-codex", "strong", "codex", "codex", 15.0, "high"),
+    ModelCandidate("openai-codex/gpt-6.1-sol", "strong", "codex", "codex", 16.0, "high"),
     ModelCandidate("antigravity/gemini-4-neon", "strong", "antigravity-gemini", "antigravity", 15.0, "high"),
-    ModelCandidate("antigravity/claude-sonnet-5-5", "strong", "antigravity-claude-gpt", "antigravity", 15.0, "high"),
-    ModelCandidate("cursor/grok-4.7", "strong", "cursor-third-party", "cursor", 12.0, "high"),
     ModelCandidate("anthropic/claude-sonnet-5-5", "balanced", "claude", "claude", 15.0, "medium"),
-    ModelCandidate("openai-codex/gpt-5.3-codex", "balanced", "codex", "codex", 15.0, "medium"),
     ModelCandidate("openai-codex/gpt-6-luna", "balanced", "codex", "codex", 8.0, "medium"),
-    ModelCandidate("antigravity/gemini-4-argon", "balanced", "antigravity-gemini", "antigravity", 10.0, "medium"),
-    ModelCandidate("antigravity/gpt-oss-120b", "balanced", "antigravity-claude-gpt", "antigravity", 8.0, "medium"),
-    ModelCandidate("cursor/composer-2.5", "balanced", "cursor", "cursor", 6.0, "off"),
-    ModelCandidate("anthropic/claude-haiku-4-5", "fast", "claude", "claude", 5.0, "low"),
-    ModelCandidate("openai-codex/gpt-5.4-mini", "fast", "codex", "codex", 2.0, "low"),
-    ModelCandidate("antigravity/gemini-3.8-flash", "fast", "antigravity-gemini", "antigravity", 3.0, "low"),
-    ModelCandidate("cursor/composer-2.5-fast", "fast", "cursor", "cursor", 6.0, "off"),
+    ModelCandidate("antigravity/gemini-4-carbon", "balanced", "antigravity-gemini", "antigravity", 10.0, "medium"),
+    ModelCandidate("anthropic/claude-haiku-5-5", "fast", "claude", "claude", 5.0, "low"),
+    ModelCandidate("openai-codex/gpt-6-luna", "fast", "codex", "codex", 8.0, "low"),
+    ModelCandidate("antigravity/gemini-4-carbon", "fast", "antigravity-gemini", "antigravity", 10.0, "low"),
 )
 
 
@@ -213,8 +201,8 @@ ROUTING_PRESETS: dict[str, RoutingProfile] = {
         provider_priority="quota_aware",
         switchyard=SwitchyardConfig(
             enabled=True,
-            efficient_model="antigravity/gemini-3.8-flash",
-            capable_model="antigravity/gemini-4-neon",
+            efficient_model="antigravity/gemini-4-carbon",
+            capable_model="anthropic/claude-opus-5-5",
             sensitivity="balanced",
         ),
     ),
@@ -599,8 +587,6 @@ def _canonical_provider(name: str) -> str | None:
         "openai-codex": "codex",
         "antigravity": "antigravity",
         "agy": "antigravity",
-        "cursor": "cursor",
-        "cursor-cli": "cursor",
     }
     return aliases.get(key)
 
@@ -615,14 +601,6 @@ def _label_targets(provider: str, label: str) -> tuple[str, ...] | None:
         if any(token in text for token in ("claude", "gpt", "opus", "sonnet")):
             return ("antigravity-claude-gpt",)
         return None
-    if provider == "cursor":
-        if "third" in text:
-            return ("cursor-third-party",)
-        if "total" in text:
-            return ("cursor-total",)
-        if "cursor" in text or "composer" in text:
-            return ("cursor",)
-        return ("cursor-total",)
     if provider in _PROVIDER_POOLS:
         return _PROVIDER_POOLS[provider]
     return None
@@ -677,9 +655,9 @@ def parse_quota_snapshot(payload: str | Any, *, now: float | None = None) -> Quo
     Antigravity's ``extraRateWindows`` split Gemini from Claude/GPT. codexbar
     nests them at ``usage.extraRateWindows`` as ``{title, window: {...}}``;
     the older top-level ``extraRateWindows`` shape is also read. Claude
-    keeps Session and Weekly, Codex keeps Weekly, and Cursor keeps Total,
-    Cursor, and Third Party. A null window is skipped. Unknown providers are
-    ignored. Malformed JSON yields an empty snapshot with ``error`` set.
+    keeps Session and Weekly, and Codex keeps Weekly. A null window is
+    skipped. Unknown providers are ignored. Malformed JSON yields an empty
+    snapshot with ``error`` set.
     """
 
     moment = time.time() if now is None else now
@@ -863,10 +841,6 @@ def pool_for_model(model: str) -> str:
         if any(token in model_id for token in ("claude", "gpt", "opus", "sonnet", "codex")):
             return "antigravity-claude-gpt"
         return "antigravity-gemini"
-    if provider in {"cursor", "cursor-cli"}:
-        if any(token in model_id for token in ("claude", "gpt", "gemini", "opus", "sonnet", "codex")):
-            return "cursor-third-party"
-        return "cursor"
     if provider in {"anthropic", "claude-cli"}:
         return "claude"
     if provider in {"openai-codex", "codex"}:
@@ -881,29 +855,16 @@ def provider_for_model(model: str) -> str:
     pool = pool_for_model(model)
     if pool.startswith("antigravity"):
         return "antigravity"
-    if pool.startswith("cursor"):
-        return "cursor"
-    if pool == "claude":
-        return "claude"
-    if pool == "codex":
-        return "codex"
     return pool
 
 
-def _pool_used(snapshot: QuotaSnapshot, pool: str) -> float:
+def pool_pressure(snapshot: QuotaSnapshot, pool: str) -> float:
+    """Used percent of ``pool``'s binding window, or 0 when the snapshot has no such pool."""
+
     row = snapshot.pools.get(pool)
     if row is None:
         return 0.0
     return row.used_percent
-
-
-def pool_pressure(snapshot: QuotaSnapshot, pool: str) -> float:
-    """Used percent that actually blocks a pool, including Cursor's Total cap."""
-
-    used = _pool_used(snapshot, pool)
-    if pool in ("cursor", "cursor-third-party"):
-        used = max(used, _pool_used(snapshot, "cursor-total"))
-    return used
 
 
 def _health_open(health: Mapping[str, ProviderHealth], pool: str, now: float) -> bool:
@@ -1199,24 +1160,6 @@ def antigravity_available() -> bool:
     return bool(home and _executable(Path(home) / ".local/bin/agy"))
 
 
-def cursor_available() -> bool:
-    """Mirror the Cursor CLI lookup: ``cursor-agent``, not a random ``agent`` on PATH."""
-
-    explicit = _env_flag("PA_CURSOR_BIN")
-    if explicit is not None:
-        if explicit.lower() == "none" or explicit == "0":
-            return False
-        if explicit:
-            return True
-    if _which("cursor-agent"):
-        return True
-    home = os.environ.get("HOME")
-    if not home:
-        return False
-    root = Path(home)
-    return _executable(root / ".local/bin/cursor-agent") or _executable(root / ".local/bin/agent")
-
-
 def codex_available() -> bool:
     explicit = _env_flag("PA_CODEX_BIN")
     if explicit is not None:
@@ -1250,8 +1193,6 @@ def available_providers() -> set[str]:
         found.add("claude")
     if antigravity_available():
         found.add("antigravity")
-    if cursor_available():
-        found.add("cursor")
     if codex_available():
         found.add("codex")
     return found
@@ -1363,8 +1304,6 @@ def route_model(
             return False
         if _health_open(scores, candidate.pool, moment):
             return False
-        if candidate.pool.startswith("cursor") and _health_open(scores, "cursor-total", moment):
-            return False
         return _pin_pressure_ok(quota, candidate.pool, tier)
 
     task_tier = classify_task(
@@ -1374,7 +1313,6 @@ def route_model(
         pin in excluded
         or pin_provider not in providers
         or _health_open(scores, pin_pool, moment)
-        or (pin_pool.startswith("cursor") and _health_open(scores, "cursor-total", moment))
         or pool_pressure(quota, pin_pool) >= HARD_THRESHOLD
     )
     if pin and attempt <= 1 and not pin_hard_blocked and _pin_pressure_ok(quota, pin_pool, task_tier):
@@ -1408,7 +1346,6 @@ def route_model(
         if (
             sw_provider in providers
             and not _health_open(scores, sw_pool, moment)
-            and not (sw_pool.startswith("cursor") and _health_open(scores, "cursor-total", moment))
             and _pin_pressure_ok(quota, sw_pool, profile.tier)
         ):
             role_kind = "capable" if sw_model == active_profile.switchyard.capable_model else "efficient"
@@ -1426,6 +1363,9 @@ def route_model(
 
     rejected: list[str] = []
     blocked_pools: list[str] = []
+    # A pin outside the catalog has no row in the ladder below, so its blocked pool is named here.
+    if pin and pin_tier is None and pin_provider in providers and (pin_hard_blocked or soft_steer):
+        blocked_pools.append(pin_pool)
     chosen: ModelCandidate | None = None
     chosen_tier = profile.tier
     priority = active_profile.provider_priority
@@ -1883,11 +1823,11 @@ class ModelRouter:
 def _exhausted_reset(snapshot: QuotaSnapshot, pool: str, now: float) -> float | None:
     """The latest future reset among ``pool``'s windows at or above HARD_THRESHOLD."""
 
-    pools = [pool, "cursor-total"] if pool in ("cursor", "cursor-third-party") else [pool]
+    row = snapshot.pools.get(pool)
+    if row is None:
+        return None
     resets = [
         window.resets_at
-        for name in pools
-        if (row := snapshot.pools.get(name)) is not None
         for window in row.windows
         if window.used_percent >= HARD_THRESHOLD and window.resets_at is not None and window.resets_at > now
     ]
@@ -1951,10 +1891,6 @@ def pool_is_hard_exhausted(
         row = scores.get(pool)
         reason = (row.last_error or row.last_kind or "cooldown") if row is not None else "cooldown"
         return f"{pool} circuit is open ({reason})"
-    if pool.startswith("cursor") and _health_open(scores, "cursor-total", moment):
-        row = scores.get("cursor-total")
-        reason = (row.last_error or row.last_kind or "cooldown") if row is not None else "cooldown"
-        return f"cursor-total circuit is open ({reason})"
     quota = snapshot if snapshot is not None else load_quota_snapshot(now=moment, allow_blocking=False)
     used = pool_pressure(quota, pool)
     if used >= HARD_THRESHOLD:
@@ -2101,15 +2037,7 @@ def format_captain_router_brief(
     elif quota.stale and quota.error:
         lines.append(f"Quota snapshot stale ({quota.error}).")
     pool_bits: list[str] = []
-    for pool in (
-        "claude",
-        "codex",
-        "antigravity-gemini",
-        "antigravity-claude-gpt",
-        "cursor-total",
-        "cursor",
-        "cursor-third-party",
-    ):
+    for pool in ("claude", "codex", "antigravity-gemini", "antigravity-claude-gpt"):
         row = quota.pools.get(pool)
         if row is None:
             continue

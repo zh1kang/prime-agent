@@ -138,7 +138,6 @@ def scoped_responses(purpose, body, target, default, *responses):
 env = dict(os.environ, PA_CAPTAIN_HOME=str(hub), PRIME_AGENT_CODING_AGENT_DIR=str(hub), PA_CAPTAIN_NATIVE_HOME=str(native),
            PRIME_AGENT_DAEMON_SOCKET=str(temp / "socket"), PA_CAPTAIN_NATIVE_SOCKET=f"/tmp/pa-cm-{os.getpid()}.sock",
            PRIME_AGENT_FAUX_CHILD_SCRIPT=str(CHILD), DO_NOT_TRACK="1")
-env.pop("PRIME_AGENT_KERNEL_PYTHON", None)
 script()
 
 
@@ -534,11 +533,12 @@ try:
         'format = 1\nname = "proj-models"\nversion = 1\ndescription = "Model overlay fixture."\n'
         '[params]\ntask = { type = "text", description = "What to do" }\n'
         '[roles]\ndefault = { model = "anthropic/claude-opus-5-5", thinking = "low" }\n'
-        '[roles.reviewer]\nmodel = "openai-codex/gpt-5.3-codex"\nthinking = "medium"\n'
+        '[roles.reviewer]\nmodel = "openai-codex/gpt-6.1-sol"\nthinking = "medium"\n'
         '[states.draft]\nentry = true\nagent = { prompt = "prompts/a.md" }\noutputs = { x = "text" }\nnext = "check"\n'
         '[states.check]\ninputs = { prev = "draft.x" }\noutputs = { x = "text" }\n'
         '[states.check.agent]\nrole = "reviewer"\nprompt = "prompts/a.md"\n')
-    argon = "antigravity/gemini-4-argon"
+    # A built-in catalog model: the antigravity and cursor rows come from the host's CLIs.
+    overlay_model = "anthropic/claude-sonnet-5-5"
     lead_env = dict(env, PA_CAPTAIN_ACTOR=pid)
 
     def as_actor(op, actor_env, **args):
@@ -578,7 +578,7 @@ try:
         for purpose in ("digest", "brief", "design"):
             jid = turn(purpose)
             try:
-                for op, extra in (("factory-set-model", dict(all=True, model=argon, thinking="high")),
+                for op, extra in (("factory-set-model", dict(all=True, model=overlay_model, thinking="high")),
                                   ("factory-preapprove", {}), ("factory-clear-model-override", dict(all=True))):
                     cp = as_actor(op, lead_env, name="proj-models", **extra)
                     assert cp.returncode and "turn that answers a user message" in cp.stderr, (purpose, op, cp.stderr)
@@ -586,29 +586,29 @@ try:
                 end_turn(jid)
         crew_env = dict(env, PA_CAPTAIN_ACTOR="crew:" + pid)
         for op in ("factory-set-model", "factory-preapprove", "factory-add-stage"):
-            cp = as_actor(op, crew_env, name="proj-models", all=True, model=argon, stage="validate")
+            cp = as_actor(op, crew_env, name="proj-models", all=True, model=overlay_model, stage="validate")
             assert cp.returncode and "crew thread cannot" in cp.stderr, (op, cp.stderr)
         before = (pm / "machine.toml").read_text()
         jid = turn("lead")
         try:
-            cp = as_actor("factory-set-model", lead_env, name="proj-models", all=True, model=argon, thinking="high")
+            cp = as_actor("factory-set-model", lead_env, name="proj-models", all=True, model=overlay_model, thinking="high")
             assert cp.returncode == 0, cp.stderr
             row = json.loads(cp.stdout)
-            cp = as_actor("factory-set-model", lead_env, name="proj-models", all=True, model=argon, thinking="high")
+            cp = as_actor("factory-set-model", lead_env, name="proj-models", all=True, model=overlay_model, thinking="high")
             assert cp.returncode == 0, cp.stderr
             again = json.loads(cp.stdout)
         finally:
             end_turn(jid)
         assert (pm / "machine.toml").read_text() == before, "an overlay edit wrote machine.toml"
         assert row["state"] == "approved" and row["live"] is True and row["digest"] == first["digest"], row
-        assert row["model_overrides"]["states"] == {s: {"model": argon, "thinking": "high"} for s in ("draft", "check")}, row
+        assert row["model_overrides"]["states"] == {s: {"model": overlay_model, "thinking": "high"} for s in ("draft", "check")}, row
         assert set(row["model_overrides"]["roles"]) == {"default", "reviewer"}, row
         assert row.get("graph"), (row.get("graph_error"), row.get("overlay_error"))
         for node in row["graph"]["states"]:
-            assert (node["subagent"]["model"], node["subagent"]["thinking"]) == (argon, "high"), node
+            assert (node["subagent"]["model"], node["subagent"]["thinking"]) == (overlay_model, "high"), node
         for sid in ("draft", "check"):
-            assert (row["state_details"][sid]["model"], row["state_details"][sid]["thinking"]) == (argon, "high"), row["state_details"][sid]
-        assert row["default_role"] == {"model": argon, "thinking": "high"}, row
+            assert (row["state_details"][sid]["model"], row["state_details"][sid]["thinking"]) == (overlay_model, "high"), row["state_details"][sid]
+        assert row["default_role"] == {"model": overlay_model, "thinking": "high"}, row
         assert again["graph"] == row["graph"] and again["model_overrides"] == row["model_overrides"]
         assert factory("proj-models")["state"] == "approved" and factory("proj-models")["model_overrides"] == row["model_overrides"]
         assert act("factory-list", project=pid)["factories"][-1]["model_overrides"] == row["model_overrides"]
@@ -616,7 +616,7 @@ try:
         one = act("factory-set-model", project=pid, name="proj-models", role="reviewer", model="anthropic/claude-opus-5-5")
         assert one["model_overrides"]["roles"]["reviewer"] == {"model": "anthropic/claude-opus-5-5"} and one["state"] == "approved", one
         assert "agent state" in run("captain", "act", "factory-set-model", body=json.dumps(dict(
-            project=pid, name="proj-models", state="nope", model=argon)), allow=True).stderr
+            project=pid, name="proj-models", state="nope", model=overlay_model)), allow=True).stderr
         print("Verified a lead turn sets every FSM model at once while a run is live, keeping the approval.", flush=True)
 
         # A run that starts now uses the overlay; a later change does not reach it. The fake live
@@ -628,11 +628,11 @@ try:
         staged = hub / "captains/runs" / started / "machine/proj-models/machine.toml"
         wait(lambda: staged.is_file() and member(started)["run_state"] == "running", what="staged overlay copy")
         copy = tomllib.loads(staged.read_text())
-        assert copy["states"]["draft"]["agent"]["model"] == argon and copy["states"]["check"]["agent"]["thinking"] == "high", copy
+        assert copy["states"]["draft"]["agent"]["model"] == overlay_model and copy["states"]["check"]["agent"]["thinking"] == "high", copy
         cleared = act("factory-clear-model-override", project=pid, name="proj-models", all=True)
         assert cleared["model_overrides"] == {"roles": {}, "states": {}} and cleared["state"] == "approved", cleared
         check = next(n for n in cleared["graph"]["states"] if n["id"] == "check")
-        assert (check["subagent"]["model"], check["subagent"]["thinking"]) == ("openai-codex/gpt-5.3-codex", "medium"), check
+        assert (check["subagent"]["model"], check["subagent"]["thinking"]) == ("openai-codex/gpt-6.1-sol", "medium"), check
         assert tomllib.loads(staged.read_text()) == copy
         act("stop", project=pid)
         wait(lambda: ended(started), what="stopped overlay run")

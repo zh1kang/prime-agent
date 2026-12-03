@@ -5,8 +5,6 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::asset::AssetPath;
-use crate::run::{Selector, SelectorError};
 use crate::types::{Records, Slot, Type};
 
 /// The format version this build reads and writes (`format = 1`).
@@ -30,6 +28,33 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// The files a reader inspects for each state, relative to the machine
+    /// dir: an agent state's shared context, prompt, and rubric; a python
+    /// state's module.
+    #[must_use]
+    pub fn state_files(&self) -> Vec<(String, Vec<String>)> {
+        self.states
+            .iter()
+            .map(|state| {
+                let files = match &state.work {
+                    Work::Agent(agent) => {
+                        let mut files = Vec::new();
+                        if self.context.is_some() {
+                            files.push(crate::load::CONTEXT_FILE.to_string());
+                        }
+                        files.push(agent.prompt_file.clone());
+                        if let Some(rubric) = &agent.rubric {
+                            files.push(rubric.file.clone());
+                        }
+                        files
+                    }
+                    Work::Python(call) => vec![call.file.clone()],
+                };
+                (state.id.clone(), files)
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn state(&self, id: &str) -> Option<&State> {
         self.states.iter().find(|state| state.id == id)
@@ -162,51 +187,19 @@ pub struct PythonCall {
     pub function: String,
 }
 
-/// One input binding: `name = "state.port"` or `name = "assets/<path>"`
-/// (`?` when optional; an asset input is never optional).
+/// One input binding: `name = "state.port"` (`?` when optional).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Input {
     pub name: String,
-    pub from: Reference,
+    pub state: String,
+    pub port: String,
     pub optional: bool,
 }
 
 impl fmt::Display for Input {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mark = if self.optional { "?" } else { "" };
-        write!(f, "{}{mark}", self.from)
-    }
-}
-
-/// What an input reads: an output port of a state, or a machine asset.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Reference {
-    Port(Selector),
-    Asset(AssetPath),
-}
-
-impl Reference {
-    /// Read a `from` reference: `assets/<path>` names an asset, and any
-    /// other text is a `<state>.<port>` selector.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`SelectorError`] of a reference that is not an asset
-    /// and not a valid selector.
-    pub fn parse(reference: &str) -> Result<Self, SelectorError> {
-        match AssetPath::parse(reference) {
-            Some(asset) => Ok(Self::Asset(asset)),
-            None => Selector::parse(reference).map(Self::Port),
-        }
-    }
-}
-
-impl fmt::Display for Reference {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Port(selector) => write!(f, "{selector}"),
-            Self::Asset(asset) => write!(f, "{asset}"),
-        }
+        write!(f, "{}.{}{mark}", self.state, self.port)
     }
 }
 

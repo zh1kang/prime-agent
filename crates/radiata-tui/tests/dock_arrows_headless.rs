@@ -70,73 +70,82 @@ impl MockSupervisor {
         } else {
             &[]
         };
-        serve_connection(stream, capabilities, |writer, request| {
-            let Request { id, kind, command } = request;
-            match kind {
-                "create" => {
-                    write_json(writer, &create_response(id));
-                }
-                "attach" => {
-                    write_json(writer, &attach_response(id, "dock arrows session"));
-                    if let Some(goal) = &self.goal {
-                        write_session_event(writer, goal);
+        serve_connection(
+            stream,
+            capabilities,
+            |writer, Request { id, kind, command }| {
+                match kind {
+                    "create" => {
+                        write_json(writer, &create_response(id));
                     }
-                }
-                "heartbeats_list" => {
-                    write_json(
-                        writer,
-                        &json!({
-                            "type": "response",
-                            "id": id,
-                            "command": "heartbeats_list",
-                            "success": true,
-                            "data": self.heartbeats.clone().unwrap_or_else(|| json!({})),
-                        }),
-                    );
-                }
-                "factory_activity" => {
-                    let data = if command.get("action").and_then(Value::as_str) == Some("library") {
-                        json!({ "machines": [] })
-                    } else {
-                        json!({ "runs": [] })
-                    };
-                    write_json(
-                        writer,
-                        &json!({
-                            "type": "response",
-                            "id": id,
-                            "command": "factory_activity",
-                            "success": true,
-                            "data": data,
-                        }),
-                    );
-                }
-                "roster_subscribe" => {
-                    let snapshot = self
-                        .roster
-                        .get(subscribe)
-                        .or_else(|| self.roster.last())
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    subscribe += 1;
-                    write_json(
-                        writer,
-                        &json!({
-                            "type": "response",
-                            "id": id,
-                            "command": "roster_subscribe",
-                            "success": true,
-                            "data": snapshot,
-                        }),
-                    );
-                    for frame in &self.pushes {
-                        write_json(writer, frame);
+                    "attach" => {
+                        write_json(writer, &attach_response(id, "dock arrows session"));
+                        if let Some(goal) = &self.goal {
+                            write_session_event(writer, goal);
+                        }
                     }
+                    "heartbeats_list" => {
+                        write_json(
+                            writer,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "heartbeats_list",
+                                "success": true,
+                                "data": self.heartbeats.clone().unwrap_or_else(|| json!({})),
+                            }),
+                        );
+                    }
+                    "factory_activity" => {
+                        // The dock's graph poll and the machines page's
+                        // fetches share the lane: the library's list action
+                        // answers the machine list (an empty library), every
+                        // other action answers the runs.
+                        let data = match (
+                            command.get("action").and_then(Value::as_str),
+                            command.get("specId").and_then(Value::as_str),
+                        ) {
+                            (Some("library"), None) => json!({ "machines": [], "warnings": [] }),
+                            _ => json!({ "runs": [] }),
+                        };
+                        write_json(
+                            writer,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "factory_activity",
+                                "success": true,
+                                "data": data,
+                            }),
+                        );
+                    }
+                    "roster_subscribe" => {
+                        let snapshot = self
+                            .roster
+                            .get(subscribe)
+                            .or_else(|| self.roster.last())
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        subscribe += 1;
+                        write_json(
+                            writer,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "roster_subscribe",
+                                "success": true,
+                                "data": snapshot,
+                            }),
+                        );
+                        for frame in &self.pushes {
+                            write_json(writer, frame);
+                        }
+                    }
+                    _ => return false,
                 }
-                _ => return false,
-            }
-            true
-        });
+                true
+            },
+        );
     }
 }
 
@@ -328,14 +337,14 @@ fn focus_expands_the_dock_into_one_row_per_group_and_unfocus_collapses_it() {
     );
 }
 
-/// Enter and Right open every row's page, including factory and library while the lane is
-/// advertised. Down wraps from the last library row to the top.
+/// Enter and Right each open the selected row's page on every row (the factory row included while
+/// the lane is advertised); Down steps the rows and wraps from the bottom (goal) row to the top.
 #[test]
 fn enter_and_right_open_every_rows_page_and_down_wraps_to_the_top() {
     for open in [enter(), right()] {
         let steps = vec![
             HeadlessStep::WaitRender {
-                needle: "\u{2699} 0 factory  \u{b7}  Pursuing goal (0s)".to_string(),
+                needle: "\u{2699} 0 machines  \u{b7}  Pursuing goal (0s)".to_string(),
                 timeout_ms: 5_000,
             },
             HeadlessStep::Key(alt_a()),
@@ -357,10 +366,12 @@ fn enter_and_right_open_every_rows_page_and_down_wraps_to_the_top() {
             },
             HeadlessStep::Key(escape()),
             HeadlessStep::WaitMs(100),
+            // The factory row's page is the machines page: an empty
+            // library answers its list fetch.
             HeadlessStep::Key(down()),
             HeadlessStep::Key(open),
             HeadlessStep::WaitRender {
-                needle: "No live factory runs.".to_string(),
+                needle: "No machines in the library".to_string(),
                 timeout_ms: 5_000,
             },
             HeadlessStep::Key(escape()),
@@ -373,18 +384,7 @@ fn enter_and_right_open_every_rows_page_and_down_wraps_to_the_top() {
             },
             HeadlessStep::Key(escape()),
             HeadlessStep::WaitMs(100),
-            HeadlessStep::Key(down()),
-            HeadlessStep::Key(open),
-            HeadlessStep::WaitRender {
-                needle: "No machines in the library".to_string(),
-                timeout_ms: 5_000,
-            },
-            HeadlessStep::Key(escape()),
-            HeadlessStep::WaitGone {
-                needle: "machine library".to_string(),
-                timeout_ms: 5_000,
-            },
-            // Down from the last library row wraps to subagents.
+            // Down from the bottom (goal) row wraps to the subagents row.
             HeadlessStep::Key(down()),
             HeadlessStep::Key(open),
             HeadlessStep::WaitMs(300),
@@ -402,9 +402,8 @@ fn enter_and_right_open_every_rows_page_and_down_wraps_to_the_top() {
         for page in [
             "No running or paused heartbeats",
             "No background commands",
-            "No live factory runs.",
-            "status   active",
             "No machines in the library",
+            "status   active",
         ] {
             assert!(all.contains(page), "{open:?} did not open {page:?}:\n{all}");
         }
@@ -586,10 +585,10 @@ fn a_roster_push_alone_remounts_the_dock_count_and_the_title_cost() {
             timeout_ms: 5_000,
         },
     ];
-    let pushes = vec![roster_push(&[
-        parent_row(),
-        child_row("c1", "running", 0.42),
-    ])];
+    // The parent publishes its family total (its own spend plus the child's).
+    let mut parent = parent_row();
+    parent["summary"]["totalUsage"] = json!({ "cost": 0.42 });
+    let pushes = vec![roster_push(&[parent, child_row("c1", "running", 0.42)])];
     let outcome = run_plan_with_roster(steps, None, None, Vec::new(), pushes);
     let last = outcome.frames.last().cloned().unwrap_or_default();
     assert!(

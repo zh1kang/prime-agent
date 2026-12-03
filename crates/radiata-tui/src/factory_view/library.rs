@@ -1,45 +1,55 @@
-//! The machine library page: the activity dock's `▤ machines` group's
-//! destination — every machine the kernel library resolves (name,
-//! description, source), one drill-in per machine. The page is pure
-//! presentation and selection on the activity pages' picker keyset
-//! (arrows + Enter + Esc): the arrows walk the machine list, Enter
-//! drills into the selected machine, and Esc backs out of the drill-in
-//! before it closes the page. The session UI owns the daemon lane (the
-//! `library` action over the `factory_activity` bridge) and folds the
-//! replies into the open view.
+//! The machines page: every machine the library resolves (bundled,
+//! personal, team; MACHINE.md files and machine directories), each with
+//! every session's active runs of it nested underneath — the daemon's
+//! all-session overview, plus the attached session's own finished runs
+//! retained from its scoped graph cache — the way the agents view
+//! nests subagents under their agent. Runs whose spec is not
+//! a library machine (stored factory entries) list in their own group.
 //!
-//! The drill-in is the factory review's interactive block diagram: the
-//! machine header (`machine:` + `params:`), the shared block renderer with
-//! the selected node highlighted (↑/↓), the node's files on Enter, and the
-//! raw mermaid source behind `M` (copyable monospace rows). The graph
-//! arrives either as the daemon's snapshot shape (the active-run graph
-//! lane's) or, with no kernel running, as `pa thread fsm-edit`'s compiled
-//! spec with its per-state details.
+//! The page is pure presentation and selection on the activity pages'
+//! picker keyset (arrows + Enter + Esc): the arrows walk the rows, Enter
+//! on a machine drills into it (its diagram, params, and mermaid
+//! rendered as a diagram), Enter on a run opens the run page on it, and
+//! Esc backs out of the drill-in before it closes the page. The session
+//! UI owns the daemon
+//! lane (the `library` action over the `factory_activity` bridge, and the
+//! run graph cache it already polls) and folds the replies in.
+//!
+//! The drill-in reuses the run page's diagram renderer over the graph
+//! payload (the same snapshot shape the active-run graph lane answers),
+//! and the machine's mermaid renders below it through the same renderer
+//! (`spec_to_mermaid` output for GitHub stays plain text on the wire; the
+//! page draws it, and a mermaid fence in a node's Markdown draws the
+//! same way — types the renderer cannot draw collapse to a placeholder).
+
+use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use super::{
-    machine_block_diagram, machine_header_lines, parse_run, render_node_detail_lines,
-    scroll_to_span, BlockDiagram, DiagramRenderOptions, FactoryRunSnapshot,
-};
+use super::{format_duration, parse_run, run_state_color, FactoryRunSnapshot};
 use crate::keybindings::{format_key_text, KeybindingsManager};
 use crate::theme::{Theme, ThemeColor};
-use crate::width::truncate_line;
+use crate::width::{str_width, truncate_line, truncate_to_width};
 use crate::{Line, Span};
 
-/// The machine-library page's malformed-lane error (the factory page's
-/// list-lane contract): a reply without the machines list is a
-/// malformed lane, never an empty library.
+/// The page's malformed-lane error: a reply without the machines list is
+/// a malformed lane, never an empty library.
 pub const MALFORMED_LIBRARY_REPLY_ERROR: &str = "malformed factory reply (no machines list)";
 
+/// The overview's malformed-lane error: a reply without the runs list is
+/// a malformed lane, never zero runs — the last good snapshot stays.
+pub const MALFORMED_OVERVIEW_REPLY_ERROR: &str = "malformed factory reply (no runs list)";
+
 /// One library machine row (the `library` list action's reply): the name
-/// the drill-in asks for, the listing description, and the source level
-/// (`repo` for the bundled seeds, `user` for the personal library).
+/// the drill-in asks for, the description, the source level (`repo` for
+/// the bundled or team library, `user` for the personal one), and the
+/// kind (`file` for a MACHINE.md, `directory` for a machine directory).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryMachine {
     pub name: String,
     pub description: String,
     pub source: String,
+    pub kind: String,
 }
 
 impl LibraryMachine {
@@ -50,20 +60,19 @@ impl LibraryMachine {
         let scrub = |text: &str| crate::menu_panel::scrub_controls(text);
         Some(Self {
             name: scrub(value.get("name")?.as_str()?),
-            // `pa thread fsm-edit list` (the no-kernel fallback) carries no description.
-            description: value
-                .get("description")
-                .and_then(Value::as_str)
-                .map(scrub)
-                .unwrap_or_default(),
+            description: scrub(value.get("description")?.as_str()?),
             source: scrub(value.get("source")?.as_str()?),
+            kind: value
+                .get("kind")
+                .and_then(Value::as_str)
+                .map_or_else(|| "file".to_string(), scrub),
         })
         .filter(|machine| !machine.name.trim().is_empty())
     }
 }
 
-/// Parse the `library` list reply (`{"machines": [...]}`): rows without a
-/// name or source drop as malformed.
+/// Parse the `library` list reply (`{"machines": [...]}`): every row that
+/// carries a name, description, and source; malformed rows drop.
 #[must_use]
 pub fn parse_library_machines(data: &Value) -> Vec<LibraryMachine> {
     data.get("machines")
@@ -72,295 +81,528 @@ pub fn parse_library_machines(data: &Value) -> Vec<LibraryMachine> {
         .unwrap_or_default()
 }
 
-/// Whether a reply is the library list shape at all (the malformed-lane
-/// contract): a reply without the `machines` LIST is a malformed lane,
-/// not an empty library.
+/// The list reply's warnings: machines that failed to load, by path.
+#[must_use]
+pub fn parse_library_warnings(data: &Value) -> Vec<String> {
+    data.get("warnings")
+        .and_then(Value::as_array)
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter_map(Value::as_str)
+                .map(crate::menu_panel::scrub_controls)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a reply is the library list shape at all: a reply without the
+/// `machines` LIST is a malformed lane, not an empty library.
 #[must_use]
 pub fn library_reply_lists_machines(data: &Value) -> bool {
     data.get("machines").is_some_and(Value::is_array)
 }
 
-/// A drilled-in machine's graph: the daemon's snapshot shape, or the
-/// compiled spec `pa thread fsm-edit` answers.
+/// The machines page's owner/source wrapper: the run's owner identity
+/// (the durable session id, the active id for a memory-only owner) and
+/// display name, plus the row's backing (a live read or a durable
+/// record). Two producers build these rows — the overview parse here,
+/// the session UI's scoped rows — and the run payload itself stays the
+/// graph snapshot the run parser reads: the owner metadata rides this
+/// small wrapper, never the executor.
 #[derive(Debug, Clone, PartialEq)]
-enum LibraryGraph {
-    Snapshot(Box<FactoryRunSnapshot>),
-    Spec(Value),
+pub struct LibraryRun {
+    pub snapshot: FactoryRunSnapshot,
+    /// The owner's identity: the durable session id, or the active id
+    /// when the owner session has no file. Raw identity: it never rides
+    /// a display string, and every producer scrubs the name it stores
+    /// beside it — the overview parse scrubs the daemon's ownerName
+    /// here, the session UI's scoped rows scrub the attached session's
+    /// name at their own seam. When the owner has no name the owner
+    /// label falls back to this id SCRUBBED: the identity itself stays
+    /// raw for the row key and the ownership checks, and its control
+    /// bytes never reach a painted row (a session header id may carry
+    /// them; the id validator rejects path separators alone).
+    pub owner_id: String,
+    /// The owner's display name, scrubbed by every producer — the
+    /// overview parse scrubs the daemon's ownerName here, the session
+    /// UI's scoped rows scrub the attached session's name at their own
+    /// seam — so control bytes never reach a painted row; empty when
+    /// the owner has none.
+    pub owner_name: String,
+    /// Whether the row shows as a saved snapshot: a durable record alone
+    /// backs it, its live read marked the run still awaiting its
+    /// re-arm, or its read aged past the freshness bound. The marker
+    /// claims no confirmed live read — never that the owner's kernel is
+    /// down (an aged row's run may still be executing behind its
+    /// owner's pending read) — so the page paints the marker, never a
+    /// ticking age.
+    pub saved: bool,
+    /// Whether a live read backs the row: the daemon's live cache
+    /// sourced it (the row carries the peek lane's `armed` marker —
+    /// armed, or merely aged behind its owner's pending read), against
+    /// a durable-only row (no marker at all) and a still-unarmed
+    /// rehydrated run (`armed: false`). Enter routes by this: a row
+    /// with live backing keeps its run page even when its snapshot is
+    /// aged, a row without it reports saved instead.
+    pub live_backing: bool,
+    /// Whether the row's live read marked it still awaiting its re-arm
+    /// (the peek lane's `armed: false` on a rehydrated run): the
+    /// kernel listed the run, but no loop drives it yet — the saved
+    /// report names the re-arm, never a claim that no live read listed
+    /// the row.
+    pub rearm_pending: bool,
 }
 
-/// One drilled-in machine: its header fields, its graph, the per-state
-/// details the node view shows (files included when `fsm-edit` answered),
-/// and the mermaid source `M` shows.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LibraryDetail {
-    pub name: String,
-    pub description: String,
-    pub params: Vec<Value>,
-    graph: LibraryGraph,
-    state_details: Value,
-    pub mermaid: Vec<String>,
+impl LibraryRun {
+    /// The owner's display label: the name, else the identity — both
+    /// scrubbed before any paint measures or renders them, the same
+    /// rule the parse applies to every display string: the
+    /// unnamed-owner fallback paints the id's printable copy, never
+    /// its raw bytes.
+    #[must_use]
+    pub fn owner_label(&self) -> String {
+        if self.owner_name.is_empty() {
+            crate::menu_panel::scrub_controls(&self.owner_id)
+        } else {
+            self.owner_name.clone()
+        }
+    }
 }
 
-impl LibraryDetail {
-    /// Fold one `library` graph reply into a detail. The reply is the
-    /// spec-graph snapshot shape plus the machine file's fields and the
-    /// mermaid text; a reply that cannot parse answers `None` (the
-    /// session UI reports the exact lane error instead of mounting a
-    /// half diagram).
-    fn parse(data: &Value) -> Option<Self> {
-        let scrub = |value: Option<&Value>| {
-            value
-                .and_then(Value::as_str)
-                .map(crate::menu_panel::scrub_controls)
-                .unwrap_or_default()
-        };
-        let params = data
-            .get("params")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let state_details = data
-            .get("state_details")
-            .filter(|details| details.is_object())
-            .cloned()
-            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-        if let Some(spec) = data.get("graph").filter(|graph| graph.is_object()) {
-            let name = scrub(data.get("name").or_else(|| data.get("target")));
-            if name.is_empty() {
-                return None;
-            }
-            return Some(Self {
-                name,
-                description: scrub(data.get("description")),
-                params,
-                graph: LibraryGraph::Spec(spec.clone()),
-                state_details,
-                mermaid: Vec::new(),
-            });
-        }
-        let snapshot = parse_run(data)?;
-        let name = snapshot.spec_id.clone();
-        if name.is_empty() {
-            return None;
-        }
-        let mermaid = data
-            .get("mermaid")
-            .and_then(Value::as_str)
-            .map(crate::menu_panel::scrub_controls)
-            .unwrap_or_default();
-        Some(Self {
-            name,
-            description: data
-                .get("description")
-                .and_then(Value::as_str)
-                .map(crate::menu_panel::scrub_controls)
-                .unwrap_or_default(),
-            params,
-            graph: LibraryGraph::Snapshot(Box::new(snapshot)),
-            state_details,
-            mermaid: mermaid.lines().map(str::to_string).collect(),
+/// Whether a reply is the overview shape at all: a reply without the
+/// `runs` LIST is a malformed lane, never zero runs.
+#[must_use]
+pub fn overview_reply_lists_runs(data: &Value) -> bool {
+    data.get("runs").is_some_and(Value::is_array)
+}
+
+/// Whether a live read backs one overview row: the daemon's live cache
+/// sourced it, so the row carries the peek lane's `armed` marker (null
+/// for an executing run, false while it still awaits its re-arm) — the
+/// marker's presence is the live cache's own provenance. A durable-only
+/// row carries no marker at all, and a `false` marker means no loop
+/// drives the run yet.
+fn row_has_live_backing(row: &Value) -> bool {
+    row.get("armed")
+        .is_some_and(|armed| *armed != Value::Bool(false))
+}
+
+/// Parse the `overview` reply's run rows: each row is the graph snapshot
+/// the run parser reads, plus the owner/source wrapper. Malformed rows
+/// drop (a foreign run's row never renders half-built).
+#[must_use]
+pub fn parse_overview_runs(data: &Value) -> Vec<LibraryRun> {
+    data.get("runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|row| {
+                    let snapshot = parse_run(row)?;
+                    // An overview row without a run id has no owner/run
+                    // identity: it never renders half-built.
+                    if snapshot.run_id.is_empty() {
+                        return None;
+                    }
+                    Some(LibraryRun {
+                        snapshot,
+                        owner_id: row
+                            .get("ownerId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        owner_name: row
+                            .get("ownerName")
+                            .and_then(Value::as_str)
+                            .map(crate::menu_panel::scrub_controls)
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_default(),
+                        saved: row.get("saved").and_then(Value::as_bool).unwrap_or(false),
+                        live_backing: row_has_live_backing(row),
+                        rearm_pending: row.get("armed") == Some(&Value::Bool(false)),
+                    })
+                })
+                .collect()
         })
-    }
-
-    fn diagram(&self, theme: &Theme, width: usize, selected: Option<&str>) -> Option<BlockDiagram> {
-        let options = DiagramRenderOptions {
-            selected_state: selected,
-            live_nodes: None,
-            max_width: Some(width.saturating_sub(2)),
-            inherit_model: None,
-        };
-        match &self.graph {
-            LibraryGraph::Spec(spec) => machine_block_diagram(theme, spec, &options),
-            LibraryGraph::Snapshot(snapshot) if snapshot.states.is_empty() => None,
-            LibraryGraph::Snapshot(snapshot) => Some(super::blocks::block_diagram_with_options(
-                theme,
-                &snapshot.states,
-                &snapshot.transitions,
-                &options,
-            )),
-        }
-    }
-
-    /// The node view's input: the `fsm-edit` state details, else what the
-    /// snapshot's state row carries.
-    fn node_detail(&self, state_id: &str) -> Value {
-        if let Some(detail) = self.state_details.get(state_id) {
-            return detail.clone();
-        }
-        let state = match &self.graph {
-            LibraryGraph::Snapshot(snapshot) => snapshot.states.iter().find(|s| s.id == state_id),
-            LibraryGraph::Spec(_) => None,
-        };
-        match state {
-            Some(state) => serde_json::json!({
-                "id": state.id,
-                "kind": if state.python.is_some() { "python" } else { "agent" },
-                "entry": state.entry,
-                "model": state.model.clone().unwrap_or_default(),
-                "run": state.python.clone().unwrap_or_default(),
-                "max_entries": state.max_entries,
-            }),
-            None => serde_json::json!({ "id": state_id }),
-        }
-    }
+        .unwrap_or_default()
 }
 
-/// One key press while the machine library page is open, resolved by the
-/// view's own key loop (the session UI executes the returned action).
+/// The overview reply's warnings: owners whose records or live graphs
+/// stayed unreadable, by identity.
+#[must_use]
+pub fn parse_overview_warnings(data: &Value) -> Vec<String> {
+    data.get("warnings")
+        .and_then(Value::as_array)
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter_map(Value::as_str)
+                .map(crate::menu_panel::scrub_controls)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One selectable row, by identity: a machine, or one run — an
+/// owner/run pair, so a foreign owner's run and an owned run never share
+/// a row identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowKey {
+    Machine(String),
+    Run { owner: String, run_id: String },
+}
+
+/// One key press while the machines page is open, resolved by the view's
+/// own key loop (the session UI executes the returned action).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LibraryViewAction {
     /// Navigation only.
     None,
-    /// Enter on a machine: drill into it (the session UI fetches the
-    /// machine's graph payload over the lane and folds it back in).
+    /// Enter on a machine: the session UI fetches the machine's graph
+    /// payload over the lane and folds it back in.
     DrillIn { name: String },
-    /// Esc or ctrl+c on the list: close the page.
+    /// Enter on a run this session owns: the session UI opens the local
+    /// run page on it.
+    OpenRun { run_id: String },
+    /// Enter on this session's own row that no live read backs: a
+    /// durable record alone lists it (no kernel read confirms the run),
+    /// or its kernel marked it still awaiting its re-arm — either way no
+    /// confirmed loop drives the run, so the session UI reports the
+    /// read-only state instead; no run page mounts. `rearm_pending`
+    /// separates the two backings: the kernel listed the rehydrated
+    /// run (its re-arm alone is pending), against a durable record no
+    /// live read ever confirmed. An AGED cache row — saved only because
+    /// its owner's read is behind — is NOT this action: its run may
+    /// still be executing behind the pending read, so it keeps the
+    /// run-page drill-in.
+    SavedRun { run_id: String, rearm_pending: bool },
+    /// Enter on a foreign owner's run: read-only — the session UI reports
+    /// which owner to open for controls; no local run page mounts.
+    ForeignRun { owner: String },
+    /// Esc on the list (or ctrl+c anywhere): close the page.
     Close,
-    /// Esc inside a drill-in: back out to the list. The session fences the
-    /// drill-in's pending request with this action.
-    Back,
-    /// `e`: open the machine in the Machine Editor.
-    Edit { name: String },
-    /// `n`: launch a run.
-    Run { name: String },
 }
 
-/// The machine library page: the machine list, the selection, the open
-/// drill-in, and the fetch/error state the session UI folds in.
+/// The machines page: every library machine, every session's active runs
+/// nested under their machine (the overview lane's rows, plus the
+/// attached session's finished runs retained from its scoped graph
+/// cache), the selection, the open drill-in, and the fetch/error state
+/// the session UI folds in.
 #[derive(Debug)]
 pub struct LibraryView {
     machines: Vec<LibraryMachine>,
-    selected: usize,
+    /// The page's runs: every session's, from the overview reply (the
+    /// attached session's included), in reply order, plus the attached
+    /// session's finished runs the session UI retains from the scoped
+    /// graph cache.
+    runs: Vec<LibraryRun>,
+    /// The attached session's own identities (durable and active): a run
+    /// row owned by one of them keeps the local run-page drill-in; every
+    /// other owner's rows stay read-only.
+    own_owner_ids: Vec<String>,
+    warnings: Vec<String>,
+    /// The overview reply's warnings (owners whose records or live graphs
+    /// stayed unreadable), shown while other owners remain listed.
+    overview_warnings: Vec<String>,
+    /// The overview fetch's OWN failure slot: a failed or malformed
+    /// overview reply reports here and a later successful refresh clears
+    /// only this slot — the page's other errors (the foreign-row report,
+    /// a drill-in failure, the machine list's failure) are not the
+    /// cadence's to wipe.
+    overview_error: Option<String>,
+    /// Whether the first list reply landed (the empty library and the
+    /// fetch in flight read differently).
+    loaded: bool,
+    selected: Option<RowKey>,
     /// The open drill-in; `None` is the list mode.
-    detail: Option<LibraryDetail>,
+    detail: Option<DetailView>,
+    /// The page's fetch/lane failures (the machine list's failure, a
+    /// drill-in failure): errors the page must keep until their own
+    /// retry or success clears them — never a selection move.
     error: Option<String>,
-    list_error: Option<String>,
-    loading: bool,
-    /// The detail document window's first row (0 = the top).
-    detail_scroll: usize,
-    /// The diagram's selected node.
-    selected_node: Option<String>,
-    /// `M`: the drill-in shows the raw mermaid source instead of the diagram.
-    show_mermaid: bool,
-    /// The open node view's scroll offset; `None` shows the diagram.
-    node_scroll: Option<usize>,
+    /// The row report's OWN slot: Enter on a foreign or saved row
+    /// reports the row it names — and that Enter takes the selection,
+    /// so a report never exists while the cursor is still anchored.
+    /// The report belongs to its row, so it retires with its row — an
+    /// arrow key (a clamped one included), a refresh that moves the
+    /// selection, a refresh that flips the selected OWNED row's backing,
+    /// and a refresh that renames the selected row's displayed owner
+    /// label each retire it — and it never shares the page's fetch
+    /// errors, which all of them must preserve.
+    row_notice: Option<String>,
     viewport_rows: usize,
-    viewport_width: usize,
+    /// Whether the cursor still follows the page's first row: true
+    /// from the mount until the user takes the selection — the first
+    /// arrow that moves it, or Enter acting on the selected row. While
+    /// anchored, every fold re-picks the first row — the page opens
+    /// (and stays) on the first LIVE machine whatever order the
+    /// replies land in — and afterwards every refresh keeps their row
+    /// instead (the identity-stable selection).
+    cursor_anchored: bool,
 }
 
-/// The detail frame's pinned rows: the blank and the hint (the error
-/// row rides the same tail when one is set), exactly like the info
-/// panel's frame.
-const DETAIL_PINNED_ROWS: usize = 2;
+/// One rendered list row: the run or machine's identity key when the
+/// row is selectable. A wrapped run's continuation lines carry their
+/// run's key too — they are rows of that run, so the selection window
+/// can hold the whole rendered block; the group separators (the
+/// live/quiet separator, the stored-specs heading, and its blank
+/// line) carry none.
+type ListRow = (Option<RowKey>, Line);
 
 impl LibraryView {
-    /// Build a loaded view with the first machine selected.
+    /// Mount the page with the rows the session UI seeded: the last
+    /// overview reply's cached runs (empty until the first fetch lands)
+    /// merged with the attached session's scoped graph rows (its
+    /// finished runs included — the retention). The machine list lands
+    /// through [`Self::apply_machines`] when the open's fetch answers.
+    /// `own_owner_ids` carries the attached session's identities, so the
+    /// page can tell its own rows from other sessions'.
     #[must_use]
-    pub fn new(machines: Vec<LibraryMachine>, viewport_rows: usize) -> Self {
-        Self {
-            machines,
-            selected: 0,
+    pub fn new(runs: Vec<LibraryRun>, own_owner_ids: Vec<String>, viewport_rows: usize) -> Self {
+        let mut view = Self {
+            machines: Vec::new(),
+            runs,
+            own_owner_ids,
+            warnings: Vec::new(),
+            overview_warnings: Vec::new(),
+            overview_error: None,
+            loaded: false,
+            selected: None,
             detail: None,
             error: None,
-            list_error: None,
-            loading: false,
-            detail_scroll: 0,
-            selected_node: None,
-            show_mermaid: false,
-            node_scroll: None,
+            row_notice: None,
             viewport_rows,
-            viewport_width: usize::MAX,
-        }
-    }
-
-    /// Mount the page while the initial machine list is being fetched.
-    #[must_use]
-    pub fn loading(viewport_rows: usize) -> Self {
-        let mut view = Self::new(Vec::new(), viewport_rows);
-        view.loading = true;
+            cursor_anchored: true,
+        };
+        view.selected = view.rows().into_iter().next();
         view
     }
 
-    /// The selected machine row, when the list has one.
+    pub fn set_viewport_rows(&mut self, rows: usize) {
+        self.viewport_rows = rows;
+    }
+
+    /// The selectable rows in display order: the machines with a
+    /// backed-live run first, then the quiet machines (each machine,
+    /// then its runs — each run row an owner/run pair); then the runs
+    /// of specs that are not library machines.
+    fn rows(&self) -> Vec<RowKey> {
+        let (live, quiet) = self.machine_partition();
+        let mut rows = Vec::new();
+        for machine in live.into_iter().chain(quiet) {
+            rows.push(RowKey::Machine(machine.name.clone()));
+            rows.extend(self.runs_of(Some(&machine.name)).map(|run| RowKey::Run {
+                owner: run.owner_id.clone(),
+                run_id: run.snapshot.run_id.clone(),
+            }));
+        }
+        rows.extend(self.runs_of(None).map(|run| RowKey::Run {
+            owner: run.owner_id.clone(),
+            run_id: run.snapshot.run_id.clone(),
+        }));
+        rows
+    }
+
+    /// The roster's live-first partition, the ONE order the arrows'
+    /// walk and the paint both consume: machines with a backed-live
+    /// run first, then the quiet ones, reply order inside each group —
+    /// so the cursor and the painted rows can never desync.
+    fn machine_partition(&self) -> (Vec<&LibraryMachine>, Vec<&LibraryMachine>) {
+        self.machines
+            .iter()
+            .partition(|machine| self.backed_live_run_count(&machine.name) > 0)
+    }
+
+    /// The machine's backed-live run count — the badge's exact rule:
+    /// a run with `!saved && is_live()`, never a saved snapshot in a
+    /// live state (a durable record, an unarmed or stale cached row).
+    /// Distinct from the free [`crate::factory_view::live_run_count`]
+    /// (the `/factory` gate's plain `is_live()` count over a graph
+    /// reply).
+    fn backed_live_run_count(&self, machine: &str) -> usize {
+        self.runs_of(Some(machine))
+            .filter(|run| !run.saved && run.snapshot.is_live())
+            .count()
+    }
+
+    /// The runs of one machine, or (`None`) the runs whose spec is no
+    /// library machine, in reply order.
+    fn runs_of<'a>(
+        &'a self,
+        machine: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a LibraryRun> + 'a {
+        self.runs.iter().filter(move |run| match machine {
+            Some(name) => run.snapshot.spec_id == name,
+            None => !self
+                .machines
+                .iter()
+                .any(|machine| machine.name == run.snapshot.spec_id),
+        })
+    }
+
+    /// Whether an owner identity is the attached session's own — the
+    /// owner check behind the run row's drill-in: an owned row opens the
+    /// local run page, a foreign row stays read-only.
+    fn owns(&self, owner: &str) -> bool {
+        self.own_owner_ids.iter().any(|id| id == owner)
+    }
+
+    /// The selected machine, when a machine row is selected.
     #[must_use]
-    /// The machine an open drill-in shows, when the page is drilled in.
-    /// A rebind re-issues this machine's fetch with the new wire id.
-    pub fn open_machine_name(&self) -> Option<String> {
-        self.detail.as_ref().map(|detail| detail.name.clone())
-    }
-
     pub fn selected_machine(&self) -> Option<&LibraryMachine> {
-        self.machines.get(self.selected)
+        match &self.selected {
+            Some(RowKey::Machine(name)) => {
+                self.machines.iter().find(|machine| &machine.name == name)
+            }
+            Some(RowKey::Run { .. }) | None => None,
+        }
     }
 
-    /// Record a drill-in error without changing the list fetch outcome.
+    /// Record one fetch/lane failure from the session UI (the machine
+    /// list's failure, a drill-in failure — daemon-provided text painted
+    /// on the view's error row, so it scrubs). Only its own success or
+    /// retry clears it, never a selection move.
     pub fn set_error(&mut self, error: Option<String>) {
         self.error = error.map(|text| crate::menu_panel::scrub_controls(&text));
     }
 
-    /// Record a list fetch outcome without clearing a failed drill-in.
-    pub fn set_list_error(&mut self, error: Option<String>) {
-        if error.is_some() {
-            self.loading = false;
-        }
-        self.list_error = error.map(|text| crate::menu_panel::scrub_controls(&text));
+    /// Record the ROW REPORT (Enter on a foreign or saved row): the
+    /// notice belongs to the row it names, so it retires with its row —
+    /// an arrow key (a clamped one included), a refresh that moves the
+    /// selection, a refresh that flips the selected OWNED row's backing,
+    /// and a refresh that renames the selected row's displayed owner
+    /// label each retire it. It never shares the page's fetch errors —
+    /// those the report's retirements must preserve.
+    /// Whether `session_id` opened the page (its own rows are that
+    /// session's).
+    #[must_use]
+    pub fn opened_by(&self, session_id: &str) -> bool {
+        self.own_owner_ids
+            .first()
+            .is_some_and(|id| id == session_id)
     }
 
-    fn visible_error(&self) -> Option<&str> {
-        self.error.as_deref().or(self.list_error.as_deref())
+    pub fn set_row_notice(&mut self, notice: Option<String>) {
+        self.row_notice = notice.map(|text| crate::menu_panel::scrub_controls(&text));
     }
 
-    /// Apply one refreshed list batch: the machines replace the rows and
-    /// the selection stays on the same machine name (a machine that
-    /// left the batch returns the selection to the list's head).
-    pub fn apply_machines(&mut self, machines: Vec<LibraryMachine>) {
-        self.loading = false;
-        let selected_name = self
-            .machines
-            .get(self.selected)
-            .map(|machine| machine.name.clone());
+    /// Record the overview fetch's own failure (the cadence's slot, cleared
+    /// only by a later successful overview refresh — the page's other
+    /// errors are not the cadence's to wipe).
+    pub fn set_overview_error(&mut self, error: Option<String>) {
+        self.overview_error = error.map(|text| crate::menu_panel::scrub_controls(&text));
+    }
+
+    /// Apply one list reply: the machines and warnings replace the old
+    /// ones, and the selection follows the anchor — the first row while
+    /// the cursor is still anchored, the same row identity afterwards
+    /// (a row that left falls back to the first row).
+    pub fn apply_machines(&mut self, machines: Vec<LibraryMachine>, warnings: Vec<String>) {
         self.machines = machines;
-        self.selected = selected_name
-            .as_deref()
-            .and_then(|name| {
-                self.machines
-                    .iter()
-                    .position(|machine| machine.name == name)
-            })
-            .unwrap_or(0)
-            .min(self.machines.len().saturating_sub(1));
-        let selected_after = self
-            .machines
-            .get(self.selected)
-            .map(|machine| machine.name.clone());
-        if selected_after != selected_name {
-            // The selected machine left the library: its open drill-in
-            // belongs to a machine the fresh list no longer has. Closing
-            // it here keeps the page from painting a detail that is not
-            // reachable from the visible list.
-            self.detail = None;
-            self.detail_scroll = 0;
-            self.node_scroll = None;
+        self.warnings = warnings;
+        self.loaded = true;
+        self.keep_selection();
+    }
+
+    /// Apply one refreshed overview batch: the rows replace the old ones
+    /// and the reply's warnings replace the old ones (the selection
+    /// follows the anchor — the first row while the cursor is still
+    /// anchored, its own row afterwards). A successful batch clears the
+    /// overview's OWN error slot only — never the page's other errors.
+    /// A same-row refresh that flips the selected OWNED row's backing
+    /// retires its row report with it: the saved-row report claims no
+    /// live read backs the row, and a refresh that restores (or
+    /// withdraws) the backing makes that claim false. The report's two
+    /// saved wordings — no live read at all, against a kernel-listed
+    /// run awaiting its re-arm — share the saved marker, so the re-arm
+    /// marker belongs to the fingerprint a flip retires on. A same-row
+    /// refresh that renames the row's displayed owner label retires
+    /// the report too: the guidance names the label, and a rename
+    /// leaves the report naming a label the row no longer carries.
+    pub fn apply_overview(&mut self, runs: Vec<LibraryRun>, warnings: Vec<String>) {
+        let backing_before = self.selected_owned_run_backing();
+        let label_before = self.selected_row_owner_label();
+        self.runs = runs;
+        self.overview_warnings = warnings;
+        self.overview_error = None;
+        self.keep_selection();
+        if backing_before.is_some_and(|before| self.selected_owned_run_backing() != Some(before)) {
+            self.row_notice = None;
+        }
+        if label_before.is_some_and(|before| {
+            self.selected_row_owner_label().as_deref() != Some(before.as_str())
+        }) {
+            self.row_notice = None;
         }
     }
 
-    /// Fold one drill-in reply: the machine's detail mounts and the
-    /// window resets to the document's top; a reply that cannot parse
-    /// reports the lane error on the view's error row instead.
+    /// The selected OWNED run row's backing fingerprint — its saved
+    /// marker, its live-backing flag, and its re-arm marker, the three
+    /// flags a same-row refresh may flip (a durable-only row and a
+    /// kernel-listed unarmed row share the first two; only the re-arm
+    /// marker tells the report's two saved wordings apart). `None`
+    /// when no run row is selected, the selected row is another
+    /// owner's (its report is owner guidance, which a backing flip
+    /// does not falsify), or the row left the batch.
+    fn selected_owned_run_backing(&self) -> Option<(bool, bool, bool)> {
+        let RowKey::Run { owner, run_id } = self.selected.as_ref()? else {
+            return None;
+        };
+        if !self.owns(owner) {
+            return None;
+        }
+        self.runs
+            .iter()
+            .find(|run| &run.owner_id == owner && &run.snapshot.run_id == run_id)
+            .map(|run| (run.saved, run.live_backing, run.rearm_pending))
+    }
+
+    /// The selected run row's DISPLAYED owner label (the name, else the
+    /// identity) — what a row report names when it names the row's
+    /// owner. `None` when no run row is selected or the row left the
+    /// batch.
+    fn selected_row_owner_label(&self) -> Option<String> {
+        let RowKey::Run { owner, run_id } = self.selected.as_ref()? else {
+            return None;
+        };
+        self.runs
+            .iter()
+            .find(|run| &run.owner_id == owner && &run.snapshot.run_id == run_id)
+            .map(LibraryRun::owner_label)
+    }
+
+    fn keep_selection(&mut self) {
+        let rows = self.rows();
+        if self.cursor_anchored {
+            // The cursor still follows the page's first row, so the
+            // opening promise holds for EVERY reply order: the machines
+            // may fold before the live runs (the cursor rides the
+            // reply-first quiet machine until its live runs arrive) or
+            // after them, and either way the page opens — and stays —
+            // on the first LIVE machine until the user takes the
+            // selection (the first arrow that moves the cursor, or
+            // Enter acting on the selected row).
+            self.selected = rows.into_iter().next();
+            return;
+        }
+        if self.selected.as_ref().is_none_or(|key| !rows.contains(key)) {
+            // The selected row left, so the fallback picks another:
+            // the row report belongs to the row it names, so it retires
+            // with the identity change — a same-row refresh keeps it,
+            // and the page's fetch errors are never this fallback's to
+            // touch.
+            self.selected = rows.into_iter().next();
+            self.row_notice = None;
+        }
+    }
+
+    /// Fold one drill-in reply: the machine's detail mounts and the window
+    /// resets to the document's top; a reply that cannot parse reports the
+    /// lane error on the view's error row instead.
     pub fn apply_detail(&mut self, name: &str, data: &Value) {
         match LibraryDetail::parse(data) {
             Some(detail) => {
-                let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-                let same = self.open_machine_name().as_deref() == Some(detail.name.as_str());
-                if !same {
-                    self.detail_scroll = 0;
-                    self.show_mermaid = false;
-                    self.node_scroll = None;
-                    self.selected_node = detail
-                        .diagram(&theme, 200, None)
-                        .and_then(|diagram| diagram.node_spans.first().map(|span| span.0.clone()));
-                }
-                self.detail = Some(detail);
+                self.detail = Some(DetailView::new(detail));
                 self.error = None;
             }
             None => {
@@ -369,931 +611,573 @@ impl LibraryView {
         }
     }
 
-    /// One key press. The list: the arrows walk the selection, Enter drills
-    /// in, `e` edits, `n` runs, Esc/← close. The drill-in: ↑/↓ select a node,
-    /// PgUp/PgDn scroll, Enter opens the node's files, `M` toggles the
-    /// mermaid source, `e`/`n` as on the list, Esc/← back to the list.
+    /// One key press on the activity pages' picker keyset: the arrows walk
+    /// the rows (or scroll the open drill-in), Enter drills into a machine
+    /// or opens a run, and Esc backs out of the drill-in before it closes
+    /// the page.
     #[must_use]
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> LibraryViewAction {
-        let cancel = key == "ctrl+c" || kb.matches(key, "tui.select.cancel");
-        let back = cancel || key == "left" || kb.matches(key, "app.modal.back");
-        let up = kb.matches(key, "tui.select.up");
-        let down = kb.matches(key, "tui.select.down");
-        let page_up = key == "pageup" || kb.matches(key, "tui.select.pageUp");
-        let page_down = key == "pagedown" || kb.matches(key, "tui.select.pageDown");
-        let Some(detail) = self.detail.as_ref() else {
-            if back {
-                return LibraryViewAction::Close;
-            }
-            if up || down {
-                self.move_selection(if up { -1 } else { 1 });
-                return LibraryViewAction::None;
-            }
-            let Some(name) = self.selected_machine().map(|m| m.name.clone()) else {
-                return LibraryViewAction::None;
-            };
-            return match key {
-                "e" => LibraryViewAction::Edit { name },
-                "n" => LibraryViewAction::Run { name },
-                _ if kb.matches(key, "tui.select.confirm") => LibraryViewAction::DrillIn { name },
-                _ => LibraryViewAction::None,
-            };
-        };
-        let name = detail.name.clone();
-        if let Some(scroll) = self.node_scroll.as_mut() {
-            if back || key == "q" {
-                self.node_scroll = None;
-            } else if up {
-                *scroll = scroll.saturating_sub(1);
-            } else if down {
-                *scroll += 1;
-            } else if page_up {
-                *scroll = scroll.saturating_sub(10);
-            } else if page_down {
-                *scroll += 10;
+        if let Some(detail) = self.detail.as_mut() {
+            if detail.handle_key(key, kb, self.viewport_rows, self.error.is_some())
+                == DetailKey::Leave
+            {
+                self.detail = None;
             }
             return LibraryViewAction::None;
         }
-        if back {
-            self.detail = None;
-            self.detail_scroll = 0;
-            self.error = None;
-            return LibraryViewAction::Back;
+        if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
+            return LibraryViewAction::Close;
         }
-        match key {
-            "e" => return LibraryViewAction::Edit { name },
-            "n" => return LibraryViewAction::Run { name },
-            "M" | "shift+m" => {
-                self.show_mermaid = !self.show_mermaid;
-                self.detail_scroll = 0;
-                return LibraryViewAction::None;
-            }
-            _ => {}
+        if kb.matches(key, "tui.select.up") || kb.matches(key, "tui.select.down") {
+            let delta: isize = if kb.matches(key, "tui.select.up") {
+                -1
+            } else {
+                1
+            };
+            self.move_selection(delta);
+            return LibraryViewAction::None;
         }
-        if up || down {
-            let delta = if up { -1 } else { 1 };
-            if self.show_mermaid || !self.step_node(delta) {
-                self.scroll_detail(delta);
+        if kb.matches(key, "tui.select.confirm") {
+            // Enter acts on the selected row, so the mount's anchoring
+            // ends with the act — the same release an arrow's move
+            // grants. The overview cadence keeps folding behind an
+            // open drill-in or run page, and an anchored fold would
+            // re-pick the first row behind the user's back: Esc would
+            // return to a row they never chose, and an anchored
+            // identity change would retire the row report Enter just
+            // raised. Enter with no selection acts on nothing and
+            // keeps the anchor.
+            if self.selected.is_some() {
+                self.cursor_anchored = false;
             }
-        } else if page_up || page_down {
-            let page = self.detail_visible_rows(usize::MAX).max(1) as isize;
-            self.scroll_detail(if page_up { -page } else { page });
-        } else if kb.matches(key, "tui.select.confirm")
-            && !self.show_mermaid
-            && self.selected_node.is_some()
-        {
-            self.node_scroll = Some(0);
+            match &self.selected {
+                Some(RowKey::Machine(name)) => {
+                    return LibraryViewAction::DrillIn { name: name.clone() };
+                }
+                Some(RowKey::Run { owner, run_id }) => {
+                    // The owner check: only this session's own rows keep
+                    // the local run-page drill-in. A foreign owner's row
+                    // reports itself instead — no local run page mounts
+                    // and no control request leaves this session.
+                    let owned = self.owns(owner);
+                    let run = self
+                        .runs
+                        .iter()
+                        .find(|run| &run.owner_id == owner && &run.snapshot.run_id == run_id);
+                    return if !owned {
+                        LibraryViewAction::ForeignRun {
+                            // The report names the row's owner: the
+                            // row's label scrubbed (the identity's
+                            // printable copy when the owner has no
+                            // name), and the report's own slot scrubs
+                            // again — a raw id never rides the notice.
+                            owner: run.map_or_else(|| owner.clone(), LibraryRun::owner_label),
+                        }
+                    } else if run.is_some_and(|run| !run.live_backing) {
+                        // An owned row no live read backs (a durable
+                        // record alone, or a run still awaiting its
+                        // re-arm) has no confirmed loop driving it. Report
+                        // the read-only state, exactly as a foreign row
+                        // reports its owner — an AGED row (its owner's
+                        // read merely behind) keeps the drill-in below.
+                        LibraryViewAction::SavedRun {
+                            run_id: run_id.clone(),
+                            rearm_pending: run.is_some_and(|run| run.rearm_pending),
+                        }
+                    } else {
+                        LibraryViewAction::OpenRun {
+                            run_id: run_id.clone(),
+                        }
+                    };
+                }
+                None => {}
+            }
         }
         LibraryViewAction::None
     }
 
-    /// One arrow step on the list: the selection walks the machines.
     fn move_selection(&mut self, delta: isize) {
-        if self.machines.is_empty() {
+        let rows = self.rows();
+        if rows.is_empty() {
             return;
         }
-        self.selected =
-            (self.selected as isize + delta).clamp(0, self.machines.len() as isize - 1) as usize;
-    }
-
-    /// One arrow step on the diagram: the selection walks the nodes in the
-    /// diagram's order and the window follows it. False when the diagram has
-    /// no nodes to select.
-    fn step_node(&mut self, delta: isize) -> bool {
-        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-        let Some(detail) = self.detail.as_ref() else {
-            return false;
-        };
-        let (document, spans) = Self::detail_document(
-            &theme,
-            self.viewport_width,
-            detail,
-            self.selected_node.as_deref(),
-            false,
-        );
-        if spans.is_empty() {
-            return false;
+        let at = self
+            .selected
+            .as_ref()
+            .and_then(|key| rows.iter().position(|row| row == key))
+            .unwrap_or(0);
+        let next = (at as isize + delta).clamp(0, rows.len() as isize - 1) as usize;
+        let before = self.selected.clone();
+        self.selected = rows.into_iter().nth(next);
+        // The clamp can hold the cursor in place (Up on the top row):
+        // nothing moved, so the anchor holds — the opening promise
+        // still binds the next fold.
+        if self.selected != before {
+            // The user has moved the cursor: the mount's anchoring ends
+            // here, so every later refresh keeps their row (the
+            // identity-stable selection) instead of re-picking the first.
+            self.cursor_anchored = false;
         }
-        let current = self
-            .selected_node
-            .as_deref()
-            .and_then(|id| spans.iter().position(|(span, _, _)| span == id));
-        let next = match current {
-            Some(index) => (index as isize + delta).clamp(0, spans.len() as isize - 1) as usize,
-            None => 0,
-        };
-        let (id, top, bottom) = spans[next].clone();
-        self.selected_node = Some(id);
-        let visible = self.detail_visible_rows(document.len());
-        self.detail_scroll =
-            scroll_to_span(self.detail_scroll, top, bottom, visible, document.len());
-        true
+        // Every arrow key retires the row report (a foreign row's owner
+        // notice, an owned saved row's state): the report belongs to the
+        // row it names, never a sticky notice the cursor leaves behind —
+        // a clamped arrow included, the unclamped move's own rule. The
+        // page's fetch errors and the overview's own slot are not the
+        // move's to touch — a failed machine-list fetch must survive the
+        // move that makes the list walkable again.
+        self.row_notice = None;
     }
 
-    /// Scroll the open drill-in's document window.
-    fn scroll_detail(&mut self, delta: isize) {
-        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-        let total = self.detail.as_ref().map_or(0, |detail| {
-            Self::detail_document(
-                &theme,
-                self.viewport_width,
-                detail,
-                self.selected_node.as_deref(),
-                self.show_mermaid,
-            )
-            .0
-            .len()
-        });
-        let visible = self.detail_visible_rows(total);
-        let max = total.saturating_sub(visible);
-        self.detail_scroll = (self.detail_scroll as isize)
-            .saturating_add(delta)
-            .clamp(0, max as isize) as usize;
-    }
-
-    /// The drill-in document's window height: the viewport minus the
-    /// frame's pinned rows (the blank and the hint, plus the error row
-    /// when one is set), clamped to the document itself — the same
-    /// geometry the render draws, so the scroll math and the paint never
-    /// disagree.
-    fn detail_visible_rows(&self, total: usize) -> usize {
-        let pinned = DETAIL_PINNED_ROWS + usize::from(self.visible_error().is_some());
-        self.viewport_rows
-            .saturating_sub(pinned)
-            .max(1)
-            .min(total.max(1))
-    }
-
-    /// Render the page: the machine list, or the open drill-in (the diagram,
-    /// the mermaid source, or one node's files) — the error row and the key
-    /// hint pinned at the frame's end either way.
+    /// Render the page: the list, or the open drill-in's document, with
+    /// the error row and the key hint pinned at the frame's end.
     #[must_use]
-    pub fn render(
-        &mut self,
-        theme: &Theme,
-        width: usize,
-        kb: &KeybindingsManager,
-        viewport_rows: usize,
-    ) -> Vec<Line> {
-        self.viewport_rows = viewport_rows;
-        self.viewport_width = width;
-        let Some(detail) = &self.detail else {
-            return self.render_list(theme, width, kb);
-        };
-        if let (Some(scroll), Some(node)) = (self.node_scroll, self.selected_node.as_deref()) {
-            let body = render_node_detail_lines(theme, width, node, &detail.node_detail(node));
-            let visible = self.detail_visible_rows(body.len());
-            let scroll = scroll.min(body.len().saturating_sub(visible));
-            self.node_scroll = Some(scroll);
-            let hint = format!(
-                "{} scroll · {} back",
-                updown(kb),
-                key_text(kb, "tui.select.cancel", "Esc")
-            );
-            return self.render_window(theme, width, body, scroll, &hint);
+    pub fn render(&self, theme: &Theme, width: usize, kb: &KeybindingsManager) -> Vec<Line> {
+        match &self.detail {
+            Some(detail) => {
+                detail.render(theme, width, kb, self.viewport_rows, self.error.as_deref())
+            }
+            None => self.render_list(theme, width, kb),
         }
-        let (document, _) = Self::detail_document(
-            theme,
-            width,
-            detail,
-            self.selected_node.as_deref(),
-            self.show_mermaid,
-        );
-        let total = document.len();
-        let visible = self.detail_visible_rows(total);
-        self.detail_scroll = self.detail_scroll.min(total.saturating_sub(visible));
-        let back = key_text(kb, "tui.select.cancel", "Esc");
-        let hint = if self.show_mermaid {
-            format!(
-                "{} scroll · M diagram · e edit · n run · {back} back",
-                updown(kb)
-            )
+    }
+
+    /// One run row: its name, owner, state, active state ids, and
+    /// progress, nested under its machine — a live row's age, a saved
+    /// snapshot's marker (a durable record never fabricates an elapsed
+    /// time). The name and owner label truncate to the space the frame
+    /// leaves after the state and the qualifier, so the marker — the
+    /// only visible difference between a stale snapshot and a live one
+    /// — never clips off behind long labels. The active ids and
+    /// progress counters ride the identity line when the whole segment
+    /// fits; a frame too narrow for identity and progress both wraps
+    /// the progress under the identity, whole units per continuation
+    /// line, so the counters never clip behind the state ids — a
+    /// foreign row has no drill-in, so the list is the only place its
+    /// progress paints, and labels crowding the frame never clip it
+    /// off entirely.
+    fn run_rows(theme: &Theme, run: &LibraryRun, selected: bool, width: usize) -> Vec<Line> {
+        let mut row: Line = vec![Span::raw(if selected { "    ▸ " } else { "      " })];
+        row.push(theme.fg_span(ThemeColor::Dim, "↳ "));
+        let state = run
+            .snapshot
+            .state
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        let qualifier = if run.saved {
+            " · saved".to_string()
         } else {
-            format!(
-                "{} node · PgUp/PgDn scroll · {} files · M mermaid · e edit · n run · {back} back",
-                updown(kb),
-                key_text(kb, "tui.select.confirm", "Enter")
-            )
+            format!(" · {}", format_duration(run.snapshot.elapsed_ms))
         };
-        self.render_window(theme, width, document, self.detail_scroll, &hint)
-    }
-
-    /// The detail document: the machine header (`machine:` + `params:`),
-    /// then the interactive block diagram with the selected node
-    /// highlighted, or the raw mermaid source. Returns the node spans
-    /// (`(state, top, bottom)` document rows) the selection walks.
-    #[allow(clippy::type_complexity)]
-    fn detail_document(
-        theme: &Theme,
-        width: usize,
-        detail: &LibraryDetail,
-        selected: Option<&str>,
-        mermaid: bool,
-    ) -> (Vec<Line>, Vec<(String, usize, usize)>) {
-        let mut document = machine_header_lines(
-            theme,
-            width,
-            &detail.name,
-            &detail.description,
-            &detail.params,
-        );
-        document.push(vec![Span::raw("")]);
-        let muted = |text: &str| {
-            vec![
-                Span::raw("  "),
-                theme.fg_span(ThemeColor::Muted, text.to_string()),
-            ]
+        // The row's fixed tail — the state and the saved/live qualifier
+        // — always paints inside the frame: the two variable-width
+        // labels before it truncate to what the frame leaves after the
+        // tail (8 columns of cursor and glyph, the tail's separator,
+        // the state, and the qualifier, then the labels' own " · "),
+        // splitting that space fairly — each label keeps at least half
+        // of it, and a short label's half goes to the other.
+        let budget = width.saturating_sub(8 + 3 + str_width(&state) + str_width(&qualifier));
+        let labels = budget.saturating_sub(3);
+        let half = labels / 2;
+        let name = run.snapshot.display_name();
+        let owner = run.owner_label();
+        let name_cap = if str_width(&owner) > half {
+            half
+        } else {
+            labels.saturating_sub(str_width(&owner))
         };
-        if mermaid {
-            let mut title: Line = vec![Span::raw("  ")];
-            title.push(theme.fg_span(ThemeColor::ToolTitle, "mermaid"));
-            document.push(title);
-            if detail.mermaid.is_empty() {
-                document.push(muted("No mermaid source for this machine."));
-            }
-            for line in &detail.mermaid {
-                let row = vec![
-                    Span::raw("  "),
-                    theme.fg_span(ThemeColor::MdCodeBlock, line.clone()),
-                ];
-                document.extend(crate::width::wrap_line(&row, width));
-            }
-            return (document, Vec::new());
+        let owner_cap = if str_width(&name) > half {
+            half
+        } else {
+            labels.saturating_sub(str_width(&name))
+        };
+        let name = truncate_to_width(&name, name_cap, "…");
+        let owner = truncate_to_width(&owner, owner_cap, "…");
+        // The identity's painted width — the prefix, both labels with
+        // their separators, the state, and the qualifier — computed
+        // before the spans take the strings: whatever the frame leaves
+        // beyond it is the progress segment's room.
+        let used = 8
+            + str_width(&name)
+            + 3
+            + str_width(&owner)
+            + 3
+            + str_width(&state)
+            + str_width(&qualifier);
+        row.push(theme.fg_span(
+            if selected {
+                ThemeColor::Text
+            } else {
+                ThemeColor::Muted
+            },
+            name,
+        ));
+        row.push(theme.fg_span(ThemeColor::Muted, format!(" · {owner}")));
+        row.push(theme.fg_span(
+            run_state_color(run.snapshot.state.as_deref()),
+            format!(" · {state}"),
+        ));
+        // The saved/live qualifier rides directly after the state,
+        // BEFORE the variable-width fields (active ids, counters): the
+        // list truncates every row at the frame width, so a TRAILING
+        // qualifier clips off exactly the rows that carry progress —
+        // and the marker is the only visible difference between a
+        // stale snapshot and a live one.
+        row.push(theme.fg_span(
+            if run.saved {
+                ThemeColor::Muted
+            } else {
+                ThemeColor::Dim
+            },
+            qualifier,
+        ));
+        // The active state ids and the progress counters, live or
+        // persisted: no completion percentage — machines can loop, and
+        // child counts are not a fixed number of remaining states. The
+        // ids and the three counters are the segment's units: they ride
+        // the identity line when the whole segment fits, and a frame too
+        // narrow for it wraps the units under the identity across as
+        // many continuation lines as they need — packing whole units per
+        // line — so the counters never clip behind the ids. A foreign
+        // row has no drill-in, so the list is the only place its
+        // progress paints; labels crowding the frame never cut it off.
+        let active = run.snapshot.active_state_ids();
+        let mut units: Vec<String> = Vec::new();
+        if !active.is_empty() {
+            units.push(active.join("+"));
         }
-        let Some(diagram) = detail.diagram(theme, width, selected) else {
-            document.push(muted("This machine has no states to draw."));
-            return (document, Vec::new());
-        };
-        let offset = document.len();
-        let spans = diagram
-            .node_spans
-            .into_iter()
-            .map(|(id, top, bottom)| (id, top + offset, bottom + offset))
-            .collect();
-        document.extend(diagram.lines);
-        (document, spans)
-    }
-
-    /// The drill-in frame: the document's scroll window, the error row, and
-    /// the hint pinned at the frame's end — the info panel's own geometry.
-    fn render_window(
-        &self,
-        theme: &Theme,
-        width: usize,
-        document: Vec<Line>,
-        scroll: usize,
-        hint: &str,
-    ) -> Vec<Line> {
-        let visible = self.detail_visible_rows(document.len());
-        let mut rows: Vec<Line> = document.into_iter().skip(scroll).take(visible).collect();
-        if let Some(error) = self.visible_error() {
-            rows.push(vec![
-                Span::raw("  "),
-                theme.fg_span(ThemeColor::Error, format!("Error: {error}")),
+        if let Some(usage) = &run.snapshot.usage {
+            if usage.spawns > 0
+                || usage.settled > 0
+                || usage.running > 0
+                || usage.transitions_fired > 0
+            {
+                units.push(format!("{} spawns", usage.spawns));
+                units.push(format!("{} running", usage.running));
+                units.push(format!("{} transitions", usage.transitions_fired));
+            }
+        }
+        if units.is_empty() {
+            return vec![row];
+        }
+        let joined = units.join(" · ");
+        if 3 + str_width(&joined) <= width.saturating_sub(used) {
+            row.push(theme.fg_span(ThemeColor::Dim, format!(" · {joined}")));
+            return vec![row];
+        }
+        let room = width.saturating_sub(8);
+        let mut lines = vec![row];
+        let mut current = String::new();
+        for unit in units {
+            if !current.is_empty()
+                && str_width(&current) + str_width(" · ") + str_width(&unit) > room
+            {
+                lines.push(vec![
+                    Span::raw(" ".repeat(8)),
+                    theme.fg_span(ThemeColor::Dim, current),
+                ]);
+                current = unit;
+            } else {
+                let _ = write!(
+                    current,
+                    "{}{unit}",
+                    if current.is_empty() { "" } else { " · " }
+                );
+            }
+        }
+        if !current.is_empty() {
+            lines.push(vec![
+                Span::raw(" ".repeat(8)),
+                theme.fg_span(ThemeColor::Dim, current),
             ]);
         }
-        rows.push(vec![Span::raw("")]);
-        rows.push(vec![
-            Span::raw("  "),
-            theme.fg_span(ThemeColor::Dim, hint.to_string()),
-        ]);
-        // Shed footer rows before the frame can crop the document from the front.
-        rows.truncate(self.viewport_rows.max(1));
-        rows.into_iter()
-            .map(|row| truncate_line(&row, width, ""))
-            .collect()
+        lines
     }
 
-    /// The list mode: the header, the machine rows (the selected one
-    /// marked), the empty state, the error row, and the hint — with the
-    /// machine window following the selection over a long library, the
-    /// factory page's own budget trim.
+    fn machine_row(&self, theme: &Theme, machine: &LibraryMachine, selected: bool) -> Line {
+        let mut row: Line = vec![Span::raw(if selected { "  ▸ " } else { "    " })];
+        // The status glyph rides between the cursor and the name: the
+        // badge's exact rule decides its color, so a machine with a
+        // backed-live run reads live while a quiet one stays dim. The
+        // glyph is static — the page's own cadence repaints it, never
+        // a new timer.
+        let live = self.backed_live_run_count(&machine.name);
+        row.push(theme.fg_span(
+            if live > 0 {
+                ThemeColor::Success
+            } else {
+                ThemeColor::Dim
+            },
+            if live > 0 { "◈ " } else { "• " },
+        ));
+        row.push(theme.fg_span(
+            if selected {
+                ThemeColor::Text
+            } else {
+                ThemeColor::Muted
+            },
+            machine.name.clone(),
+        ));
+        let kind = if machine.kind == "directory" {
+            " dir"
+        } else {
+            ""
+        };
+        row.push(theme.fg_span(ThemeColor::Dim, format!(" [{}{kind}]", machine.source)));
+        // The badge counts BACKED-LIVE rows only: a saved snapshot in a
+        // live state (a durable record, an unarmed or stale cached row)
+        // stays visible below but never inflates the live count.
+        if live > 0 {
+            row.push(theme.fg_span(ThemeColor::Success, format!(" ● {live} live")));
+        }
+        row.push(theme.fg_span(ThemeColor::Muted, format!(" — {}", machine.description)));
+        row
+    }
+
+    /// One machine's painted block: its row, then its runs nested
+    /// under it — the same rows [`Self::rows()`] yields for the
+    /// machine, in the same order.
+    fn push_machine_block(
+        &self,
+        body: &mut Vec<ListRow>,
+        theme: &Theme,
+        machine: &LibraryMachine,
+        width: usize,
+    ) {
+        let key = RowKey::Machine(machine.name.clone());
+        let selected = self.selected.as_ref() == Some(&key);
+        let row = self.machine_row(theme, machine, selected);
+        body.push((Some(key), row));
+        self.push_run_rows(body, theme, Some(&machine.name), width);
+    }
+
+    /// One group's run rows — a machine's nested runs, or (`None`) the
+    /// runs of specs no library machine carries — each row carrying
+    /// its key through its wrapped continuation lines.
+    fn push_run_rows(
+        &self,
+        body: &mut Vec<ListRow>,
+        theme: &Theme,
+        machine: Option<&str>,
+        width: usize,
+    ) {
+        for run in self.runs_of(machine) {
+            let key = RowKey::Run {
+                owner: run.owner_id.clone(),
+                run_id: run.snapshot.run_id.clone(),
+            };
+            let selected = self.selected.as_ref() == Some(&key);
+            let mut lines = Self::run_rows(theme, run, selected, width).into_iter();
+            body.push((
+                Some(key.clone()),
+                lines.next().expect("the run's identity line"),
+            ));
+            for line in lines {
+                body.push((Some(key.clone()), line));
+            }
+        }
+    }
+
+    /// The list body: machines with their runs nested under them — the
+    /// live-first partition, one blank non-selectable separator row
+    /// between the live and the quiet groups while both paint — then
+    /// the runs of stored specs under their own heading. One order rules
+    /// both the arrows' walk and the paint (the same partition as
+    /// [`Self::rows()`], the reply's own order inside each group), so
+    /// the cursor and the painted rows can never desync.
+    fn list_rows(&self, theme: &Theme, width: usize) -> Vec<ListRow> {
+        let mut body: Vec<ListRow> = Vec::new();
+        let (live, quiet) = self.machine_partition();
+        for machine in &live {
+            self.push_machine_block(&mut body, theme, machine, width);
+        }
+        // The separator sits between the two groups, never around one.
+        if !live.is_empty() && !quiet.is_empty() {
+            body.push((None, vec![Span::raw("")]));
+        }
+        for machine in &quiet {
+            self.push_machine_block(&mut body, theme, machine, width);
+        }
+        if self.runs_of(None).next().is_some() {
+            body.push((None, vec![Span::raw("")]));
+            body.push((
+                None,
+                vec![
+                    Span::raw("  "),
+                    theme.fg_span(ThemeColor::Dim, "runs of stored specs"),
+                ],
+            ));
+            self.push_run_rows(&mut body, theme, /*machine*/ None, width);
+        }
+        body
+    }
+
+    /// The list mode: the header, the rows (the selected one marked), the
+    /// empty or loading state, the warnings, the error row, and the hint —
+    /// the window following the selection over a long list.
     fn render_list(&self, theme: &Theme, width: usize, kb: &KeybindingsManager) -> Vec<Line> {
+        // The title's live count matches the badge's rule: BACKED-LIVE
+        // rows only (`is_live` alone would count every saved snapshot in
+        // a live state — rows whose owner's kernel is not confirming
+        // them now).
+        let live = self
+            .runs
+            .iter()
+            .filter(|run| !run.saved && run.snapshot.is_live())
+            .count();
+        let mut title = if self.loaded {
+            format!("machines · {}", self.machines.len())
+        } else {
+            "machines".to_string()
+        };
+        if live > 0 {
+            let _ = write!(
+                title,
+                " · {live} live run{}",
+                if live == 1 { "" } else { "s" }
+            );
+        }
         let mut header = vec![vec![
             Span::raw("  "),
-            theme.fg_span(ThemeColor::ToolTitle, "machine library"),
+            theme.fg_span(ThemeColor::ToolTitle, title),
         ]];
-        let mut body: Vec<Line> = Vec::new();
-        if self.loading {
-            body.push(vec![
-                theme.fg_span(ThemeColor::Muted, "  Loading machines...")
+        header.push(vec![Span::raw("")]);
+        let body = self.list_rows(theme, width);
+        let mut tail: Vec<Line> = Vec::new();
+        if self.machines.is_empty() {
+            let note = if self.loaded {
+                "No machines in the library (add one with prime-agent factory import, or a machine directory under ~/.prime/agent/machines)."
+            } else {
+                "Loading the machine library…"
+            };
+            tail.push(vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Muted, note),
             ]);
-        } else if self.machines.is_empty() && self.visible_error().is_none() {
-            body.push(vec![
+        }
+        if let Some(first) = self.warnings.first() {
+            tail.push(vec![Span::raw("")]);
+            let count = self.warnings.len();
+            tail.push(vec![
                 Span::raw("  "),
                 theme.fg_span(
-                    ThemeColor::Muted,
-                    "No machines in the library (manage them with radiata factory import).",
+                    ThemeColor::Warning,
+                    format!(
+                        "{count} machine{} failed to load: {first}",
+                        if count == 1 { "" } else { "s" }
+                    ),
                 ),
             ]);
         }
-        for (index, machine) in self.machines.iter().enumerate() {
-            let selected = index == self.selected;
-            let mut row: Line = vec![Span::raw(if selected { "  ▸ " } else { "    " })];
-            row.push(theme.fg_span(
-                if selected {
-                    ThemeColor::Text
-                } else {
-                    ThemeColor::Muted
-                },
-                machine.name.clone(),
-            ));
-            row.push(theme.fg_span(ThemeColor::Dim, format!(" [{}]", machine.source)));
-            if !machine.description.is_empty() {
-                row.push(theme.fg_span(ThemeColor::Muted, format!(" — {}", machine.description)));
-            }
-            body.push(truncate_line(&row, width, ""));
+        // The overview's partial-failure contract: an unreadable owner or
+        // record warns while every other owner stays listed. The count is
+        // of warnings, not sessions (one session can warn twice), so the
+        // line says exactly that.
+        if let Some(first) = self.overview_warnings.first() {
+            tail.push(vec![Span::raw("")]);
+            let count = self.overview_warnings.len();
+            tail.push(vec![
+                Span::raw("  "),
+                theme.fg_span(
+                    ThemeColor::Warning,
+                    format!(
+                        "{count} overview warning{}: {first}",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                ),
+            ]);
         }
-        let mut tail: Vec<Line> = Vec::new();
-        if let Some(error) = self.visible_error() {
+        if let Some(error) = &self.overview_error {
             tail.push(vec![Span::raw("")]);
             tail.push(vec![
                 Span::raw("  "),
                 theme.fg_span(ThemeColor::Error, format!("Error: {error}")),
             ]);
         }
+        if let Some(error) = &self.error {
+            tail.push(vec![Span::raw("")]);
+            tail.push(vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Error, format!("Error: {error}")),
+            ]);
+        }
+        // The row report (a foreign row's owner notice, an owned saved
+        // row's state): a report, not an error — painted without the
+        // error prefix, retired by the next arrow key.
+        if let Some(notice) = &self.row_notice {
+            tail.push(vec![Span::raw("")]);
+            tail.push(vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Warning, notice.clone()),
+            ]);
+        }
         tail.push(vec![Span::raw("")]);
         tail.push(vec![
             Span::raw("  "),
-            theme.fg_span(ThemeColor::Dim, list_hint(kb)),
+            theme.fg_span(ThemeColor::Dim, list_hint(kb, "move", "close")),
         ]);
-        // Keep the selected machine before chrome when the dock is short.
-        let budget = self.viewport_rows.max(1);
-        let minimum_body = usize::from(!body.is_empty());
-        if header.len() + tail.len() + minimum_body > budget {
-            tail.retain(|row| row.iter().any(|span| !span.content.trim().is_empty()));
-        }
-        header.truncate(budget.saturating_sub(tail.len() + minimum_body));
-        tail.truncate(budget.saturating_sub(minimum_body));
+        // The window follows the selection: the header and the tail stay
+        // pinned, and the body keeps the selected row's whole rendered
+        // block in view — the keyed identity line plus the continuation
+        // lines that share its key (a wrapped progress segment). A
+        // window anchored on the identity line alone parks it on the
+        // body's last line and cuts the continuation, so a long list
+        // never paints the selected run's state and progress.
+        let budget = self.viewport_rows.max(header.len() + tail.len() + 1);
         let body_budget = budget.saturating_sub(header.len() + tail.len()).max(1);
+        let selected_at = body
+            .iter()
+            .position(|(key, _)| key.is_some() && key.as_ref() == self.selected.as_ref())
+            .unwrap_or(0);
+        let block_end = selected_at
+            + body[selected_at..]
+                .iter()
+                .position(|(key, _)| key.as_ref() != self.selected.as_ref())
+                .unwrap_or(body.len() - selected_at);
         let start = if body.len() > body_budget {
-            self.selected.saturating_sub(body_budget - 1)
+            // Anchor the block's LAST line on the body's last line
+            // (the one-line-row case reduces to the identity anchor);
+            // a block taller than the budget keeps its identity line
+            // instead — the selectable row never leaves the window.
+            block_end.saturating_sub(body_budget).min(selected_at)
         } else {
             0
         };
-        header.extend(body.into_iter().skip(start).take(body_budget));
+        header.extend(
+            body.into_iter()
+                .skip(start)
+                .take(body_budget)
+                .map(|(_, row)| row),
+        );
+        while header.len() < budget.saturating_sub(tail.len()) {
+            header.push(vec![]);
+        }
         header.extend(tail);
         header
+            .into_iter()
+            .map(|row| truncate_line(&row, width, ""))
+            .collect()
     }
 }
 
-fn key_text(kb: &KeybindingsManager, binding: &str, fallback: &str) -> String {
-    kb.first_key(binding)
-        .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-}
-
-fn updown(kb: &KeybindingsManager) -> String {
+/// The page's key hint: the arrows, Enter, and Esc, with the middle action
+/// named by the mode (move on the list, scroll on the drill-in) and the
+/// close named by it too (close on the list, back out of the drill-in).
+fn list_hint(kb: &KeybindingsManager, middle: &str, close: &str) -> String {
+    let key = |binding: &str, fallback: &str| {
+        kb.first_key(binding)
+            .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
+    };
     format!(
-        "{}/{}",
-        key_text(kb, "tui.select.up", "\u{2191}"),
-        key_text(kb, "tui.select.down", "\u{2193}")
+        "{}/{} {middle} · {} open · {} {close}",
+        key("tui.select.up", "\u{2191}"),
+        key("tui.select.down", "\u{2193}"),
+        key("tui.select.confirm", "Enter"),
+        key("tui.select.cancel", "Esc"),
     )
 }
 
-/// The machine list's navigation hint.
-fn list_hint(kb: &KeybindingsManager) -> String {
-    format!(
-        "{} move · {} open · e edit · n run · {} close",
-        updown(kb),
-        key_text(kb, "tui.select.confirm", "Enter"),
-        key_text(kb, "tui.select.cancel", "Esc"),
-    )
-}
-
+mod detail;
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::theme::ColorMode;
-    use serde_json::json;
+mod tests;
 
-    fn theme() -> Theme {
-        Theme::builtin("prime", ColorMode::TrueColor)
-    }
-
-    fn kb() -> KeybindingsManager {
-        KeybindingsManager::new()
-    }
-
-    fn plain(rows: &[Line]) -> String {
-        rows.iter()
-            .map(|row| {
-                row.iter()
-                    .map(|span| span.content.as_str())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn graph(mermaid: &str) -> Value {
-        json!({
-            "specId": "builder",
-            "machine": {"states": [{"id": "entry", "entry": true}]},
-            "mermaid": mermaid,
-        })
-    }
-
-    /// The `library` list reply's wire shape (camelCase-free keys:
-    /// name/description/source are single words), one row malformed.
-    #[test]
-    fn the_list_parses_the_machines_and_skips_malformed_rows() {
-        let data = json!({
-            "machines": [
-                {"name": "pr-manager", "description": "Drive a PR.", "source": "repo"},
-                {"name": "mine", "description": "My machine.", "source": "user"},
-                {"description": "a row with no name"},
-            ]
-        });
-        assert!(library_reply_lists_machines(&data));
-        let machines = parse_library_machines(&data);
-        assert_eq!(machines.len(), 2);
-        assert_eq!(
-            machines[0],
-            LibraryMachine {
-                name: "pr-manager".to_string(),
-                description: "Drive a PR.".to_string(),
-                source: "repo".to_string(),
-            }
-        );
-        assert_eq!(machines[1].source, "user");
-        // A reply without the machines list is a malformed lane.
-        assert!(!library_reply_lists_machines(&json!({"runs": []})));
-        assert!(parse_library_machines(&json!({})).is_empty());
-    }
-
-    /// The list mode's picker grammar: the arrows move the selection,
-    /// Enter answers the selected machine's name, Esc closes.
-    #[test]
-    fn the_list_walks_the_selection_and_drills_in_on_enter() {
-        let mut view = LibraryView::new(
-            vec![
-                LibraryMachine {
-                    name: "builder".to_string(),
-                    description: "Builds.".to_string(),
-                    source: "repo".to_string(),
-                },
-                LibraryMachine {
-                    name: "pr-manager".to_string(),
-                    description: "Drives a PR.".to_string(),
-                    source: "repo".to_string(),
-                },
-            ],
-            20,
-        );
-        assert_eq!(
-            view.handle_key("down", &kb()),
-            LibraryViewAction::None,
-            "the arrows never leave the page"
-        );
-        assert_eq!(
-            view.selected_machine().map(|m| m.name.as_str()),
-            Some("pr-manager")
-        );
-        assert_eq!(
-            view.handle_key("enter", &kb()),
-            LibraryViewAction::DrillIn {
-                name: "pr-manager".to_string()
-            }
-        );
-        assert_eq!(view.handle_key("escape", &kb()), LibraryViewAction::Close);
-    }
-
-    /// The drill-in's grammar: Esc backs out to the list before it closes
-    /// the page, and the detail renders the diagram and the mermaid text.
-    #[test]
-    fn the_drill_in_renders_the_diagram_and_mermaid_then_esc_backs_out() {
-        let data = json!({
-            "runId": null,
-            "specId": "pr-manager",
-            "state": null,
-            "machine": {
-                "states": [
-                    {"id": "entry", "entry": true},
-                    {"id": "reviewing", "maxEntries": 4},
-                ],
-                "transitions": [
-                    {"from": "entry", "to": "reviewing"},
-                    {"from": "reviewing", "to": "reviewing",
-                     "when": {"output": "verdict", "op": "exists"}},
-                ],
-                "order": ["entry", "reviewing"],
-                "run": {"maxParallel": 8},
-            },
-            "nodes": [],
-            "description": "Drive a pull request through review and fix cycles.",
-            "mermaid": "stateDiagram-v2\n    state \"entry\" as entry\n",
-        });
-        let mut view = LibraryView::new(Vec::new(), 30);
-        view.apply_detail("pr-manager", &data);
-        let text = plain(&view.render(&theme(), 100, &kb(), 30));
-        assert!(
-            text.contains("machine: pr-manager"),
-            "the header renders: {text}"
-        );
-        assert!(
-            text.contains('┌') || text.contains('╭'),
-            "the block diagram renders: {text}"
-        );
-        assert!(text.contains("reviewing"), "{text}");
-        assert!(
-            !text.contains("stateDiagram-v2"),
-            "no raw mermaid by default: {text}"
-        );
-        // `M` swaps the diagram for the raw mermaid source, and back.
-        assert_eq!(view.handle_key("M", &kb()), LibraryViewAction::None);
-        let text = plain(&view.render(&theme(), 100, &kb(), 30));
-        assert!(
-            text.contains("stateDiagram-v2"),
-            "the mermaid text renders as plain rows: {text}"
-        );
-        assert!(
-            text.contains("state \"entry\" as entry"),
-            "the mermaid state line rides the panel: {text}"
-        );
-        assert_eq!(view.handle_key("M", &kb()), LibraryViewAction::None);
-        // Esc backs out to the list first (the Back action fences the
-        // drill-in's pending reply); the second Esc closes.
-        assert_eq!(view.handle_key("escape", &kb()), LibraryViewAction::Back);
-        assert!(plain(&view.render(&theme(), 100, &kb(), 30)).contains("machine library"));
-        assert_eq!(view.handle_key("escape", &kb()), LibraryViewAction::Close);
-    }
-
-    /// The malformed-reply contract: a drill-in reply that cannot parse
-    /// reports the error on the view's error row, never a half diagram.
-    #[test]
-    fn a_malformed_drill_in_reply_reports_the_lane_error() {
-        let mut view = LibraryView::new(Vec::new(), 30);
-        view.apply_detail("pr-manager", &json!({"boom": true}));
-        assert!(view.detail.is_none());
-        let text = plain(&view.render(&theme(), 100, &kb(), 30));
-        assert!(
-            text.contains("Error: malformed factory reply for machine pr-manager"),
-            "{text}"
-        );
-    }
-
-    /// The list keeps the selection on the same machine across a refresh.
-    #[test]
-    fn a_refresh_keeps_the_selection_on_the_same_machine() {
-        let mut view = LibraryView::new(
-            vec![LibraryMachine {
-                name: "builder".to_string(),
-                description: "Builds.".to_string(),
-                source: "repo".to_string(),
-            }],
-            20,
-        );
-        assert_eq!(
-            view.handle_key("enter", &kb()),
-            LibraryViewAction::DrillIn {
-                name: "builder".to_string(),
-            },
-            "the drill-in answers the selected machine's name"
-        );
-        view.apply_machines(vec![
-            LibraryMachine {
-                name: "pr-manager".to_string(),
-                description: "Drives a PR.".to_string(),
-                source: "repo".to_string(),
-            },
-            LibraryMachine {
-                name: "builder".to_string(),
-                description: "Builds.".to_string(),
-                source: "repo".to_string(),
-            },
-        ]);
-        assert_eq!(
-            view.selected_machine().map(|m| m.name.as_str()),
-            Some("builder"),
-            "the selection follows the machine, never the index"
-        );
-    }
-
-    /// A refresh that loses the selected machine closes its open drill-in:
-    /// the page never paints a detail for a machine the visible list no
-    /// longer selects.
-    #[test]
-    fn a_refresh_that_loses_the_selected_machine_closes_its_detail() {
-        let mut view = LibraryView::new(
-            vec![LibraryMachine {
-                name: "builder".to_string(),
-                description: "Builds.".to_string(),
-                source: "repo".to_string(),
-            }],
-            20,
-        );
-        assert_eq!(
-            view.handle_key("enter", &kb()),
-            LibraryViewAction::DrillIn {
-                name: "builder".to_string(),
-            }
-        );
-        view.apply_detail("builder", &graph("entry --> checking"));
-        view.apply_machines(vec![LibraryMachine {
-            name: "pr-manager".to_string(),
-            description: "Drives a PR.".to_string(),
-            source: "repo".to_string(),
-        }]);
-        assert_eq!(
-            view.selected_machine().map(|machine| machine.name.as_str()),
-            Some("pr-manager")
-        );
-        assert!(
-            view.detail.is_none(),
-            "the gone machine's detail closes with the selection"
-        );
-    }
-
-    #[test]
-    fn the_frame_rebudgets_the_library_after_resize() {
-        let machines = (0..13)
-            .map(|index| LibraryMachine {
-                name: format!("machine-{index}"),
-                description: String::new(),
-                source: "repo".to_string(),
-            })
-            .collect();
-        let mut library = LibraryView::new(machines, 14);
-        for _ in 0..2 {
-            assert_eq!(library.handle_key("down", &kb()), LibraryViewAction::None);
-        }
-        let mut view = crate::view::AgentView::new(theme());
-        view.overlay = Some(crate::view::Overlay::Library(library));
-        view.set_terminal_rows(18);
-        let _ = view.render_frame(100, 18);
-
-        view.set_terminal_rows(10);
-        let shrunk = plain(&view.render_frame(100, 10));
-        assert!(shrunk.contains("▸ machine-2"), "{shrunk}");
-        assert!(shrunk.contains("Esc close"), "{shrunk}");
-
-        view.set_terminal_rows(30);
-        let grown = plain(&view.render_frame(100, 30));
-        assert!(grown.contains("machine-12"), "{grown}");
-        assert!(grown.contains("▸ machine-2"), "{grown}");
-    }
-
-    #[test]
-    fn the_compact_frame_keeps_list_outcomes_visible() {
-        let mut failed = LibraryView::loading(20);
-        failed.set_list_error(Some("offline".to_string()));
-        let mut retained = LibraryView::new(
-            vec![LibraryMachine {
-                name: "builder".to_string(),
-                description: String::new(),
-                source: "repo".to_string(),
-            }],
-            20,
-        );
-        retained.set_list_error(Some("offline".to_string()));
-        for (library, expected) in [
-            (LibraryView::loading(20), "Loading machines"),
-            (
-                LibraryView::new(Vec::new(), 20),
-                "No machines in the library",
-            ),
-            (failed, "Error: offline"),
-            (retained, "Error: offline"),
-        ] {
-            let mut view = crate::view::AgentView::new(theme());
-            view.set_terminal_rows(6);
-            view.chrome.speed_text = Some("42 tok/s".to_string());
-            view.overlay = Some(crate::view::Overlay::Library(library));
-            let text = plain(&view.render_frame(100, 6));
-            assert!(text.contains(expected), "{expected}: {text}");
-            assert!(text.contains("42 tok/s"), "{text}");
-        }
-    }
-
-    #[test]
-    fn the_frame_keeps_the_enter_target_visible_above_the_speed_footer() {
-        let machines = (0..13)
-            .map(|index| LibraryMachine {
-                name: format!("machine-{index}"),
-                description: String::new(),
-                source: "repo".to_string(),
-            })
-            .collect();
-        let mut view = crate::view::AgentView::new(theme());
-        view.overlay = Some(crate::view::Overlay::Library(LibraryView::new(
-            machines, 20,
-        )));
-        view.chrome.speed_text = Some("42 tok/s".to_string());
-        for _ in 0..12 {
-            let action = match view.overlay.as_mut() {
-                Some(crate::view::Overlay::Library(library)) => library.handle_key("down", &kb()),
-                _ => unreachable!(),
-            };
-            assert_eq!(action, LibraryViewAction::None);
-        }
-        for (terminal_rows, height) in [(6, 6), (30, 6), (30, 30)] {
-            // The frame size also wins while the cached terminal size catches up after resize.
-            view.set_terminal_rows(terminal_rows);
-            let frame = view.render_frame(100, height);
-            let text = plain(&frame);
-            assert_eq!(frame.len(), height, "{text}");
-            assert!(text.contains("▸ machine-12"), "height {height}: {text}");
-            assert!(text.contains("42 tok/s"), "height {height}: {text}");
-            assert_eq!(
-                match view.overlay.as_mut() {
-                    Some(crate::view::Overlay::Library(library)) =>
-                        library.handle_key("enter", &kb()),
-                    _ => unreachable!(),
-                },
-                LibraryViewAction::DrillIn {
-                    name: "machine-12".to_string(),
-                }
-            );
-            if height == 30 {
-                assert!(text.contains("machine library"), "{text}");
-                assert!(text.contains("machine-0"), "{text}");
-                assert!(text.contains("Esc close"), "{text}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_compact_frame_keeps_the_scrolled_machine_source_visible() {
-        for (terminal_rows, budget) in [(5, 1), (6, 2)] {
-            let mut library = LibraryView::new(Vec::new(), 20);
-            library.apply_detail("builder", &graph("entry --> checking\nchecking --> done"));
-            library.show_mermaid = true;
-            let mut view = crate::view::AgentView::new(theme());
-            // A six-row frame can arrive before the cached terminal size catches up.
-            view.set_terminal_rows(terminal_rows);
-            view.chrome.speed_text = Some("42 tok/s".to_string());
-            view.overlay = Some(crate::view::Overlay::Library(library));
-            let _ = view.render_frame(100, 6);
-            let Some(crate::view::Overlay::Library(library)) = view.overlay.as_mut() else {
-                unreachable!()
-            };
-            assert_eq!(library.viewport_rows, budget);
-            let document_rows = LibraryView::detail_document(
-                &theme(),
-                100,
-                library.detail.as_ref().unwrap(),
-                None,
-                true,
-            )
-            .0
-            .len();
-            for _ in 0..document_rows {
-                assert_eq!(library.handle_key("down", &kb()), LibraryViewAction::None);
-            }
-            let frame = view.render_frame(100, 6);
-            let text = plain(&frame);
-            assert_eq!(frame.len(), 6, "{text}");
-            assert!(
-                text.contains("checking --> done"),
-                "budget {budget}: {text}"
-            );
-            assert!(text.contains("42 tok/s"), "budget {budget}: {text}");
-            assert_eq!(
-                match view.overlay.as_mut() {
-                    Some(crate::view::Overlay::Library(library)) => library.handle_key("up", &kb()),
-                    _ => unreachable!(),
-                },
-                LibraryViewAction::None
-            );
-            let text = plain(&view.render_frame(100, 6));
-            assert!(
-                text.contains("entry --> checking"),
-                "budget {budget}: {text}"
-            );
-        }
-    }
-
-    /// Enter on the diagram opens the selected node's files; Esc returns to
-    /// the diagram at the same scroll, ← backs out to the list, and ← closes.
-    #[test]
-    fn enter_opens_the_node_files_and_esc_returns_to_the_diagram() {
-        let mut view = LibraryView::new(
-            vec![LibraryMachine {
-                name: "gate-check".to_string(),
-                description: String::new(),
-                source: "repo".to_string(),
-            }],
-            30,
-        );
-        view.apply_detail("gate-check", &describe_reply());
-        let diagram = plain(&view.render(&theme(), 100, &kb(), 30));
-        assert!(diagram.contains("machine: gate-check"), "{diagram}");
-        assert!(diagram.contains("params: base"), "{diagram}");
-        assert!(diagram.contains("Enter files"), "{diagram}");
-        assert_eq!(view.selected_node.as_deref(), Some("lint"));
-        assert_eq!(view.handle_key("down", &kb()), LibraryViewAction::None);
-        assert_eq!(view.selected_node.as_deref(), Some("ship"));
-        assert_eq!(view.handle_key("enter", &kb()), LibraryViewAction::None);
-        let files = plain(&view.render(&theme(), 100, &kb(), 30));
-        assert!(files.contains("node: ship"), "{files}");
-        assert!(files.contains("prompts/ship.md"), "{files}");
-        assert_eq!(view.handle_key("escape", &kb()), LibraryViewAction::None);
-        let back = plain(&view.render(&theme(), 100, &kb(), 30));
-        assert!(back.contains("machine: gate-check"), "{back}");
-        assert!(!back.contains("node: ship"), "{back}");
-        assert_eq!(
-            view.handle_key("e", &kb()),
-            LibraryViewAction::Edit {
-                name: "gate-check".to_string()
-            }
-        );
-        assert_eq!(
-            view.handle_key("n", &kb()),
-            LibraryViewAction::Run {
-                name: "gate-check".to_string()
-            }
-        );
-        assert_eq!(view.handle_key("left", &kb()), LibraryViewAction::Back);
-        assert_eq!(view.handle_key("left", &kb()), LibraryViewAction::Close);
-    }
-
-    /// `pa thread fsm-edit draft`'s answer: the no-kernel drill-in.
-    fn describe_reply() -> Value {
-        json!({
-            "draft": "/d/.pa-edit-1", "name": "gate-check", "target": "pa-view-1",
-            "description": "Lint, then ship.",
-            "params": [{"name": "base", "default": "main"}],
-            "states": [],
-            "state_details": {
-                "ship": {"id": "ship", "kind": "agent", "model": "anthropic/x",
-                         "files": [{"label": "prompt (prompts/ship.md)", "text": "Ship it."}]}
-            },
-            "graph": {
-                "states": [{"id": "lint", "entry": true, "subagent": {"model": "anthropic/x"}},
-                           {"id": "ship", "subagent": {"model": "anthropic/x"}}],
-                "transitions": [{"from": "lint", "to": "ship"}]
-            }
-        })
-    }
-
-    /// The machine list's own actions: `e` edits and `n` runs the selected
-    /// machine, and a list row from `fsm-edit list` (no description) parses.
-    #[test]
-    fn the_list_edits_and_runs_the_selected_machine() {
-        let data = json!({"machines": [
-            {"name": "gate-check", "source": "repo", "kind": "toml", "editable": false}
-        ]});
-        let mut view = LibraryView::new(parse_library_machines(&data), 20);
-        assert_eq!(
-            view.handle_key("e", &kb()),
-            LibraryViewAction::Edit {
-                name: "gate-check".to_string()
-            }
-        );
-        assert_eq!(
-            view.handle_key("n", &kb()),
-            LibraryViewAction::Run {
-                name: "gate-check".to_string()
-            }
-        );
-        assert_eq!(view.handle_key("left", &kb()), LibraryViewAction::Close);
-    }
-
-    #[test]
-    fn vertical_scroll_reaches_the_end_of_a_wrapped_mermaid_row() {
-        let mut view = LibraryView::new(Vec::new(), 6);
-        let mermaid = format!("{}TAIL", "x".repeat(60));
-        view.apply_detail("builder", &graph(&mermaid));
-        assert_eq!(view.handle_key("M", &kb()), LibraryViewAction::None);
-        let _ = view.render(&theme(), 12, &kb(), 6);
-        let mut end = Vec::new();
-        for _ in 0..100 {
-            assert_eq!(view.handle_key("down", &kb()), LibraryViewAction::None);
-            end = view.render(&theme(), 12, &kb(), 6);
-        }
-        let text = plain(&end);
-        assert!(text.contains("TAIL"), "{text}");
-        assert!(end.iter().all(|row| crate::width::line_width(row) <= 12));
-        let detail = view.detail.as_ref().unwrap();
-        let (source, _) = LibraryView::detail_document(&theme(), 12, detail, None, true);
-        let title = source
-            .iter()
-            .position(|row| plain(std::slice::from_ref(row)).trim() == "mermaid")
-            .unwrap();
-        let wrapped: String = source[title + 1..]
-            .iter()
-            .flat_map(|row| row.iter().map(|span| span.content.as_str()))
-            .collect();
-        assert_eq!(wrapped.trim_start(), mermaid);
-    }
-
-    #[test]
-    fn a_pending_list_is_not_an_empty_library() {
-        let mut view = LibraryView::loading(20);
-        let pending = plain(&view.render(&theme(), 100, &kb(), 20));
-        assert!(pending.contains("Loading machines"), "{pending}");
-        assert!(!pending.contains("No machines"), "{pending}");
-
-        view.apply_machines(Vec::new());
-        let loaded = plain(&view.render(&theme(), 100, &kb(), 20));
-        assert!(!loaded.contains("Loading machines"), "{loaded}");
-        assert!(loaded.contains("No machines"), "{loaded}");
-
-        let mut failed = LibraryView::loading(20);
-        failed.set_list_error(Some("fetch failed".to_string()));
-        let error = plain(&failed.render(&theme(), 100, &kb(), 20));
-        assert!(error.contains("fetch failed"), "{error}");
-        assert!(!error.contains("Loading machines"), "{error}");
-        assert!(!error.contains("No machines"), "{error}");
-    }
-}
+pub use detail::LibraryDetail;
+use detail::{DetailKey, DetailView};

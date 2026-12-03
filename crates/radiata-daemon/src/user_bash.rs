@@ -126,8 +126,59 @@ impl UserBash {
 }
 
 impl Worker {
+    /// The kernel bash activity `action` answered from this session's persistent shells: they
+    /// outlive the kernel, so the daemon reads their records while no kernel runs. `None` when
+    /// the session has no such shell (or `activity_id` names none of them): the caller's
+    /// kernel-not-running refusal stands.
+    async fn persistent_shell_activity(
+        &self,
+        command_type: &str,
+        action: &str,
+        activity_id: Option<&str>,
+        lines: usize,
+    ) -> Option<DaemonResponse> {
+        let session_id = {
+            let core = self.core.lock().unwrap();
+            core.store
+                .as_ref()
+                .map(|store| store.session_id().to_string())
+                .filter(|id| !id.is_empty())?
+        };
+        let agent_dir = self.config.agent_dir.clone();
+        let action = action.to_string();
+        let activity_id = activity_id.map(str::to_string);
+        // File reads, process probes, and the kill's grace all block.
+        let answered = tokio::task::spawn_blocking(move || {
+            let rows = crate::persistent_shells::session_shell_rows(&agent_dir, &session_id);
+            if action == "list" {
+                return (!rows.is_empty()).then(|| Ok(json!({ "activities": rows })));
+            }
+            let id = activity_id?;
+            rows.iter()
+                .any(|row| row.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                .then(|| {
+                    if action == "tail" {
+                        crate::persistent_shells::output_tail(&agent_dir, &id, lines)
+                            .map(|tail| json!({ "id": id, "tail": tail.unwrap_or_default() }))
+                    } else {
+                        crate::persistent_shells::kill_shell(&agent_dir, &id)
+                            .map(|killed| json!({ "id": id, "killed": killed }))
+                    }
+                })
+        })
+        .await;
+        Some(match answered {
+            Ok(Some(Ok(data))) => response_success(None, command_type, Some(data)),
+            Ok(Some(Err(error))) => response_failure(None, command_type, &error, None),
+            Ok(None) => return None,
+            Err(error) => response_failure(None, command_type, &error.to_string(), None),
+        })
+    }
+
     /// Rust-native kernel bash activity commands. These inspect the Python
-    /// handle registry, not the user-bash slot or a client-supplied PID.
+    /// handle registry, not the user-bash slot or a client-supplied PID. While
+    /// no kernel runs, the session's persistent shells answer from their
+    /// records.
     pub(crate) async fn handle_kernel_bash_activity(
         &self,
         command_type: &str,
@@ -136,9 +187,6 @@ impl Worker {
         if let Err(response) = self.require_created(command_type) {
             return response;
         }
-        let Some(engine) = &self.agent_engine else {
-            return response_failure(None, command_type, "Kernel is not running", None);
-        };
         let action = match command_type {
             "list_kernel_bash" => "list",
             "tail_kernel_bash" => "tail",
@@ -167,7 +215,22 @@ impl Worker {
         } else {
             50
         };
-        match engine.bash_activity(action, activity_id, lines).await {
+        let kernel = match &self.agent_engine {
+            Some(engine) => engine.bash_activity(action, activity_id, lines).await,
+            None => Err(anyhow::anyhow!(
+                radiata_types::daemon::KERNEL_NOT_RUNNING_MESSAGE
+            )),
+        };
+        match kernel {
+            Err(error)
+                if error.to_string() == radiata_types::daemon::KERNEL_NOT_RUNNING_MESSAGE =>
+            {
+                self.persistent_shell_activity(command_type, action, activity_id, lines)
+                    .await
+                    .unwrap_or_else(|| {
+                        response_failure(None, command_type, &error.to_string(), None)
+                    })
+            }
             Ok(mut fields) => {
                 if let Some(object) = fields.as_object_mut() {
                     object.remove("event");
@@ -953,6 +1016,14 @@ mod tests {
     use std::sync::Arc;
 
     async fn created_worker(cwd: &std::path::Path) -> Arc<Worker> {
+        worker_created_with(
+            cwd,
+            &json!({ "noSession": true, "cwd": cwd.to_string_lossy(), "name": "bash" }),
+        )
+        .await
+    }
+
+    async fn worker_created_with(cwd: &std::path::Path, create: &Value) -> Arc<Worker> {
         std::fs::create_dir_all(cwd).unwrap();
         let dir = std::env::temp_dir().join(format!("pa-worker-bash-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -968,14 +1039,83 @@ mod tests {
             script: Some(json!({ "responses": ["ack"] })),
         };
         let worker = Arc::new(Worker::new(config, None));
-        let created = worker
-            .dispatch(
-                "create",
-                &json!({ "noSession": true, "cwd": cwd.to_string_lossy(), "name": "bash" }),
-            )
-            .await;
+        let created = worker.dispatch("create", create).await;
         assert!(created.success, "create failed: {created:?}");
         worker
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kernel_bash_activity_answers_from_persistent_shells_while_no_kernel_runs() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let worker = worker_created_with(
+            cwd.path(),
+            &json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "sessionDir": cwd.path().join("sessions").to_string_lossy(),
+                "name": "bash",
+            }),
+        )
+        .await;
+        let list = json!({ "activeSessionId": "bash-session" });
+        // No kernel and no persistent shell: the refusal stands.
+        let refused = worker.dispatch("list_kernel_bash", &list).await;
+        assert!(!refused.success, "{refused:?}");
+        assert_eq!(
+            refused.error.as_deref(),
+            Some(radiata_types::daemon::KERNEL_NOT_RUNNING_MESSAGE)
+        );
+
+        let session_id = {
+            let core = worker.core.lock().unwrap();
+            core.store.as_ref().expect("store").session_id().to_string()
+        };
+        let mut other = crate::persistent_shells::test_support::registered_sleeper(
+            &worker.config.agent_dir,
+            "another-session",
+            None,
+        );
+        let mut sleeper = crate::persistent_shells::test_support::registered_sleeper(
+            &worker.config.agent_dir,
+            &session_id,
+            None,
+        );
+        let listed = worker.dispatch("list_kernel_bash", &list).await;
+        assert!(listed.success, "{listed:?}");
+        let rows = listed.data.expect("data")["activities"].clone();
+        let rows = rows.as_array().expect("rows");
+        assert_eq!(rows.len(), 1, "only this session's shell lists: {rows:?}");
+        assert_eq!(rows[0]["pid"], sleeper.id());
+        assert_eq!(rows[0]["status"], "running");
+        assert_eq!(rows[0]["persistent"], true);
+
+        let id = rows[0]["id"].as_str().expect("id").to_string();
+        let killed = worker
+            .dispatch(
+                "kill_kernel_bash",
+                &json!({ "activeSessionId": "bash-session", "activityId": id }),
+            )
+            .await;
+        // The sleeper is this test's own unreaped child, so the kill's group checks cannot
+        // settle; the request reaching the shell is what the worker owes.
+        assert_ne!(
+            killed.error.as_deref(),
+            Some(radiata_types::daemon::KERNEL_NOT_RUNNING_MESSAGE)
+        );
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(
+                &sleeper.wait().expect("the shell ended")
+            ),
+            Some(nix::sys::signal::Signal::SIGTERM as i32),
+            "the kill reached the session's shell"
+        );
+        let listed = worker.dispatch("list_kernel_bash", &list).await;
+        assert_eq!(
+            listed.data.expect("data")["activities"][0]["status"],
+            "finished"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
     }
 
     fn bash_rows(worker: &Worker) -> Vec<Value> {

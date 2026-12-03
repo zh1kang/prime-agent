@@ -1,9 +1,9 @@
 //! Queued input: the item model, the lanes, admission, delivery batching,
 //! and queue recovery.
+use super::inbox_router::{delivered_notice_text, notice_text, shown_items, wake_delay};
 use super::{
-    emit_worker_event_with, json, oneshot, Arc, Duration, EventPump, Mutex, Notify, Result,
-    SessionCore, Value, VecDeque, WorkerRecoveryJournal, AGENT_MESSAGE_SOURCE,
-    AUTONOMOUS_QUEUE_KEY,
+    json, oneshot, Arc, Duration, EventPump, Mutex, Result, SessionCore, Value, VecDeque,
+    WorkerRecoveryJournal, AGENT_MESSAGE_SOURCE, AUTONOMOUS_QUEUE_KEY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,7 +430,7 @@ pub(crate) fn restore_queue_snapshot(
 pub(crate) fn admit_autonomous_follow_up(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core: &Arc<Mutex<SessionCore>>,
-    work_notify: &Arc<Notify>,
+    work_notify: &Arc<super::WorkNotify>,
     text: String,
 ) {
     {
@@ -466,7 +466,7 @@ pub(crate) fn admit_goal_follow_up(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core: &Arc<Mutex<SessionCore>>,
     events: &Arc<EventPump>,
-    work_notify: &Arc<Notify>,
+    work_notify: &Arc<super::WorkNotify>,
     work: crate::engine::GoalTurnEndWork,
 ) {
     let (lane, follow_up) = match work {
@@ -474,19 +474,7 @@ pub(crate) fn admit_goal_follow_up(
         crate::engine::GoalTurnEndWork::Continuation(follow_up) => (Lane::FollowUp, follow_up),
     };
     if let Some(goal) = &follow_up.goal_update {
-        {
-            let mut guard = core.lock().unwrap();
-            if let Some(store) = guard.store.as_mut() {
-                let _ = store.persist_entry(
-                    "custom",
-                    json!({
-                        "customType": radiata_core::goals::GOAL_STATE_CUSTOM_TYPE,
-                        "data": goal,
-                    }),
-                );
-            }
-        }
-        emit_worker_event_with(core, events, json!({ "type": "goal_update", "goal": goal }));
+        super::persist_and_emit_goal_update(core, events, goal);
     }
     {
         let mut core = core.lock().unwrap();
@@ -533,25 +521,20 @@ pub(crate) fn admit_goal_follow_up(
 pub(crate) fn admit_kernel_notice(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core: &Arc<Mutex<SessionCore>>,
-    work_notify: &Arc<Notify>,
+    work_notify: &Arc<super::WorkNotify>,
     notice: crate::engine::KernelNotice,
     session_is_closed: impl Fn() -> bool,
 ) -> bool {
     let crate::engine::KernelNotice { row, preview_label } = notice;
-    let content = match &row.content {
-        radiata_types::ai::UserContent::Text(text) => text.clone(),
-        radiata_types::ai::UserContent::Blocks(_) => String::new(),
-    };
+    // Block rows (a rich cell completion) keep a readable text preview for
+    // the queue strip while the custom row carries the actual blocks.
+    let content = row.content.text();
     // The busy sample and the push share ONE critical section: a turn starting
     // between them would queue an invisible row for a busy session.
     let mut core_guard = core.lock().unwrap();
     // A notice that raced past the sink's first check is refused here or wiped
     // by the close's clear — never a completion turn for a closed session.
-    if session_is_closed()
-        || (row.custom_type
-            == radiata_core::session_engine::messages::BASH_WAITING_NOTICE_CUSTOM_TYPE
-            && (core_guard.busy || core_guard.compacting))
-    {
+    if session_is_closed() {
         return false;
     }
     // The kernel and the persistent-shell poll can both see one exit.
@@ -598,71 +581,28 @@ pub(crate) fn admit_kernel_notice(
     true
 }
 
-/// Admit one turn-held pacing notice: the same steering-lane admission as a
-/// kernel notice, but the daemon-side held gate checks the delivery token
-/// and worker state inside the same lock section as the push. The gate must
-/// never arrive as the `session_is_closed` closure: that seam is invoked
-/// while the admission already holds the core lock, so a re-locking closure
-/// self-deadlocks the session.
-pub(crate) fn admit_turn_held_notice(
-    recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
-    core: &Arc<Mutex<SessionCore>>,
-    work_notify: &Arc<Notify>,
-    notice: crate::engine::KernelNotice,
-    delivery: &tokio_util::sync::CancellationToken,
-) {
-    let crate::engine::KernelNotice { row, preview_label } = notice;
-    let content = match &row.content {
-        radiata_types::ai::UserContent::Text(text) => text.clone(),
-        radiata_types::ai::UserContent::Blocks(_) => String::new(),
-    };
-    let mut core_guard = core.lock().unwrap();
-    if delivery.is_cancelled()
-        || !core_guard.busy
-        || !core_guard.steering.is_empty()
-        || core_guard.abort_requested
-        || core_guard.compacting
-        || core_guard.shutdown_requested
-    {
-        // The held gate refused: the delivery settled (or something else
-        // already queued to cut it), so the pacing notice stays quiet.
-        return;
-    }
-    core_guard.steering.push_back(QueuedItem {
-        priority: QueuePriority::Background,
-        preview: Some(format!("{preview_label}: {content}")),
-        message: content,
-        custom_message: Some(crate::session_commands::custom_message_value(&row)),
-        agent_message: None,
-        queue_key: None,
-        admission_id: None,
-        images: Vec::new(),
-        done: None,
-        queue_visible: true,
-        policy: TurnPolicy::Queued,
-        forced_batch: false,
-    });
-    // The checkpoint re-locks the core (documented order: recovery lock
-    // first), so the admission's guard must release first.
-    drop(core_guard);
-    // The busy-evidence checkpoint: the notice is undelivered live
-    // work until its turn settles.
-    checkpoint_queue_recovery(
-        recovery,
-        core,
-        QueueCheckpoint::Admitted {
-            operation: "steer_queued",
-        },
-    );
-    work_notify.notify_one();
-}
-
 /// The queue-strip coalescing key of the inbox arrival notice: one
 /// queued short row covers every arrival of the busy window (a later
 /// arrival replaces it instead of stacking).
 pub(crate) const INBOX_ARRIVAL_QUEUE_KEY: &str = "inbox:arrival";
 /// The coalescing key of the periodic unread reminder.
 pub(crate) const INBOX_REMINDER_QUEUE_KEY: &str = "inbox:reminder";
+
+/// Whether a run's anchor row continues the session's own work (a goal or
+/// autonomous continuation, or a notice about the session's own children,
+/// cells, and jobs) rather than bringing a new delivery (a prompt, an agent
+/// message, a scheduled fire).
+pub(crate) fn continues_session_work(item: &QueuedItem) -> bool {
+    item.admission_id.is_none()
+        && item.agent_message.is_none()
+        && match item.queue_key.as_deref() {
+            Some(key) => matches!(
+                key,
+                AUTONOMOUS_QUEUE_KEY | INBOX_ARRIVAL_QUEUE_KEY | INBOX_REMINDER_QUEUE_KEY
+            ),
+            None => item.custom_message.is_some(),
+        }
+}
 
 /// Admit one inbox arrival (the daemon's inbox routing of a
 /// `bash.completed`, `factory.progress`, or agent-message notice): the
@@ -679,7 +619,7 @@ pub(crate) const INBOX_REMINDER_QUEUE_KEY: &str = "inbox:reminder";
 pub(crate) fn admit_inbox_notice(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core: &Arc<Mutex<SessionCore>>,
-    work_notify: &Arc<Notify>,
+    work_notify: &Arc<super::WorkNotify>,
     inbox: &std::sync::Arc<radiata_core::session_engine::inbox::SessionInbox>,
     arrivals: &radiata_core::session_engine::inbox::InboxArrivals,
     notice: radiata_core::session_engine::inbox::InboxNotice,
@@ -687,6 +627,8 @@ pub(crate) fn admit_inbox_notice(
     session_is_closed: impl Fn() -> bool,
     engine: Option<&crate::agent_engine::AgentSessionEngine>,
 ) -> Result<bool, String> {
+    // Read before the lock: the settings lookup touches the disk.
+    let wake_delay = wake_delay(&notice, engine);
     // The busy sample, the batch, and the push share ONE critical
     // section, like the notice admission below: a turn starting between
     // them would queue an invisible row for a busy session. The guard
@@ -696,6 +638,7 @@ pub(crate) fn admit_inbox_notice(
         inbox,
         arrivals,
         notice,
+        wake_delay,
         lane,
         session_is_closed,
         engine,
@@ -709,6 +652,8 @@ pub(crate) fn admit_inbox_notice(
             operation: "steer_queued",
         },
     );
+    // The runner decides when the row starts a turn (the row's due time,
+    // `SessionCore::inbox_wake_hold`); an arrival may have moved it closer.
     work_notify.notify_one();
     Ok(queued)
 }
@@ -716,13 +661,15 @@ pub(crate) fn admit_inbox_notice(
 /// [`admit_inbox_notice`] over an already locked core, without the
 /// checkpoint and wake (the checkpoint re-locks the core, so the caller
 /// runs both after releasing its guard): the heartbeat route holds the
-/// lock across its live-job check and withdrawal.
+/// lock across its live-job check and withdrawal. `wake_delay` is the
+/// arrival's [`wake_delay`], read before the caller took the lock.
 #[allow(clippy::too_many_arguments)] // the wrapper's seams minus the lock-order handles
 pub(crate) fn admit_inbox_notice_locked(
     core_guard: &mut SessionCore,
     inbox: &std::sync::Arc<radiata_core::session_engine::inbox::SessionInbox>,
     arrivals: &radiata_core::session_engine::inbox::InboxArrivals,
     notice: radiata_core::session_engine::inbox::InboxNotice,
+    wake_delay: std::time::Duration,
     lane: Lane,
     session_is_closed: impl Fn() -> bool,
     engine: Option<&crate::agent_engine::AgentSessionEngine>,
@@ -767,9 +714,25 @@ pub(crate) fn admit_inbox_notice_locked(
         if !coalescing {
             arrivals.clear();
         }
+        // Rules 2 and 4: the row's due time is the earliest of its
+        // arrivals' own, so a waking arrival flushes held successes.
+        let due = tokio::time::Instant::now() + wake_delay;
+        core_guard.inbox_wake_due = Some(match core_guard.inbox_wake_due {
+            Some(earlier) if coalescing => earlier.min(due),
+            _ => due,
+        });
         arrivals.push(message);
+        // The wake eligibility and the cell-delivery bit, derived once at
+        // the row render: only a batch that contains something besides
+        // bare cell completions can end a running cell's wait (a
+        // cell-done-only arrival waits for its own turn boundary), and a
+        // batch that contains a cell completion is that cell's pending
+        // delivery. Both bits ride the row; a later cell's wake predicate
+        // reads one, the quiescence observation reads the other.
+        let wakes_cell = batch_wakes_a_cell(&arrivals);
+        let covers_cell_done = batch_covers_cell_done(&arrivals);
         let (count, _, _) = inbox.count();
-        let (preview, text) = radiata_core::session_engine::inbox::arrival_notice(&arrivals, count);
+        let (preview, text) = notice_text(&arrivals, count);
         // A follow-up arrival never demotes a queued steering notice: the
         // batch keeps the most urgent lane it has already ridden.
         let queued_steering = core_guard
@@ -792,6 +755,8 @@ pub(crate) fn admit_inbox_notice_locked(
             &text,
             radiata_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
             arrivals.len(),
+            wakes_cell,
+            covers_cell_done,
             now,
         );
         // The replacement pattern the scheduler's queue keys use: the
@@ -869,8 +834,13 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             .retain(|item| item.queue_key.as_deref() != Some(INBOX_ARRIVAL_QUEUE_KEY));
         changed |= core_guard.steering.len() + core_guard.follow_up.len() != before;
     } else {
-        let (preview, text) = radiata_core::session_engine::inbox::arrival_notice(&batch, count);
+        let (preview, text) = notice_text(&batch, count);
         let text = inbox.with_persistence_error_clause(text);
+        // The trimmed batch's wake eligibility and cell-delivery bit
+        // re-render with the row (a consumed message can be the batch's
+        // only wakeable input; the cell completions it leaves stay covered).
+        let wakes_cell = batch_wakes_a_cell(&batch);
+        let covers_cell_done = batch_covers_cell_done(&batch);
         let core_guard = &mut *core_guard;
         let (steering, follow_up) = (&mut core_guard.steering, &mut core_guard.follow_up);
         for item in steering
@@ -879,7 +849,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
         {
             if item.message != text || item.preview.as_deref() != Some(preview.as_str()) {
-                rerender_inbox_notice(item, &text, batch.len());
+                rerender_inbox_notice(item, &text, batch.len(), wakes_cell, covers_cell_done);
                 item.preview = Some(preview.clone());
                 changed = true;
             }
@@ -905,12 +875,66 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             .chain(follow_up.iter_mut())
             .filter(|item| item.queue_key.as_deref() == Some(INBOX_REMINDER_QUEUE_KEY))
         {
-            if rerender_inbox_notice(item, &reminder, count) {
+            // A reminder stays wakeable input and is nobody's pending
+            // cell delivery.
+            if rerender_inbox_notice(item, &reminder, count, true, false) {
                 changed = true;
             }
         }
     }
     changed
+}
+
+/// Deliver the inbox arrival row the runner just picked: the row
+/// re-renders over the live batch, counting the items it shows
+/// (`inbox_router::shown_items`) as read, so the model is never told to
+/// read what it was just shown. The shown items stay in the inbox until
+/// the row's transcript row is accepted
+/// ([`consume_shown_inbox_items_locked`]); an abort or crash before that
+/// leaves them waiting. Items the row only counts wait for a read. A
+/// recovered row (its batch unknown) delivers as queued.
+pub(crate) fn deliver_inbox_arrival_row_locked(
+    core_guard: &mut SessionCore,
+    item: &mut QueuedItem,
+    arrivals: &radiata_core::session_engine::inbox::InboxArrivals,
+    inbox: &std::sync::Arc<radiata_core::session_engine::inbox::SessionInbox>,
+) {
+    core_guard.inbox_wake_due = None;
+    let mut batch = arrivals.lock().unwrap();
+    let waiting = inbox.waiting_ids();
+    batch.retain(|message| waiting.contains(&message.id));
+    if batch.is_empty() {
+        return;
+    }
+    let shown: std::collections::BTreeSet<String> = shown_items(&batch)
+        .into_iter()
+        .map(|message| message.id.clone())
+        .collect();
+    let (preview, text) = delivered_notice_text(&batch, waiting.len() - shown.len());
+    rerender_inbox_notice(
+        item,
+        &inbox.with_persistence_error_clause(text),
+        batch.len(),
+        batch_wakes_a_cell(&batch),
+        batch_covers_cell_done(&batch),
+    );
+    item.preview = Some(preview);
+    core_guard.inbox_shown_unaccepted = shown;
+}
+
+/// Withdraw the items the delivered arrival row showed, once its
+/// transcript row is accepted; a queued reminder follows the drained count.
+pub(crate) fn consume_shown_inbox_items_locked(
+    core_guard: &mut SessionCore,
+    arrivals: &radiata_core::session_engine::inbox::InboxArrivals,
+    inbox: &std::sync::Arc<radiata_core::session_engine::inbox::SessionInbox>,
+) {
+    let shown = std::mem::take(&mut core_guard.inbox_shown_unaccepted);
+    if shown.is_empty() {
+        return;
+    }
+    inbox.withdraw_ids(&shown);
+    refresh_inbox_wake_rows_locked(core_guard, arrivals, inbox);
 }
 
 /// Admit one periodic unread reminder: while the inbox stays non-empty,
@@ -925,25 +949,26 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
 /// the queued one on either lane (the daemon refuses a replace of any row
 /// that carries the custom twin, so a live mutation never moves one
 /// across lanes: only a journal written before the upgrade can hold a
-/// reminder on the follow-up lane).
+/// reminder on the follow-up lane). Returns whether a reminder row was
+/// queued.
 pub(crate) fn admit_inbox_reminder(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core: &Arc<Mutex<SessionCore>>,
-    work_notify: &Arc<Notify>,
+    work_notify: &Arc<super::WorkNotify>,
     inbox: &std::sync::Arc<radiata_core::session_engine::inbox::SessionInbox>,
     session_is_closed: impl Fn() -> bool,
     engine: Option<&crate::agent_engine::AgentSessionEngine>,
-) {
+) -> bool {
     let mut core_guard = core.lock().unwrap();
     if session_is_closed() {
-        return;
+        return false;
     }
     // The captured store is re-checked under the slot's own mutex: a
     // replacement that installed the next session's store must never wake
     // with the retired session's count.
     if let Some(engine) = engine {
         if !engine.is_live_inbox(inbox) {
-            return;
+            return false;
         }
     }
     // The count re-samples under the core lock: a concurrent drain and
@@ -958,17 +983,21 @@ pub(crate) fn admit_inbox_reminder(
     #[cfg(test)]
     super::inbox_queue_tests::pause_inbox_reminder_after_count(core);
     if count == 0 {
-        return;
+        return false;
     }
     let now = radiata_core::autonomous::now_millis();
     let message = inbox
         .with_persistence_error_clause(radiata_core::session_engine::inbox::reminder_notice(count));
     // The custom twin rides the turn: the reminder delivers as the inbox
     // system's attributed custom row, its content the model-visible text.
+    // An admitted reminder stays wakeable input for a running cell; it
+    // repeats a count, so it is nobody's pending cell delivery.
     let custom_message = radiata_core::session_engine::inbox::create_inbox_notice_row(
         &message,
         radiata_types::inbox_notice::INBOX_NOTICE_CLASS_REMINDER,
         count,
+        true,
+        false,
         now,
     );
     let (policy, queue_visible) = if core_guard.busy {
@@ -1007,6 +1036,7 @@ pub(crate) fn admit_inbox_reminder(
         },
     );
     work_notify.notify_one();
+    true
 }
 
 /// Re-render one queued inbox notice row's text: the queue's `message`
@@ -1014,7 +1044,13 @@ pub(crate) fn admit_inbox_reminder(
 /// stale twin would deliver an old count — while the twin's sender, class,
 /// and admission timestamp keep the row's identity (the re-render only
 /// re-syncs content). Returns whether the text changed.
-fn rerender_inbox_notice(item: &mut QueuedItem, text: &str, count: usize) -> bool {
+fn rerender_inbox_notice(
+    item: &mut QueuedItem,
+    text: &str,
+    count: usize,
+    wakes_cell: bool,
+    covers_cell_done: bool,
+) -> bool {
     if item.message == text {
         return false;
     }
@@ -1022,12 +1058,36 @@ fn rerender_inbox_notice(item: &mut QueuedItem, text: &str, count: usize) -> boo
     if let Some(row) = item.custom_message.as_mut() {
         if let Some(object) = row.as_object_mut() {
             object.insert("content".to_string(), json!(text));
-        }
-        if let Some(details) = row.get_mut("details").and_then(Value::as_object_mut) {
-            details.insert("count".to_string(), json!(count));
+            // The count, the wake eligibility, and the cell-delivery bit
+            // re-render with the row: a trimmed batch can lose (or keep)
+            // its only wakeable input, and it keeps covering whatever cell
+            // completions remain.
+            if let Some(details) = object.get_mut("details").and_then(Value::as_object_mut) {
+                details.insert("count".to_string(), json!(count));
+                details.insert("wakesCell".to_string(), json!(wakes_cell));
+                details.insert("coversCellDone".to_string(), json!(covers_cell_done));
+            }
         }
     }
     true
+}
+
+/// Whether an arrivals batch contains anything besides bare cell
+/// completions: the wake eligibility of the inbox arrival row that covers
+/// it (a cell-done-only batch never ends a running cell's wait).
+fn batch_wakes_a_cell(batch: &[radiata_core::session_engine::inbox::InboxMessage]) -> bool {
+    batch
+        .iter()
+        .any(|message| message.class != radiata_types::inbox_notice::INBOX_CLASS_CELL_DONE)
+}
+
+/// Whether an arrivals batch contains a bare cell completion: the
+/// covered cell's pending delivery rides the inbox arrival row, so the
+/// quiescence observation counts it until the row delivers.
+fn batch_covers_cell_done(batch: &[radiata_core::session_engine::inbox::InboxMessage]) -> bool {
+    batch
+        .iter()
+        .any(|message| message.class == radiata_types::inbox_notice::INBOX_CLASS_CELL_DONE)
 }
 
 /// Withdraw one queued bash completion notice: the kernel read the finished
@@ -1261,6 +1321,38 @@ pub(crate) fn promote_bash_completion(core: &mut SessionCore) -> bool {
     true
 }
 
+/// Whether one queued steering row is wakeable input for a running cell:
+/// every user and agent row is; a backgrounded cell's own completion row
+/// never is (a cell still waiting when the notice lands is a different cell,
+/// one that started after the backgrounded one or beside it, so the notice
+/// does not concern it and is read after it); an inbox arrival row carries
+/// its stored eligibility bit (a restored row without the bit is
+/// conservatively wakeable — one extra detach, never a lost steer).
+pub(crate) fn row_wakes_a_cell(item: &QueuedItem) -> bool {
+    let Some(row) = item.custom_message.as_ref() else {
+        return true;
+    };
+    let custom_type = row
+        .get("customType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if custom_type
+        == radiata_core::session_engine::messages::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
+    {
+        return false;
+    }
+    if custom_type == radiata_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE
+        && row.pointer("/details/class").and_then(Value::as_str)
+            == Some(radiata_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL)
+    {
+        return row
+            .pointer("/details/wakesCell")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+    }
+    true
+}
+
 /// The `[bash-done]` notices still queued for delivery across the
 /// steering and follow-up lanes: completed bash work the bash lane will
 /// still wake the session for.
@@ -1272,6 +1364,47 @@ pub(crate) fn queued_bash_completion_notices(core: &SessionCore) -> usize {
             item.custom_message
                 .as_ref()
                 .is_some_and(is_bash_completion_row)
+        })
+        .count()
+}
+
+/// Whether one queued row is a cell completion still pending delivery:
+/// a full `[cell-done]` row, or the coalesced inbox arrival row whose
+/// covered batch contains a cell completion (the stored
+/// `details.coversCellDone` bit — a restored row without the bit counts
+/// conservatively, so pending work is never hidden).
+fn is_cell_delivery_row(row: &Value) -> bool {
+    let custom_type = row
+        .get("customType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if custom_type
+        == radiata_core::session_engine::messages::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
+    {
+        return true;
+    }
+    custom_type == radiata_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE
+        && row.pointer("/details/class").and_then(Value::as_str)
+            == Some(radiata_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL)
+        && row
+            .pointer("/details/coversCellDone")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+}
+
+/// The cell completions still queued for delivery across the steering and
+/// follow-up lanes: one count per pending row, never per historical
+/// unread inbox entry. The quiescence observation reads it, so a
+/// backgrounded cell's terminal notice reports as outstanding work until
+/// its row actually delivers.
+pub(crate) fn queued_cell_completion_deliveries(core: &SessionCore) -> usize {
+    core.steering
+        .iter()
+        .chain(core.follow_up.iter())
+        .filter(|item| {
+            item.custom_message
+                .as_ref()
+                .is_some_and(is_cell_delivery_row)
         })
         .count()
 }
@@ -1318,7 +1451,7 @@ mod wake_tests {
         let mut core = SessionCore::test_core(None, "/tmp".into());
         assert!(!promote_bash_completion(&mut core));
         core.steering
-            .push_back(item(Some(json!({"customType": "bash_waiting_notice"}))));
+            .push_back(item(Some(json!({"customType": "factory_progress"}))));
         assert!(!promote_bash_completion(&mut core));
         core.steering
             .push_back(item(Some(json!({"customType": "async_bash_completion"}))));

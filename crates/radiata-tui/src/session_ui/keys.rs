@@ -321,7 +321,9 @@ impl SessionUi {
                 view.overlay = None;
                 self.dirty = true;
                 match purpose {
-                    ChoicePurpose::Effort => self.apply_thinking_level(&key, view).await,
+                    ChoicePurpose::Effort => {
+                        self.apply_thinking_level(&key, view).await;
+                    }
                     ChoicePurpose::Ask => self.apply_ask(&answer, view)?,
                 }
             }
@@ -343,13 +345,13 @@ impl SessionUi {
         }
         // Any non-Escape key re-arms the double-Esc tree shortcut (one shot per input chain);
         // Escape itself never resets, so repeated Escape converges to the inert empty state.
-        if (view.overlay.is_none() || matches!(view.overlay, Some(Overlay::Factory(_))))
+        if (view.overlay.is_none() || matches!(view.overlay, Some(Overlay::Factory { .. })))
             && id
                 .as_ref()
                 .is_some_and(|key| view.editor.keybindings().matches(key, "app.factory.toggle"))
         {
             self.escape_tree_shortcut_spent = false;
-            if matches!(view.overlay, Some(Overlay::Factory(_))) {
+            if matches!(view.overlay, Some(Overlay::Factory { .. })) {
                 self.factory_selected_run = None;
                 self.factory_view_session = None;
                 view.overlay = None;
@@ -417,8 +419,7 @@ impl SessionUi {
                 return self.handle_choice_picker_key(key, view).await
             }
             Some(Overlay::Mcp(_)) => return self.handle_mcp_view_key(key, view),
-            Some(Overlay::Factory(_)) => return self.handle_factory_view_key(key, view).await,
-            Some(Overlay::Library(_)) => return self.handle_library_view_key(key, view),
+            Some(Overlay::Factory { .. }) => return self.handle_factory_view_key(key, view).await,
             Some(Overlay::Captain(_)) => {
                 self.handle_captain_view_key(key, view);
                 return Ok(());
@@ -429,6 +430,10 @@ impl SessionUi {
             }
             Some(Overlay::CrewPicker(_)) => {
                 self.handle_crew_picker_key(key, view);
+                return Ok(());
+            }
+            Some(Overlay::Library(_)) => {
+                self.handle_library_view_key(key, view);
                 return Ok(());
             }
             Some(Overlay::Heartbeats(_)) => {

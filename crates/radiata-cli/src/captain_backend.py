@@ -1589,9 +1589,10 @@ def _cli_list_price(model):
         return None
     if "gemini-4-neon" in low or "gemini-3.5-pro" in low or "gemini-2.5-pro" in low:
         return (2.5, 15.0, 0.25, 0.0)
-    if "gemini-4-argon" in low or "gemini-pro-orchestrator" in low:
+    # A retired model keeps its row: recorded usage still prices at its list price.
+    if "gemini-4-carbon" in low or "gemini-4-argon" in low or "gemini-pro-orchestrator" in low:
         return (1.25, 10.0, 0.125, 0.0)
-    if "gemini-4-hydrogen" in low or "gemini-3.8-flash" in low or "gemini" in low and "flash" in low:
+    if "gemini-4-hydrogen" in low or "gemini" in low and "flash" in low:
         return (0.5, 3.0, 0.05, 0.0)
     if "gemini" in low:
         return (2.5, 15.0, 0.25, 0.0)
@@ -2102,7 +2103,7 @@ def cursor_models():
 
 
 SUMMARY_MODELS_PER_PROVIDER = 3
-FEATURED_MODELS = ("claude-opus-5-5", "gpt-5.3-codex", "gemini-4-neon", "gemini-4-argon")
+FEATURED_MODELS = ("claude-opus-5-5", "gpt-6.1-sol", "gemini-4-neon", "gemini-4-carbon")
 
 
 def _ranked_models(models):
@@ -2166,12 +2167,13 @@ def configured_models_summary():
 
 @functools.lru_cache(maxsize=1)
 def fsm_guide_path():
-    """The Captain's FSM authoring guide: beside the executable (packaged), in the source
-    checkout above it, or in the native home's installed skills; empty when none exists."""
-    relative = Path("skills/captain/references/fsm-design-guide.md")
-    roots = [*Path(PA).parents, NATIVE]
-    for root in roots:
-        candidate = root / relative
+    """The Captain's FSM authoring guide: in the skills pa ships (PA_CAPTAIN_SKILLS_DIR, which
+    pa sets for the Captain program) or in the native home's installed skills; empty when
+    none exists."""
+    relative = Path("captain/references/fsm-design-guide.md")
+    shipped = os.getenv("PA_CAPTAIN_SKILLS_DIR")
+    for skills in ([Path(shipped)] if shipped else []) + [NATIVE / "skills"]:
+        candidate = skills / relative
         if candidate.is_file():
             return str(candidate)
     return ""
@@ -2683,6 +2685,10 @@ def _status_payload(db, project, factories=None, factory_update=None, factory_re
         "needs_you": needs,
         "factories": factory_rows,
         "toast_states": toast_states,
+        "schedules": [
+            {"id": s["id"], "title": s["title"], "next_run_at": s["next_run_at"], "enabled": s["enabled"]}
+            for s in project_schedules(db, pid)
+        ],
     }
 
 
@@ -3012,7 +3018,7 @@ def choices(project, args):
 # native Prime session, so pa opens it as an ordinary chat.
 CREW_DEFAULTS = (
     ("anthropic", ("claude-opus-5-5",)),
-    ("openai-codex", ("gpt-5.3-codex", "gpt-5.2-codex")),
+    ("openai-codex", ("gpt-6.1-sol", "gpt-6-luna")),
     ("antigravity", ("gemini-4-neon",)),
 )
 

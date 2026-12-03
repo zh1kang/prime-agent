@@ -811,7 +811,17 @@ fn the_dock_heartbeat_items_list_active_heartbeats_by_next_fire() {
         ],
     }));
     assert_eq!(
-        dock_heartbeat_items(&catalog, now),
+        dock_heartbeat_items(&catalog, &[], now),
         vec!["5m soon job", "2h late job"]
+    );
+    // Another scheduler's rows sort into the same list by their next fire; one with no
+    // next fire lists last.
+    let scheduled = [
+        (None, "unset".to_string()),
+        (Some("2026-01-01T00:30:00.000Z"), "⚓ nightly".to_string()),
+    ];
+    assert_eq!(
+        dock_heartbeat_items(&catalog, &scheduled, now),
+        vec!["5m soon job", "30m ⚓ nightly", "2h late job", "— unset"]
     );
 }

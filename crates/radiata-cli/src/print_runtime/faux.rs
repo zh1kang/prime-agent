@@ -148,6 +148,8 @@ pub(crate) async fn build_faux_engine_with(
     } = super::headless_embedding_fields(embedding);
     let engine = radiata_core::session_engine::engine::create_session(
         radiata_core::session_engine::engine::SessionEngineConfig {
+            cell_wake: None,
+            on_background_cell: None,
             on_late_sent_agent_message,
             cron_store: None,
             // Faux verification harness: no product telemetry.
@@ -171,13 +173,14 @@ pub(crate) async fn build_faux_engine_with(
             additional_prompt_paths: vec![],
             extra_builtin_skill_overrides: vec![],
             rlm_subagent_host,
-            rlm_usage_store: None,
+            usage_store: None,
 
             inbox: None,
             progress_note_emit: None,
             rlm_depth,
             factory_child,
             factory_contract,
+            refine_child: false,
             daemonless: true,
             model_info: Some(model.clone()),
             // A Rust-only verification harness: no background kernel boot in tests.

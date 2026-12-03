@@ -100,12 +100,13 @@ One owned area per crate; `radiata-types` is the only shared vocabulary crate. D
 | `radiata-types` | Shared wire and domain types | none |
 | `radiata-telemetry` | Events and sinks | none |
 | `radiata-agent` | Provider-independent agent loop | none |
+| `radiata-factory` | Factory machine directory format: loader, type checker, validator, compiler | none |
 | `radiata-ai` | Providers, model registry, streaming | `radiata-types` |
 | `radiata-models` | Live model catalog and transport | `radiata-ai`, `radiata-types` |
-| `radiata-core` | Session engine, tools, skills, kernel, settings | `radiata-types`, `radiata-ai`, `radiata-models`, `radiata-agent`, `radiata-telemetry` |
+| `radiata-core` | Session engine, tools, skills, kernel, settings | `radiata-types`, `radiata-ai`, `radiata-models`, `radiata-agent`, `radiata-telemetry`, `radiata-factory` |
 | `radiata-daemon` | Supervisor, workers, wire protocol | `radiata-types`, `radiata-core`, `radiata-agent`, `radiata-ai`, `radiata-telemetry`, `radiata-models` |
 | `radiata-tui` | Terminal UI, daemon-wire client | `radiata-types` |
-| `radiata-cli` | `prime-agent` binary, composition root | `radiata-types`, `radiata-core`, `radiata-ai`, `radiata-agent`, `radiata-daemon`, `radiata-tui`, `radiata-telemetry` |
+| `radiata-cli` | `prime-agent` binary, composition root | `radiata-types`, `radiata-core`, `radiata-ai`, `radiata-agent`, `radiata-daemon`, `radiata-tui`, `radiata-telemetry`, `radiata-factory` |
 | `radiata-perf` | Performance corpora + pty bench harness (dev/CI tooling, never shipped) | `radiata-types`, `radiata-core`, `radiata-daemon` |
 
 Layering rules:

@@ -13,6 +13,7 @@ pub mod compaction;
 pub mod compaction_exec;
 pub mod compaction_trace;
 pub mod compaction_utils;
+pub mod decision_api;
 pub mod engine;
 pub mod error_classify;
 pub mod factory_host;
@@ -22,6 +23,7 @@ pub mod goal_driver;
 pub mod harness_digest;
 pub mod headless;
 pub mod host_requests;
+mod image_gate;
 pub mod image_model_routing;
 pub mod inbox;
 pub mod ipython_state;
@@ -38,7 +40,6 @@ mod refinement_gate;
 pub mod request_timing;
 pub mod rlm_host;
 pub mod rlm_notices;
-pub mod rlm_usage;
 pub mod runtime;
 pub mod runtime_wiring;
 pub mod semantic_edges;
@@ -52,6 +53,7 @@ pub mod state_restore_notice;
 pub mod telemetry;
 pub mod tool_bridge;
 pub mod turn_boundary;
+pub mod usage_store;
 
 mod admission;
 mod compaction_arms;
@@ -202,11 +204,11 @@ pub struct AgentSession {
     agent_dir: Option<std::path::PathBuf>,
     /// Prebuilt `(concise_on, concise_off)` system prompts for non-factory sessions so
     /// toggling `conciseResponses` updates the live agent at the next turn boundary.
-    concise_prompt_variants: Option<(String, String)>,
+    concise_prompt_variants: std::sync::Mutex<Option<(String, String)>>,
     /// Where the session's own model calls outside the agent loop record
     /// their `model_usage` rows: the session file unless the host binds
     /// its durable store (the daemon worker's).
-    usage_store: std::sync::Arc<dyn rlm_usage::RlmChildUsageStore>,
+    usage_store: std::sync::Arc<dyn usage_store::UsageStore>,
 }
 
 impl AgentSession {
@@ -244,7 +246,7 @@ impl AgentSession {
         harness_digest: Option<harness_digest::HarnessDigestContext>,
     ) -> anyhow::Result<Self> {
         let persistence = session.clone();
-        let usage_store = std::sync::Arc::new(rlm_usage::SessionUsageStore(session.clone()));
+        let usage_store = std::sync::Arc::new(usage_store::SessionUsageStore(session.clone()));
         agent
             .subscribe(move |event, _signal| {
                 let persistence = persistence.clone();
@@ -276,7 +278,7 @@ impl AgentSession {
             semantic_edges: std::sync::Mutex::new(None),
             side_question_stream_fn: std::sync::Mutex::new(None),
             agent_dir: None,
-            concise_prompt_variants: None,
+            concise_prompt_variants: std::sync::Mutex::new(None),
             compaction_flight: Arc::new(tokio::sync::Mutex::new(())),
             refinements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             refinement_cancel: std::sync::Mutex::default(),

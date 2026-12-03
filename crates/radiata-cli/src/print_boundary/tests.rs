@@ -100,6 +100,8 @@ async fn faux_engine_with_telemetry(
         })
         .expect("a session manager");
     let engine = create_session(SessionEngineConfig {
+        cell_wake: None,
+        on_background_cell: None,
         on_late_sent_agent_message: None,
         semantic_edges: None,
         cron_store: None,
@@ -123,12 +125,13 @@ async fn faux_engine_with_telemetry(
         additional_prompt_paths: Vec::new(),
         extra_builtin_skill_overrides: Vec::new(),
         rlm_subagent_host: None,
-        rlm_usage_store: None,
+        usage_store: None,
 
         inbox: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,
+        refine_child: false,
         factory_contract: None,
         daemonless: true,
         model_info: Some(model.clone()),
@@ -506,8 +509,6 @@ async fn autonomous_continuation_turns_cross_the_boundary_arms() {
                 overflow_error(0),
                 {"text": "the summary"},
                 {"text": "recovered reply"},
-                {"text": "the last-call continuation reply"},
-                {"text": "the compact auto-refine consult's reply"},
             ]
         }),
         compactable_settings(),
@@ -555,14 +556,11 @@ async fn autonomous_continuation_turns_cross_the_boundary_arms() {
             _ => None,
         })
         .collect::<String>();
-    assert_eq!(text, "the last-call continuation reply");
-    // The CLI prompt, the thin last-call continuation, and the finalize
-    // wake (the retry re-issued without re-adding a user message): the
-    // wake's own turn lands beyond this harness's boundary scope — the
-    // engine and e2e suites pin it.
-    assert_eq!(user_texts(&engine).await.len(), 3);
-    assert!(user_texts(&engine).await[1].starts_with("[autonomous-continuation: last-call]"));
-    assert!(user_texts(&engine).await[2].starts_with("[autonomous-continuation: finalize-wake]"));
+    assert_eq!(text, "recovered reply");
+    // The CLI prompt plus the injected continuation (the retry re-issued
+    // without re-adding a user message).
+    assert_eq!(user_texts(&engine).await.len(), 2);
+    assert!(user_texts(&engine).await[1].starts_with("[autonomous-continuation]"));
     // The limit stop surfaces only through the headless exit contract:
     // no durable `autonomous_status` row.
     assert!(engine

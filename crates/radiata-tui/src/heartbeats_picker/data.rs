@@ -217,30 +217,28 @@ pub fn row_primary(entry: &HeartbeatEntry) -> String {
 }
 
 /// The activity dock's heartbeats row: the active heartbeats only (paused
-/// ones never list), soonest next fire first, each `<countdown> <label>`.
+/// ones never list) and the `scheduled` rows of another scheduler, each a
+/// next fire time and a label, soonest next fire first, each
+/// `<countdown> <label>`.
 #[must_use]
-pub fn dock_heartbeat_items(entries: &[HeartbeatEntry], now_ms: u64) -> Vec<String> {
-    let mut active: Vec<&HeartbeatEntry> = entries
+pub fn dock_heartbeat_items(
+    entries: &[HeartbeatEntry],
+    scheduled: &[(Option<&str>, String)],
+    now_ms: u64,
+) -> Vec<String> {
+    let mut rows: Vec<(Option<&str>, String)> = entries
         .iter()
         .filter(|entry| entry.job.is_active())
+        .map(|entry| (entry.job.next_run_at.as_deref(), row_primary(entry)))
+        .chain(scheduled.iter().cloned())
         .collect();
-    active.sort_by_key(|entry| {
-        entry
-            .job
-            .next_run_at
-            .as_deref()
+    rows.sort_by_key(|(next_run_at, _)| {
+        next_run_at
             .and_then(crate::agents_view_state::iso_to_unix_ms)
             .unwrap_or(i64::MAX)
     });
-    active
-        .iter()
-        .map(|entry| {
-            format!(
-                "{} {}",
-                next_run_label(entry.job.next_run_at.as_deref(), now_ms),
-                row_primary(entry)
-            )
-        })
+    rows.iter()
+        .map(|(next_run_at, label)| format!("{} {label}", next_run_label(*next_run_at, now_ms)))
         .collect()
 }
 

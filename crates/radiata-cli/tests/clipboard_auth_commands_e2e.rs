@@ -551,7 +551,6 @@ fn command_options(
     update_commands: Option<UpdateCommandsHandle>,
 ) -> radiata_tui::interactive::InteractiveOptions {
     radiata_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: socket.to_path_buf(),
         cwd: dir.to_path_buf(),
         session_dir: Some(session_dir.to_path_buf()),

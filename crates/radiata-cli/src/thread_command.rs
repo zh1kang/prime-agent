@@ -85,7 +85,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     }
     if words == ["factory-launch"] {
         let status = std::process::Command::new(
-            crate::factory_command::resolve_kernel_python().map_err(anyhow::Error::msg)?,
+            resolve_kernel_python().map_err(anyhow::Error::msg)?,
         )
         .args([
             "-I",
@@ -138,7 +138,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     }
     if let ["fsm-edit", rest @ ..] = words.as_slice() {
         let status = std::process::Command::new(
-            crate::factory_command::resolve_kernel_python().map_err(anyhow::Error::msg)?,
+            resolve_kernel_python().map_err(anyhow::Error::msg)?,
         )
         .args([
             "-I",
@@ -285,6 +285,19 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 /// digest a pa chat already distilled is reused from the cache, otherwise the
 /// chat is absorbed verbatim, by its own compaction summary, or as the
 /// offline card. `--no-llm` states that explicitly.
+/// The kernel Python (the venv is bootstrapped on first use).
+fn resolve_kernel_python() -> std::result::Result<std::path::PathBuf, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to start the CLI runtime: {error}"))?;
+    runtime
+        .block_on(radiata_core::kernel::ensure_kernel_python(
+            radiata_core::kernel::EnsureKernelPythonOptions::default(),
+        ))
+        .map_err(|error| format!("kernel python unavailable: {error:#}"))
+}
+
 fn absorb(args: &[&str]) -> Result<()> {
     let mut focus = None;
     let mut json = false;
@@ -391,6 +404,10 @@ const CAPTAIN_SOURCE: &str = concat!(
 /// import line removes it, so the Captain's own child processes do not inherit it.
 const CAPTAIN_CODE_DIR_ENV: &str = "PA_CAPTAIN_CODE_DIR";
 
+/// The environment variable that tells the Captain where the bundled skills are: beside the
+/// executable when packaged, else in the source checkout.
+const CAPTAIN_SKILLS_DIR_ENV: &str = "PA_CAPTAIN_SKILLS_DIR";
+
 /// A cached Captain module older than this, and not the current one, is removed.
 const CAPTAIN_CODE_MAX_AGE: std::time::Duration = std::time::Duration::from_hours(7 * 24);
 
@@ -412,7 +429,13 @@ fn run_captain(args: &[&str]) -> Result<()> {
     } else {
         command.args(["-c", CAPTAIN_SOURCE]);
     }
-    command.arg(std::env::current_exe()?).args(args);
+    command
+        .env(
+            CAPTAIN_SKILLS_DIR_ENV,
+            radiata_core::packages::get_bundled_skills_dir(),
+        )
+        .arg(std::env::current_exe()?)
+        .args(args);
     let status = command.status().context("Captain requires Python 3")?;
     ensure!(status.success(), "Captain exited with {status}");
     Ok(())

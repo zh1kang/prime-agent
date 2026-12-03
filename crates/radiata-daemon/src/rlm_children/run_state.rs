@@ -3,31 +3,36 @@
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+use crate::util::now_ms;
+
 #[derive(Debug)]
 pub(super) struct RunState {
     phase: RunPhase,
+    prompt: PromptPhase,
     changed: Arc<Notify>,
+    /// When the run left `Running`: a settled child's duration stops here.
+    ended_at_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum PromptPhase {
     Held,
     Released,
     Admitted,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum RunPhase {
-    Running(PromptPhase),
+    Running,
     /// A verdict landed; the settle funnel has not fired yet (the terminal
     /// notice window).
-    Verdict(RunVerdict, PromptPhase),
+    Verdict(RunVerdict),
     /// The settle funnel fired: the quiescence predicate counts the run as done.
-    Settled(RunVerdict, PromptPhase),
+    Settled(RunVerdict),
 }
 
 /// How a run ended.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) enum RunVerdict {
     Done,
     /// The failure text; `None` only on a reseeded row (a restart relists a
@@ -60,122 +65,101 @@ pub(super) enum RunEvent {
 impl RunState {
     pub(super) fn held() -> Self {
         Self {
-            phase: RunPhase::Running(PromptPhase::Held),
+            phase: RunPhase::Running,
+            prompt: PromptPhase::Held,
             changed: Arc::new(Notify::new()),
+            ended_at_ms: None,
         }
     }
 
     #[cfg(test)]
     pub(super) fn admitted() -> Self {
         Self {
-            phase: RunPhase::Running(PromptPhase::Admitted),
+            phase: RunPhase::Running,
+            prompt: PromptPhase::Admitted,
             changed: Arc::new(Notify::new()),
+            ended_at_ms: None,
         }
     }
 
     /// A row rebuilt from the spawn ledger: settled, nothing owed.
     pub(super) fn reseeded(verdict: RunVerdict) -> Self {
         Self {
-            phase: RunPhase::Settled(verdict, PromptPhase::Admitted),
+            phase: RunPhase::Settled(verdict),
+            prompt: PromptPhase::Admitted,
             changed: Arc::new(Notify::new()),
+            ended_at_ms: None,
         }
     }
 
     /// Apply one transition and return whether it changed the state; an event
-    /// that is illegal for the current prompt phase panics rather than hiding
-    /// an admission-ordering bug.
+    /// that does not apply in the current phase changes nothing.
     pub(super) fn apply(&mut self, event: RunEvent) -> bool {
-        let (next, changed) = match (self.phase.clone(), event) {
-            (RunPhase::Running(PromptPhase::Held), RunEvent::ReleasePrompt) => {
-                (RunPhase::Running(PromptPhase::Released), true)
+        let admitted = self.prompt_admitted();
+        let was_running = self.is_running();
+        let (next, changed) = match (std::mem::replace(&mut self.phase, RunPhase::Running), event) {
+            (phase, RunEvent::ReleasePrompt) => {
+                let held = matches!(self.prompt, PromptPhase::Held);
+                if held {
+                    self.prompt = PromptPhase::Released;
+                }
+                (phase, held)
             }
-            (RunPhase::Verdict(verdict, PromptPhase::Held), RunEvent::ReleasePrompt) => {
-                (RunPhase::Verdict(verdict, PromptPhase::Released), true)
+            (phase, RunEvent::PromptAdmitted) => {
+                self.prompt = PromptPhase::Admitted;
+                (phase, true)
             }
-            (RunPhase::Settled(verdict, PromptPhase::Held), RunEvent::ReleasePrompt) => {
-                (RunPhase::Settled(verdict, PromptPhase::Released), true)
-            }
-            (RunPhase::Running(PromptPhase::Released), RunEvent::PromptAdmitted) => {
-                (RunPhase::Running(PromptPhase::Admitted), true)
-            }
-            (RunPhase::Verdict(verdict, PromptPhase::Released), RunEvent::PromptAdmitted) => {
-                (RunPhase::Verdict(verdict, PromptPhase::Admitted), true)
-            }
-            (RunPhase::Settled(verdict, PromptPhase::Released), RunEvent::PromptAdmitted) => {
-                (RunPhase::Settled(verdict, PromptPhase::Admitted), true)
-            }
-            (
-                RunPhase::Running(PromptPhase::Held)
-                | RunPhase::Verdict(_, PromptPhase::Held)
-                | RunPhase::Settled(_, PromptPhase::Held),
-                RunEvent::PromptAdmitted,
-            ) => panic!("task prompt admitted before it was released"),
-            (
-                RunPhase::Running(PromptPhase::Admitted)
-                | RunPhase::Verdict(_, PromptPhase::Admitted)
-                | RunPhase::Settled(_, PromptPhase::Admitted),
-                RunEvent::PromptAdmitted,
-            ) => panic!("task prompt admitted more than once"),
-
-            (RunPhase::Running(PromptPhase::Admitted), RunEvent::IdleRead { final_turn_error }) => {
-                (
-                    RunPhase::Verdict(
-                        match final_turn_error {
-                            Some(error) => RunVerdict::Error(Some(error)),
-                            None => RunVerdict::Done,
-                        },
-                        PromptPhase::Admitted,
-                    ),
-                    true,
-                )
-            }
-            (
-                RunPhase::Running(PromptPhase::Held | PromptPhase::Released),
-                RunEvent::IdleRead { .. },
-            ) => {
-                panic!("child read idle before its task prompt was accepted")
-            }
-            (RunPhase::Running(prompt), RunEvent::Failed(error)) => (
-                RunPhase::Verdict(RunVerdict::Error(Some(error)), prompt),
+            (RunPhase::Running, RunEvent::IdleRead { final_turn_error }) if admitted => (
+                RunPhase::Verdict(match final_turn_error {
+                    Some(error) => RunVerdict::Error(Some(error)),
+                    None => RunVerdict::Done,
+                }),
                 true,
             ),
-            (RunPhase::Running(prompt), RunEvent::Cancel { reason }) => (
-                RunPhase::Verdict(RunVerdict::Cancelled(reason), prompt),
-                true,
-            ),
-            (RunPhase::Verdict(RunVerdict::Cancelled(_), prompt), RunEvent::CancelRefused) => {
-                (RunPhase::Running(prompt), true)
+            (RunPhase::Running, RunEvent::Failed(error)) => {
+                (RunPhase::Verdict(RunVerdict::Error(Some(error))), true)
             }
-            (RunPhase::Running(prompt) | RunPhase::Verdict(_, prompt), RunEvent::DeleteCancel) => {
-                (RunPhase::Verdict(deleted_by_parent(), prompt), true)
+            (RunPhase::Running, RunEvent::Cancel { reason }) => {
+                (RunPhase::Verdict(RunVerdict::Cancelled(reason)), true)
             }
-            (RunPhase::Settled(_, prompt), RunEvent::DeleteCancel) => {
-                (RunPhase::Settled(deleted_by_parent(), prompt), true)
+            (RunPhase::Verdict(RunVerdict::Cancelled(_)), RunEvent::CancelRefused) => {
+                (RunPhase::Running, true)
             }
-            (RunPhase::Verdict(verdict, prompt), RunEvent::Funnel) => {
-                (RunPhase::Settled(verdict, prompt), true)
+            (RunPhase::Running | RunPhase::Verdict(_), RunEvent::DeleteCancel) => {
+                (RunPhase::Verdict(deleted_by_parent()), true)
             }
+            (RunPhase::Settled(_), RunEvent::DeleteCancel) => {
+                (RunPhase::Settled(deleted_by_parent()), true)
+            }
+            (RunPhase::Verdict(verdict), RunEvent::Funnel) => (RunPhase::Settled(verdict), true),
             (
-                phase @ (RunPhase::Running(PromptPhase::Released | PromptPhase::Admitted)
-                | RunPhase::Verdict(_, PromptPhase::Released | PromptPhase::Admitted)
-                | RunPhase::Settled(_, PromptPhase::Released | PromptPhase::Admitted)),
-                RunEvent::ReleasePrompt,
+                phase @ RunPhase::Running,
+                RunEvent::IdleRead { .. } | RunEvent::CancelRefused | RunEvent::Funnel,
             )
-            | (phase @ RunPhase::Running(_), RunEvent::CancelRefused | RunEvent::Funnel)
             | (
-                phase @ (RunPhase::Verdict(_, _) | RunPhase::Settled(_, _)),
+                phase @ (RunPhase::Verdict(_) | RunPhase::Settled(_)),
                 RunEvent::IdleRead { .. }
                 | RunEvent::Failed(_)
                 | RunEvent::Cancel { .. }
                 | RunEvent::CancelRefused,
             )
-            | (phase @ RunPhase::Settled(_, _), RunEvent::Funnel) => (phase, false),
+            | (phase @ RunPhase::Settled(_), RunEvent::Funnel) => (phase, false),
         };
+        self.phase = next;
+        match (was_running, self.is_running()) {
+            (true, false) => self.ended_at_ms = Some(now_ms()),
+            (false, true) => self.ended_at_ms = None,
+            _ => {}
+        }
         if changed {
-            self.phase = next;
             self.changed.notify_waiters();
         }
         changed
+    }
+
+    /// When the run left `Running`, if it did (a reseeded row has no time).
+    pub(super) fn ended_at_ms(&self) -> Option<u64> {
+        self.ended_at_ms
     }
 
     pub(super) fn notifier(&self) -> Arc<Notify> {
@@ -183,21 +167,11 @@ impl RunState {
     }
 
     pub(super) fn prompt_released(&self) -> bool {
-        matches!(
-            &self.phase,
-            RunPhase::Running(PromptPhase::Released | PromptPhase::Admitted)
-                | RunPhase::Verdict(_, PromptPhase::Released | PromptPhase::Admitted)
-                | RunPhase::Settled(_, PromptPhase::Released | PromptPhase::Admitted)
-        )
+        !matches!(self.prompt, PromptPhase::Held)
     }
 
     pub(super) fn prompt_admitted(&self) -> bool {
-        matches!(
-            &self.phase,
-            RunPhase::Running(PromptPhase::Admitted)
-                | RunPhase::Verdict(_, PromptPhase::Admitted)
-                | RunPhase::Settled(_, PromptPhase::Admitted)
-        )
+        matches!(self.prompt, PromptPhase::Admitted)
     }
 
     pub(super) fn status(&self) -> &'static str {
@@ -210,18 +184,18 @@ impl RunState {
     }
 
     pub(super) fn is_running(&self) -> bool {
-        matches!(&self.phase, RunPhase::Running(_))
+        matches!(self.phase, RunPhase::Running)
     }
 
     pub(super) fn verdict(&self) -> Option<&RunVerdict> {
         match &self.phase {
-            RunPhase::Running(_) => None,
-            RunPhase::Verdict(verdict, _) | RunPhase::Settled(verdict, _) => Some(verdict),
+            RunPhase::Running => None,
+            RunPhase::Verdict(verdict) | RunPhase::Settled(verdict) => Some(verdict),
         }
     }
 
     pub(super) fn funnel_fired(&self) -> bool {
-        matches!(&self.phase, RunPhase::Settled(_, _))
+        matches!(self.phase, RunPhase::Settled(_))
     }
 
     /// The verdict's text: the failure text or the cancel reason.
@@ -240,10 +214,26 @@ fn deleted_by_parent() -> RunVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::AssertUnwindSafe;
 
     #[test]
-    fn prompt_release_is_idempotent_and_admission_is_one_shot() {
+    fn the_end_time_is_set_when_the_run_stops_running_and_cleared_on_a_refused_cancel() {
+        let mut run = RunState::admitted();
+        assert_eq!(run.ended_at_ms(), None);
+        run.apply(RunEvent::Cancel { reason: None });
+        assert!(run.ended_at_ms().is_some());
+        run.apply(RunEvent::CancelRefused);
+        assert_eq!(run.ended_at_ms(), None);
+        run.apply(RunEvent::IdleRead {
+            final_turn_error: None,
+        });
+        let ended = run.ended_at_ms();
+        assert!(ended.is_some());
+        run.apply(RunEvent::Funnel);
+        assert_eq!(run.ended_at_ms(), ended, "the funnel keeps the settle time");
+    }
+
+    #[test]
+    fn prompt_release_is_idempotent_and_admission_ends_it() {
         let mut run = RunState::held();
         assert!(run.apply(RunEvent::ReleasePrompt));
         assert!(!run.apply(RunEvent::ReleasePrompt));
@@ -253,36 +243,7 @@ mod tests {
         assert!(run.apply(RunEvent::PromptAdmitted));
         assert!(run.prompt_admitted());
         assert!(!run.apply(RunEvent::ReleasePrompt));
-        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| {
-            run.apply(RunEvent::PromptAdmitted)
-        }))
-        .is_err());
-    }
-
-    #[test]
-    fn admission_before_release_and_idle_before_admission_are_rejected() {
-        let mut held = RunState::held();
-        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| {
-            held.apply(RunEvent::PromptAdmitted)
-        }))
-        .is_err());
-
-        let mut held = RunState::held();
-        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| {
-            held.apply(RunEvent::IdleRead {
-                final_turn_error: None,
-            })
-        }))
-        .is_err());
-
-        let mut released = RunState::held();
-        released.apply(RunEvent::ReleasePrompt);
-        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| {
-            released.apply(RunEvent::IdleRead {
-                final_turn_error: None,
-            })
-        }))
-        .is_err());
+        assert!(run.prompt_admitted());
     }
 
     #[test]

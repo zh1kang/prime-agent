@@ -1,9 +1,15 @@
-//! Inspect one run state and its instances. The instance list walks with
-//! Up and Down. The document shows the realized prompt, bound inputs,
-//! captured answer, and settle outputs. Enter opens the executor's prompt
-//! template. Markdown and Mermaid use the shared terminal renderers.
-//! `o` opens the selected child's session. Esc returns to the document,
-//! then to the run diagram.
+//! The node view: one state's inspection surface for the run view. The
+//! instance list (one row per spawned child across entries) walks with
+//! ↑/↓; the selected instance's document renders the session lines, the
+//! REALIZED prompt (the exact text the executor handed the child — the
+//! template with params and bound inputs substituted), its inputs, its
+//! answer, and the entry's settle outputs — Markdown rendered with the
+//! same colored renderer the machine view's files view uses, never plain
+//! text. Enter toggles the node's TEMPLATE FILES document (today's files
+//! view, byte-for-byte the same colored rendering); `o` jumps into the
+//! selected instance's child session through the standard session open
+//! (the same chat UI every row opens); Esc steps back (files → document
+//! → diagram).
 
 use serde_json::Value;
 use std::cell::Cell;
@@ -32,6 +38,153 @@ pub struct NodeTarget {
     /// The selected instance's `(entry, index)` selector, when the
     /// instance list carried one.
     pub instance: Option<(u64, u64)>,
+}
+
+/// The node's template files (the machine's `library` payload): every
+/// file's text once, by path, and each state's file paths — the same
+/// reply the machine view's drill-in folds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeFiles {
+    pub files: Vec<(String, String)>,
+    pub state_files: Vec<(String, Vec<String>)>,
+}
+
+impl NodeFiles {
+    /// Parse the library payload's file tables; a reply without them
+    /// stays empty (the files document reports "no files recorded").
+    pub fn parse(data: &Value) -> Self {
+        let scrub = |text: &str| crate::menu_panel::scrub_controls(text);
+        let files = data
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|file| {
+                        Some((
+                            scrub(file.get("path")?.as_str()?),
+                            scrub(file.get("text")?.as_str()?),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let state_files = data
+            .get("stateFiles")
+            .or_else(|| data.get("state_files"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let state = scrub(row.get("state")?.as_str()?);
+                        let paths = row
+                            .get("paths")?
+                            .as_array()?
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(scrub)
+                            .collect();
+                        Some((state, paths))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { files, state_files }
+    }
+
+    /// The state's files, resolved to their texts.
+    fn node_files(&self, state: &str) -> Vec<(&str, &str)> {
+        self.state_files
+            .iter()
+            .find(|(id, _)| id == state)
+            .map(|(_, paths)| {
+                paths
+                    .iter()
+                    .filter_map(|path| {
+                        self.files
+                            .iter()
+                            .find(|(known, _)| known == path)
+                            .map(|(path, text)| (path.as_str(), text.as_str()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// One state's files document: the header, then each file — Markdown
+    /// rendered colored (mermaid fences as diagrams), other files as code.
+    /// `owner` names the run or machine the files belong to.
+    pub(super) fn document(
+        &self,
+        theme: &Theme,
+        width: usize,
+        state: &str,
+        owner: &str,
+    ) -> Vec<Line> {
+        let files = self.node_files(state);
+        let mut document = vec![files_header(theme, width, state, owner, files.len())];
+        if files.is_empty() {
+            document.push(vec![Span::raw("")]);
+            document.push(vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Muted, "No files recorded for this state."),
+            ]);
+        }
+        let style = MarkdownStyle::from_theme(theme);
+        let inner = width.saturating_sub(4).max(20);
+        for (path, text) in files {
+            document.push(vec![Span::raw("")]);
+            let rule = "─".repeat(inner.saturating_sub(path.chars().count() + 4).min(60));
+            document.push(vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Accent, format!("── {path} ")),
+                theme.fg_span(ThemeColor::Dim, rule),
+            ]);
+            document.push(vec![Span::raw("")]);
+            let rows: Vec<Line> = if std::path::Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext == "md")
+                || path.starts_with("MACHINE.md")
+            {
+                let mut rows = Vec::new();
+                for segment in split_mermaid_fences(text) {
+                    match segment {
+                        FileSegment::Text(prose) => {
+                            rows.extend(render_markdown(&prose, inner, &style));
+                        }
+                        FileSegment::Mermaid(source) => {
+                            rows.extend(mermaid_block_lines(theme, &source));
+                        }
+                    }
+                }
+                rows
+            } else {
+                text.lines()
+                    .map(|line| vec![theme.fg_span(ThemeColor::MdCodeBlock, line.to_string())])
+                    .collect()
+            };
+            for row in rows {
+                let mut line: Line = vec![Span::raw("  ")];
+                line.extend(row);
+                document.push(truncate_line(&line, width, ""));
+            }
+        }
+        document
+    }
+}
+
+/// The files document's header: `node: <state> · <owner> · N files`.
+fn files_header(theme: &Theme, width: usize, state: &str, owner: &str, count: usize) -> Line {
+    let mut header: Line = vec![Span::raw("  ")];
+    header.push(theme.fg_span(ThemeColor::ToolTitle, "node: "));
+    header.push(theme.fg_span(ThemeColor::Text, state.to_string()));
+    header.push(theme.fg_span(
+        ThemeColor::Muted,
+        format!(
+            " · {owner} · {count} file{}",
+            if count == 1 { "" } else { "s" }
+        ),
+    ));
+    truncate_line(&header, width, "")
 }
 
 /// One instance row (the node report's instance list).
@@ -123,6 +276,12 @@ impl NodeDocument {
                 .map(scrub)
                 .filter(|text| !text.is_empty())
         };
+        let raw_text = |field: &str| {
+            instance
+                .and_then(|instance| instance.get(field))
+                .and_then(Value::as_str)
+                .map(scrub)
+        };
         let flag = |field: &str| {
             instance
                 .and_then(|instance| instance.get(field))
@@ -130,13 +289,34 @@ impl NodeDocument {
                 .unwrap_or(false)
         };
         let entry_flag = |field: &str| entry.get(field).and_then(Value::as_bool).unwrap_or(false);
+        // A preview trimmed to nothing still carries its flag: keep the
+        // empty section so the view can show the truncation warning instead
+        // of hiding the field.
+        let preview = |field: &str, truncated: &str| {
+            let value = raw_text(field);
+            if value.as_ref().is_some_and(|value| !value.is_empty()) || flag(truncated) {
+                Some(value.unwrap_or_default())
+            } else {
+                None
+            }
+        };
+        let entry_text = |field: &str| {
+            entry
+                .get(field)
+                .and_then(Value::as_str)
+                .map(scrub)
+                .filter(|text| !text.is_empty())
+        };
         let number = |field: &str| {
             instance
                 .and_then(|instance| instance.get(field))
                 .and_then(Value::as_u64)
         };
         let outputs = match entry.get("outputs") {
-            Some(Value::String(outputs)) => Some(scrub(outputs)).filter(|text| !text.is_empty()),
+            Some(Value::String(outputs)) => {
+                let outputs = scrub(outputs);
+                (!outputs.is_empty() || entry_flag("outputsTruncated")).then_some(outputs)
+            }
             None | Some(Value::Null) => None,
             Some(_) => return None,
         };
@@ -161,9 +341,9 @@ impl NodeDocument {
             session_dir: text("sessionDir"),
             prompt: text("prompt").unwrap_or_default(),
             prompt_truncated: flag("promptTruncated"),
-            inputs: text("inputs"),
+            inputs: preview("inputs", "inputsTruncated"),
             inputs_truncated: flag("inputsTruncated"),
-            answer: text("answer"),
+            answer: preview("answer", "answerTruncated"),
             answer_truncated: flag("answerTruncated"),
             provisional: flag("provisional"),
             capture_failed: flag("captureFailed"),
@@ -171,13 +351,23 @@ impl NodeDocument {
             outputs_truncated: entry_flag("outputsTruncated"),
             output_errors,
             output_errors_truncated: entry_flag("outputErrorsTruncated"),
-            error: text("error"),
+            // A binding failure before any instance exists records its
+            // diagnostic on the entry, not on an instance. Never borrow it
+            // for an existing instance: a foreach entry carries the failed
+            // sibling's error while its other instances stay healthy.
+            error: text("error").or_else(|| {
+                if instance.is_none() {
+                    entry_text("error")
+                } else {
+                    None
+                }
+            }),
         })
     }
 }
 
 /// The node view's state: the run + state it inspects, the instance
-/// list, the selected instance's document, the prompt template, and the
+/// list, the selected instance's document, the template files, and the
 /// scrolls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeView {
@@ -191,11 +381,17 @@ pub struct NodeView {
     never_entered: bool,
     pub scroll: usize,
     pub error: Option<String>,
-    /// The executor's prompt template before input substitution.
-    pub template: Option<String>,
-    pub template_truncated: bool,
-    template_open: bool,
-    template_scroll: usize,
+    /// The template-files fetch's failure, independent of the node document.
+    files_error: Option<String>,
+    /// The node's template files (the `library` payload): `None` until
+    /// the fetch lands.
+    pub files: Option<NodeFiles>,
+    files_open: bool,
+    files_scroll: usize,
+    /// The active session a template-files fetch is out on: the run's
+    /// refresh sends no second one there. A reattach's new active session
+    /// drops the old fetch's reply, so it fetches again.
+    files_request_session: Option<String>,
     request_epoch: Option<u64>,
     requested_selector: Option<(u64, u64)>,
     last_viewport: Cell<Option<(usize, usize)>>,
@@ -214,10 +410,11 @@ impl NodeView {
             never_entered: false,
             scroll: 0,
             error: None,
-            template: None,
-            template_truncated: false,
-            template_open: false,
-            template_scroll: 0,
+            files_error: None,
+            files: None,
+            files_open: false,
+            files_scroll: 0,
+            files_request_session: None,
             request_epoch: None,
             requested_selector: None,
             last_viewport: Cell::new(None),
@@ -272,13 +469,11 @@ impl NodeView {
             never_entered,
             scroll: 0,
             error: None,
-            template: data.get("template").and_then(Value::as_str).map(scrub),
-            template_truncated: data
-                .get("templateTruncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            template_open: false,
-            template_scroll: 0,
+            files_error: None,
+            files: None,
+            files_open: false,
+            files_scroll: 0,
+            files_request_session: None,
             request_epoch: None,
             requested_selector: None,
             last_viewport: Cell::new(None),
@@ -319,7 +514,8 @@ impl NodeView {
     /// Fold one `node` reply into the open view: the instance list and
     /// the document replace theirs, the selection follows its instance
     /// when present, the scroll survives refreshes of the same instance,
-    /// and the prompt template refreshes with the document. An empty entry leaves no instance selected.
+    /// and the files document (fetched separately) survives. An empty
+    /// entry leaves no instance selected.
     /// A malformed reply keeps the last good document and reports on the
     /// error row instead.
     pub fn merge_reply(&mut self, data: &Value) {
@@ -335,18 +531,16 @@ impl NodeView {
         self.instances = reply.instances;
         self.document = reply.document;
         self.never_entered = reply.never_entered;
-        self.template = reply.template;
-        self.template_truncated = reply.template_truncated;
         self.selected = self.document.as_ref().and_then(|document| {
             let (entry, index) = (document.entry?, document.index?);
             self.instances
                 .iter()
                 .position(|row| row.entry == Some(entry) && row.index == Some(index))
         });
+        self.error = None;
         if selection_changed {
             self.scroll_to_selected(self.last_viewport.get().map_or(0, |size| size.1));
         }
-        self.error = None;
     }
 
     /// Move the walk to another instance: it drops the fetch the previous
@@ -355,10 +549,10 @@ impl NodeView {
     /// good reply.
     fn move_selection(&mut self, selected: Option<usize>, viewport_rows: usize) {
         self.selected = selected;
-        self.scroll_to_selected(viewport_rows);
         self.request_epoch = None;
         self.requested_selector = None;
         self.error = None;
+        self.scroll_to_selected(viewport_rows);
     }
 
     fn scroll_to_selected(&mut self, viewport_rows: usize) {
@@ -378,18 +572,6 @@ impl NodeView {
         self.request_epoch.is_some()
     }
 
-    /// Retire the request one delivery answered, when no newer fetch
-    /// replaced it. A rebind can move the view to another session while a
-    /// fetch is in flight, so that reply can never land; its epoch would
-    /// otherwise stay set and every later refresh would skip the view. The
-    /// requested selector stays: the retry must fetch the instance the
-    /// user opened, not the latest one.
-    pub fn retire_request(&mut self, request_epoch: u64) {
-        if self.request_epoch == Some(request_epoch) {
-            self.request_epoch = None;
-        }
-    }
-
     /// Apply a node-document reply only if no newer instance fetch replaced it.
     pub fn apply_request_result(
         &mut self,
@@ -402,22 +584,48 @@ impl NodeView {
         self.request_epoch = None;
         match result {
             Ok(data) => self.merge_reply(&data),
-            Err(message) => self.set_error(message),
+            Err(message) => self.set_error(&message),
         }
         true
     }
 
     /// Record the node fetch's failure on the error row (the last good
     /// document stays).
-    pub fn set_error(&mut self, message: String) {
-        self.error = Some(crate::menu_panel::scrub_controls(&message));
+    pub fn set_error(&mut self, message: &str) {
+        self.error = Some(crate::menu_panel::scrub_controls(message));
     }
 
-    /// One Esc: the template document closes first (back to the instance
+    /// Fold the template-files fetch (the machine's `library` payload)
+    /// into the view.
+    pub fn set_files(&mut self, files: NodeFiles) {
+        self.files = Some(files);
+        self.files_error = None;
+        self.files_request_session = None;
+    }
+
+    /// Record a template-files fetch failure without replacing the node's
+    /// own document error or last good file snapshot.
+    pub fn set_files_error(&mut self, message: &str) {
+        self.files_error = Some(crate::menu_panel::scrub_controls(message));
+        self.files_request_session = None;
+    }
+
+    /// Whether the view still needs its template files and no fetch for
+    /// them is out on `active_session_id`.
+    pub fn wants_files(&self, active_session_id: &str) -> bool {
+        self.files.is_none() && self.files_request_session.as_deref() != Some(active_session_id)
+    }
+
+    /// Record that a template-files fetch went out on `active_session_id`.
+    pub fn mark_files_requested(&mut self, active_session_id: &str) {
+        self.files_request_session = Some(active_session_id.to_string());
+    }
+
+    /// One Esc: the files document closes first (back to the instance
     /// document); the caller closes the view when this returns `false`.
     pub fn step_back(&mut self) -> bool {
-        if self.template_open {
-            self.template_open = false;
+        if self.files_open {
+            self.files_open = false;
             return true;
         }
         false
@@ -426,20 +634,21 @@ impl NodeView {
     /// One key press. Returns `true` when the view handled it.
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager, viewport_rows: usize) -> bool {
         if kb.matches(key, "tui.select.confirm") {
-            // Enter toggles the executor's prompt template.
-            self.template_open = !self.template_open;
-            self.template_scroll = 0;
+            // Enter toggles the template-files document (the machine
+            // view's own files surface, colored as today).
+            self.files_open = !self.files_open;
+            self.files_scroll = 0;
             return true;
         }
         let up = kb.matches(key, "tui.select.up");
         let down = kb.matches(key, "tui.select.down");
         let page_up = kb.matches(key, "tui.select.pageUp");
         let page_down = kb.matches(key, "tui.select.pageDown");
-        if self.template_open {
+        if self.files_open {
             let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
             let width = self.last_viewport.get().map_or(0, |size| size.0);
-            let total = self.template_document(&theme, width).len();
-            let visible = visible_rows(viewport_rows, self.error.is_some());
+            let total = self.files_document(&theme, width).len();
+            let visible = visible_rows(viewport_rows, self.files_error.is_some());
             let step = if page_up || page_down { visible } else { 1 };
             let delta = if up || page_up {
                 -(step as isize)
@@ -449,9 +658,9 @@ impl NodeView {
                 return false;
             };
             let max_scroll = total.saturating_sub(visible);
-            self.template_scroll = self.template_scroll.min(max_scroll);
-            self.template_scroll =
-                (self.template_scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
+            self.files_scroll = self.files_scroll.min(max_scroll);
+            self.files_scroll =
+                (self.files_scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
             return true;
         }
         if up {
@@ -622,17 +831,21 @@ impl NodeView {
         rows.push(vec![Span::raw("")]);
         section(&mut rows, "realized prompt");
         if document.prompt.is_empty() {
-            let text = if document.entry.is_some()
-                && document.index.is_none()
-                && matches!(document.status.as_str(), "done" | "error" | "cancelled")
-            {
-                "    (the entry settled without creating an instance)"
-            } else if document.capture_failed {
-                "    (the answer capture failed; no realized prompt is available)"
+            if document.prompt_truncated {
+                plain_line(&mut rows, theme, "    … (truncated)", ThemeColor::Warning);
             } else {
-                "    (not yet entered — nothing realized)"
-            };
-            plain_line(&mut rows, theme, text, ThemeColor::Muted);
+                let text = if document.entry.is_some()
+                    && document.index.is_none()
+                    && matches!(document.status.as_str(), "done" | "error" | "cancelled")
+                {
+                    "    (the entry settled without creating an instance)"
+                } else if document.capture_failed {
+                    "    (the answer capture failed; no realized prompt is available)"
+                } else {
+                    "    (not yet entered — nothing realized)"
+                };
+                plain_line(&mut rows, theme, text, ThemeColor::Muted);
+            }
         } else {
             markdown(&mut rows, &document.prompt);
             if document.prompt_truncated {
@@ -689,46 +902,36 @@ impl NodeView {
         if let Some(error) = &document.error {
             rows.push(vec![Span::raw("")]);
             section(&mut rows, "error");
-            plain_line(&mut rows, theme, &format!("    {error}"), ThemeColor::Error);
+            for line in error.lines() {
+                let styled = if let Some(theme) = theme {
+                    vec![theme.fg_span(ThemeColor::Error, format!("    {line}"))]
+                } else {
+                    vec![Span::raw(format!("    {line}"))]
+                };
+                rows.extend(wrap_line(&styled, width));
+            }
         }
         rows
     }
 
-    /// The run's prompt template, before input substitution.
-    fn template_document(&self, theme: &Theme, width: usize) -> Vec<Line> {
-        let mut document = vec![
-            vec![
-                Span::raw("  "),
-                theme.fg_span(ThemeColor::ToolTitle, "prompt template"),
-            ],
-            vec![],
-        ];
-        let Some(template) = &self.template else {
-            document.push(vec![theme.fg_span(
-                ThemeColor::Muted,
-                if self.document.is_none() && !self.never_entered && self.error.is_none() {
-                    "Loading template…"
-                } else {
-                    "This state has no prompt template."
-                },
-            )]);
-            return document;
+    /// The node's template files: the machine drill-in's files document,
+    /// or a loading row until the fetch lands.
+    fn files_document(&self, theme: &Theme, width: usize) -> Vec<Line> {
+        let owner = if self.run_name.is_empty() {
+            &self.run_id
+        } else {
+            &self.run_name
         };
-        let style = MarkdownStyle::from_theme(theme);
-        let inner = width.saturating_sub(4).max(1);
-        for segment in split_mermaid_fences(template) {
-            let rows = match segment {
-                FileSegment::Text(prose) => render_markdown(&prose, inner, &style),
-                FileSegment::Mermaid(source) => mermaid_block_lines(theme, &source),
-            };
-            for row in rows {
-                let mut line = vec![Span::raw("  ")];
-                line.extend(row);
-                document.push(truncate_line(&line, width, ""));
-            }
+        if let Some(files) = &self.files {
+            return files.document(theme, width, &self.state_id, owner);
         }
-        if self.template_truncated {
-            document.push(vec![theme.fg_span(ThemeColor::Warning, "… (truncated)")]);
+        let mut document = vec![files_header(theme, width, &self.state_id, owner, 0)];
+        if self.files_error.is_none() {
+            document.push(vec![Span::raw("")]);
+            document.push(vec![
+                Span::raw("  "),
+                theme.fg_span(ThemeColor::Muted, "Loading files…"),
+            ]);
         }
         document
     }
@@ -749,7 +952,9 @@ impl NodeView {
             format!(
                 " · {}",
                 if self.run_name.is_empty() {
-                    self.run_id.clone()
+                    // The run id is kept raw for daemon round-tripping; a
+                    // header is user-facing text, so it is scrubbed here.
+                    crate::menu_panel::scrub_controls(&self.run_id)
                 } else {
                     self.run_name.clone()
                 }
@@ -759,12 +964,16 @@ impl NodeView {
         self.last_viewport.set(Some((width, viewport_rows)));
         let inner_width = width.saturating_sub(4).max(1);
 
-        let (document, scroll) = if self.template_open {
-            (self.template_document(theme, width), self.template_scroll)
+        let (document, scroll) = if self.files_open {
+            (self.files_document(theme, width), self.files_scroll)
         } else {
             (self.document_lines(Some(theme), inner_width), self.scroll)
         };
-        let error = self.error.as_ref();
+        let error = if self.files_open {
+            self.files_error.as_ref()
+        } else {
+            self.error.as_ref()
+        };
         let error_rows = usize::from(error.is_some());
         let visible = visible_rows(viewport_rows, error.is_some());
         let scroll = scroll.min(document.len().saturating_sub(visible));
@@ -805,14 +1014,14 @@ impl NodeView {
             key("tui.select.pageDown", "PgDn")
         );
         let esc = key("tui.select.cancel", "Esc");
-        if self.template_open {
+        if self.files_open {
             return format!(
                 "{arrows}/{pages} scroll · {}/{esc} back to node document",
                 key("tui.select.confirm", "Enter")
             );
         }
         format!(
-            "{arrows} instance · {pages} scroll · {} template · o open session · {esc} back",
+            "{arrows} instance · {pages} scroll · {} files · o open session · {esc} back",
             key("tui.select.confirm", "Enter")
         )
     }
@@ -874,6 +1083,19 @@ mod tests {
     }
 
     #[test]
+    fn a_move_scrolls_for_the_window_without_the_error_it_clears() {
+        let mut node = NodeView::parse_reply("run", "worker", &reply_with_instances(30)).unwrap();
+        let kb = KeybindingsManager::new();
+        for _ in 0..19 {
+            assert!(node.handle_key("down", &kb, 12));
+        }
+        node.set_error("stale fetch");
+        assert!(node.handle_key("down", &kb, 12));
+        assert!(node.error.is_none());
+        assert_eq!(node.scroll, 20 - (visible_rows(12, false) - 1));
+    }
+
+    #[test]
     fn page_up_clamps_after_refresh_or_a_larger_viewport() {
         let mut reply = reply_with_instances(1);
         reply["instance"]["prompt"] = json!("long row\n".repeat(200));
@@ -902,30 +1124,34 @@ mod tests {
     }
 
     #[test]
-    fn template_page_up_moves_from_the_clamped_end_after_refresh_or_resize() {
+    fn files_page_up_moves_from_the_clamped_end_after_refresh_or_resize() {
         let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
         let kb = KeybindingsManager::new();
         for refresh in [false, true] {
-            let mut reply = reply_with_instances(1);
-            reply["template"] = json!("# template row\n".repeat(100));
-            let mut node = NodeView::parse_reply("run", "worker", &reply).unwrap();
+            let mut node =
+                NodeView::parse_reply("run", "worker", &reply_with_instances(1)).unwrap();
+            node.set_files(NodeFiles {
+                files: vec![("prompt.md".to_string(), "# file row\n".repeat(100))],
+                state_files: vec![("worker".to_string(), vec!["prompt.md".to_string()])],
+            });
             assert!(node.handle_key("enter", &kb, 12));
             node.render(&theme, 80, &kb, 12);
-            node.template_scroll =
-                node.template_document(&theme, 80).len() - visible_rows(12, false);
+            node.files_scroll = node.files_document(&theme, 80).len() - visible_rows(12, false);
             if refresh {
-                reply["template"] = json!("# template row\n".repeat(40));
-                node.merge_reply(&reply);
+                node.set_files(NodeFiles {
+                    files: vec![("prompt.md".to_string(), "# file row\n".repeat(40))],
+                    state_files: vec![("worker".to_string(), vec!["prompt.md".to_string()])],
+                });
             }
             let viewport_rows = 30;
             node.render(&theme, 80, &kb, viewport_rows);
             let visible = visible_rows(viewport_rows, false);
             let end = node
-                .template_document(&theme, 80)
+                .files_document(&theme, 80)
                 .len()
                 .saturating_sub(visible);
             assert!(node.handle_key("pageup", &kb, viewport_rows));
-            assert_eq!(node.template_scroll, end.saturating_sub(visible));
+            assert_eq!(node.files_scroll, end.saturating_sub(visible));
         }
     }
 
@@ -952,15 +1178,120 @@ mod tests {
     }
 
     #[test]
-    fn template_back_hint_matches_the_document_return_target() {
+    fn long_daemon_errors_wrap_instead_of_clipping_their_tail() {
+        let error = format!(
+            "Traceback (most recent call last):\n{}ValueError: terminal_error_tail_marker",
+            "  File \"worker.py\", line 1, in <module>\n".repeat(8)
+        );
         let mut reply = reply_with_instances(1);
-        reply["template"] = json!("template body");
-        let mut node = NodeView::parse_reply("run", "worker", &reply).unwrap();
+        reply["instance"]["error"] = json!(error);
+        let node = NodeView::parse_reply("run", "worker", &reply).unwrap();
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let text = node
+            .render(&theme, 40, &KeybindingsManager::new(), 200)
+            .into_iter()
+            .flatten()
+            .map(|span| span.content)
+            .collect::<String>();
+        assert!(
+            text.contains("terminal_error_tail_marker"),
+            "the error tail was clipped: {text}"
+        );
+    }
+
+    #[test]
+    fn node_fetch_errors_render_without_terminal_controls() {
+        let mut node = NodeView::loading("run", "worker");
+        node.set_error("fetch failed\u{1b}]52;c;ZXZpbA==\u{7}");
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let text = node
+            .render(&theme, 80, &KeybindingsManager::new(), 12)
+            .into_iter()
+            .flatten()
+            .map(|span| span.content)
+            .collect::<String>();
+        assert!(text.contains("Error: fetch failed"), "{text:?}");
+        assert!(!text.contains(['\u{1b}', '\u{7}']), "{text:?}");
+    }
+
+    #[test]
+    fn a_healthy_instance_does_not_borrow_the_entry_error() {
+        let reply = json!({
+            "state": {"instances": [{"entry": 0, "index": 1, "status": "done"}]},
+            "entry": {"index": 0, "status": "error", "error": "sibling 0 failed"},
+            "instance": {"entry": 0, "index": 1, "status": "done", "prompt": "healthy"},
+        });
+        let node = NodeView::parse_reply("run", "worker", &reply).unwrap();
+        assert_eq!(node.document.as_ref().unwrap().error, None);
+    }
+
+    #[test]
+    fn an_entry_error_reaches_the_document_without_an_instance() {
+        let reply = json!({
+            "state": {"instances": []},
+            "entry": {
+                "index": 3,
+                "status": "error",
+                "error": "input 'items' from state 'src' is unavailable",
+            },
+            "instance": null,
+        });
+        let node = NodeView::parse_reply("run", "worker", &reply).unwrap();
+        assert_eq!(
+            node.document.as_ref().unwrap().error.as_deref(),
+            Some("input 'items' from state 'src' is unavailable")
+        );
+        let text = node
+            .document_lines(None, 80)
+            .into_iter()
+            .flatten()
+            .map(|span| span.content)
+            .collect::<String>();
+        assert!(text.contains("is unavailable"), "{text}");
+    }
+
+    #[test]
+    fn previews_truncated_to_empty_keep_their_sections_and_warnings() {
+        let reply = json!({
+            "state": {"instances": [{"entry": 0, "index": 0, "status": "done"}]},
+            "entry": {"index": 0, "status": "done", "outputs": "", "outputsTruncated": true},
+            "instance": {
+                "index": 0, "status": "done",
+                "prompt": "", "promptTruncated": true,
+                "inputs": "", "inputsTruncated": true,
+                "answer": "", "answerTruncated": true,
+            },
+        });
+        let node = NodeView::parse_reply("run", "worker", &reply).unwrap();
+        let document = node.document.as_ref().unwrap();
+        assert_eq!(document.inputs.as_deref(), Some(""));
+        assert_eq!(document.answer.as_deref(), Some(""));
+        assert_eq!(document.outputs.as_deref(), Some(""));
+        let text = node
+            .document_lines(None, 80)
+            .into_iter()
+            .flatten()
+            .map(|span| span.content)
+            .collect::<String>();
+        for section in ["realized prompt", "inputs", "answer", "outputs"] {
+            assert!(text.contains(section), "missing {section}: {text}");
+        }
+        assert!(!text.contains("not yet entered"), "{text}");
+        assert_eq!(text.matches("truncated").count(), 4, "{text}");
+    }
+
+    #[test]
+    fn files_back_hint_matches_the_document_return_target() {
+        let mut node = NodeView::parse_reply("run", "worker", &reply_with_instances(1)).unwrap();
+        node.set_files(NodeFiles {
+            files: vec![("prompt.md".to_string(), "file body".to_string())],
+            state_files: vec![("worker".to_string(), vec!["prompt.md".to_string()])],
+        });
         let kb = KeybindingsManager::new();
         let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
         assert!(node.handle_key("enter", &kb, 20));
-        let template_rows = node.render(&theme, 160, &kb, 20);
-        let hint = template_rows
+        let files_rows = node.render(&theme, 160, &kb, 20);
+        let hint = files_rows
             .last()
             .unwrap()
             .iter()
@@ -975,7 +1306,7 @@ mod tests {
             .map(|span| span.content)
             .collect::<String>();
         assert!(document.contains("old prompt"));
-        assert!(!document.contains("template body"));
+        assert!(!document.contains("file body"));
         assert!(!node.step_back());
     }
 
@@ -1052,36 +1383,6 @@ mod tests {
     }
 
     #[test]
-    fn node_refresh_loads_the_template_after_a_failed_request() {
-        let mut node = NodeView::loading("run", "worker");
-        node.set_request_epoch(1, None);
-        assert!(node.apply_request_result(1, Err("request failed".to_string())));
-        node.set_request_epoch(2, None);
-        assert!(node.apply_request_result(
-            2,
-            Ok(json!({
-                "state": {"instances": []},
-                "entry": null,
-                "instance": null,
-                "template": "# Bound {input}",
-                "templateTruncated": true,
-            }))
-        ));
-        assert_eq!(node.template.as_deref(), Some("# Bound {input}"));
-        assert!(node.template_truncated);
-        assert!(node.error.is_none());
-        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-        let text = node
-            .template_document(&theme, 80)
-            .into_iter()
-            .flatten()
-            .map(|span| span.content)
-            .collect::<String>();
-        assert!(text.contains("Bound {input}"));
-        assert!(text.contains("truncated"));
-    }
-
-    #[test]
     fn refreshing_the_same_instance_preserves_document_scroll() {
         let mut reply = json!({
             "state": {"instances": [
@@ -1152,7 +1453,7 @@ mod tests {
         let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
         let keybindings = KeybindingsManager::new();
         let content = format!("{}tail marker", "body row\n".repeat(20));
-        for template_open in [false, true] {
+        for files_open in [false, true] {
             for with_error in [false, true] {
                 for viewport_rows in [6, 8, 12] {
                     let mut node = NodeView::loading("run", "worker");
@@ -1161,11 +1462,18 @@ mod tests {
                         outputs: Some(content.clone()),
                         ..NodeDocument::default()
                     });
-                    node.template = Some(content.clone());
+                    node.set_files(NodeFiles {
+                        files: vec![("prompt.md".to_string(), content.clone())],
+                        state_files: vec![("worker".to_string(), vec!["prompt.md".to_string()])],
+                    });
                     if with_error {
-                        node.set_error("refresh failed".to_string());
+                        if files_open {
+                            node.set_files_error("refresh failed");
+                        } else {
+                            node.set_error("refresh failed");
+                        }
                     }
-                    node.template_open = template_open;
+                    node.files_open = files_open;
                     node.render(&theme, 80, &keybindings, viewport_rows);
                     for _ in 0..50 {
                         assert!(node.handle_key("pagedown", &keybindings, viewport_rows));
@@ -1178,7 +1486,7 @@ mod tests {
                         .collect::<String>();
                     assert!(
                         text.contains("tail marker"),
-                        "tail inaccessible: template={template_open}, error={with_error}, rows={viewport_rows}"
+                        "tail inaccessible: files={files_open}, error={with_error}, rows={viewport_rows}"
                     );
                     if with_error {
                         assert!(text.contains("refresh failed"));
@@ -1230,7 +1538,7 @@ mod tests {
         let mut node = NodeView::loading("run", "worker");
         assert!(document_text(&node).contains("loading…"));
         assert!(!document_text(&node).contains("no instances were created"));
-        node.set_error("request failed".to_string());
+        node.set_error("request failed");
         assert!(!document_text(&node).contains("no instances were created"));
         assert!(!document_text(&node).contains("loading…"));
         node.error = None;
@@ -1259,15 +1567,15 @@ mod tests {
     }
 
     #[test]
-    fn retiring_a_superseded_request_drops_only_its_own_epoch() {
+    fn a_files_fetch_in_flight_holds_the_next_one() {
         let mut node = NodeView::loading("run", "worker");
-        node.set_request_epoch(1, Some((0, 1)));
-        node.set_request_epoch(2, Some((0, 2)));
-        node.retire_request(1);
-        assert!(node.request_in_flight());
-        node.retire_request(2);
-        assert!(!node.request_in_flight());
-        // The retry still asks for the instance the request named.
-        assert_eq!(node.target().instance, Some((0, 2)));
+        assert!(node.wants_files("s1"));
+        node.mark_files_requested("s1");
+        assert!(!node.wants_files("s1"), "one fetch at a time");
+        node.set_files_error("library request failed");
+        assert!(node.wants_files("s1"), "a failed fetch may retry");
+        node.mark_files_requested("s1");
+        node.set_files(NodeFiles::default());
+        assert!(!node.wants_files("s1"), "landed files need no fetch");
     }
 }

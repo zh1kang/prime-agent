@@ -327,33 +327,9 @@ pub(crate) const LOADER_FRAMES: [&str; 10] = [
     "\u{2807}", "\u{280f}",
 ];
 
-/// Calm, slow-breathing waiting indicator frames (4x slower than `LOADER_FRAMES`) so
-/// waiting on a model, tool, subagent, or external response is visually distinct from thinking.
-pub(crate) const WAITING_FRAMES: [&str; 4] = ["\u{25cc}", "\u{25cb}", "\u{25ce}", "\u{25cb}"];
-
 /// The working pulse icon frames (250ms interval): the shared "still working"
 /// marker across the agents view, the subagent tray, and tool markers.
 pub const WORKING_ICON_FRAMES: [&str; 4] = ["\u{25c7}", "\u{25c8}", "\u{25c6}", "\u{25c8}"];
-
-/// A 2x2 pixel that fills one corner at a time. Writing uses this.
-pub const PIXEL_GRID_FRAMES: [&str; 4] = ["\u{2596}", "\u{2598}", "\u{259d}", "\u{2597}"];
-
-/// A one-pixel scan. Executing uses this.
-pub const PIXEL_SCAN_FRAMES: [&str; 4] = ["\u{2581}", "\u{2582}", "\u{2583}", "\u{2582}"];
-
-/// Glyph and color for one loader frame. Thinking keeps the braille spinner,
-/// waiting keeps the slow ring, and writing / executing use the pixel sets.
-fn loader_glyph(working: &WorkingState, frame: usize) -> &'static str {
-    if working.is_waiting() {
-        WAITING_FRAMES[(frame / 4) % WAITING_FRAMES.len()]
-    } else if working.activity == "Writing" {
-        PIXEL_GRID_FRAMES[frame % PIXEL_GRID_FRAMES.len()]
-    } else if working.activity == "Executing" {
-        PIXEL_SCAN_FRAMES[frame % PIXEL_SCAN_FRAMES.len()]
-    } else {
-        LOADER_FRAMES[frame % LOADER_FRAMES.len()]
-    }
-}
 
 #[must_use]
 pub fn working_icon_frame(frame: usize) -> &'static str {
@@ -599,8 +575,7 @@ fn render_thinking_block(
 }
 
 /// The working loader rows (TS `Loader.render`: `["", spinner + message]`).
-/// Active generation/execution uses the fast accent braille spinner; `Waiting` uses
-/// the slower amber breathing ring (`WAITING_FRAMES`) so the two states read distinctly.
+/// Every state uses the braille spinner; `Waiting` paints it in the warning color.
 #[must_use]
 pub fn render_loader(
     working: &WorkingState,
@@ -609,7 +584,7 @@ pub fn render_loader(
     width: usize,
 ) -> Vec<Line> {
     let muted = theme.fg_style(ThemeColor::Muted);
-    let spinner = loader_glyph(working, frame);
+    let spinner = LOADER_FRAMES[frame % LOADER_FRAMES.len()];
     let spinner_style = if working.is_waiting() {
         theme.fg_style(ThemeColor::Warning)
     } else {

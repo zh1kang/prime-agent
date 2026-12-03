@@ -35,10 +35,6 @@ impl AgentSessionEngine {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.threshold_checks_enabled
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        // Each new run (one prompt wait) may mint its own finalize wake at
-        // budget exhaustion; a run admitted as the wake text keeps the spent
-        // flag, so the wake cannot chain into itself.
-        self.arm_finalize_wake(&prompt);
         // Whether a loop-boundary frame already passed in this item: the
         // worker's run-opening frames are the first run's, so the engine
         // forwards the later runs' opening frames.
@@ -72,10 +68,8 @@ impl AgentSessionEngine {
             let turn = self.run_model_turn(admission, &prompt, &boundary_passed, aborted, emit);
             match turn {
                 TurnResult::Message(_assistant) => {
-                    // A settled non-error turn resets the overflow state and
-                    // counts into the auto-refine review's turn line.
+                    // A settled non-error turn resets the overflow state.
                     self.reset_overflow_recovery();
-                    self.note_settled_turn_since_auto_refine_review();
                     // A parked session that completes a model call has its quota back:
                     // clear the park and resume; an early success queues a marker so the
                     // interrupted task continues.
@@ -212,28 +206,6 @@ impl AgentSessionEngine {
             emit(EngineEvent::Done(Ok(())));
             return;
         }
-    }
-
-    /// Arm the run's finalize wake: each new prompt wait may mint one wake at
-    /// budget exhaustion, except a run admitted as the wake itself (the
-    /// spent flag stays, so the wake cannot chain into itself).
-    pub(in crate::agent_engine) fn arm_finalize_wake(&self, prompt: &TurnPrompt) {
-        let is_wake = match prompt {
-            TurnPrompt::User { text, .. } => {
-                text.starts_with(radiata_core::autonomous::AUTONOMOUS_FINALIZE_WAKE_PREFIX)
-            }
-            TurnPrompt::Injected(row) => row
-                .content
-                .text()
-                .starts_with(radiata_core::autonomous::AUTONOMOUS_FINALIZE_WAKE_PREFIX),
-        };
-        if is_wake {
-            return;
-        }
-        self.runtime.block_on(async {
-            let mut state = self.autonomous.lock().await;
-            state.finalize_wake_used = false;
-        });
     }
 
     /// The hosted session's agent loop, building the session on first use.

@@ -518,8 +518,8 @@ pub fn builtin_models() -> Vec<Model> {
             true,
         ),
         make_model(
-            "gemini-4-argon",
-            "Gemini 4 Argon",
+            "gemini-4-carbon",
+            "Gemini 4 Carbon",
             &["low", "medium", "high"],
             true,
         ),
@@ -527,24 +527,6 @@ pub fn builtin_models() -> Vec<Model> {
             "gemini-4-hydrogen",
             "Gemini 4 Hydrogen",
             &["low", "medium", "high", "xhigh"],
-            false,
-        ),
-        make_model(
-            "gemini-pro-orchestrator-neon",
-            "Orchestrator (Neon)",
-            &[],
-            false,
-        ),
-        make_model(
-            "gemini-pro-orchestrator-g1-pro",
-            "Orchestrator (Argon)",
-            &[],
-            false,
-        ),
-        make_model(
-            "gemini-3.8-flash",
-            "Gemini 3.8 Flash",
-            &["low", "medium", "high"],
             false,
         ),
         make_model(
@@ -559,7 +541,6 @@ pub fn builtin_models() -> Vec<Model> {
             &["low", "medium", "high"],
             false,
         ),
-        make_model("gpt-oss-120b", "GPT-OSS 120B", &["medium"], false),
     ]
 }
 
@@ -648,7 +629,7 @@ pub fn parse_models_output(raw: &str) -> Vec<Model> {
             let label = labels.remove(&id).unwrap_or_else(|| id.clone());
             let mut levels = efforts.remove(&id).unwrap_or_default();
             levels.sort_by_key(|s| rank(s));
-            let featured = matches!(id.as_str(), "gemini-4-neon" | "gemini-4-argon");
+            let featured = matches!(id.as_str(), "gemini-4-neon" | "gemini-4-carbon");
             make_model(&id, &label, &levels, featured)
         })
         .collect()
@@ -2252,8 +2233,8 @@ gemini-4-neon-high              Gemini 4 Neon (High)\n\
 gemini-4-neon-xhigh             Gemini 4 Neon (XHigh)\n\
 gemini-4-neon-medium            Gemini 4 Neon (Medium)\n\
 gemini-4-neon-low               Gemini 4 Neon (Low)\n\
-gemini-4-argon-high             Gemini 4 Argon (High)\n\
-gemini-4-argon-low              Gemini 4 Argon (Low)\n\
+gemini-4-carbon-high            Gemini 4 Carbon (High)\n\
+gemini-4-carbon-low             Gemini 4 Carbon (Low)\n\
 gemini-pro-orchestrator-neon    Orchestrator (Neon)\n";
         let parsed = parse_models_output(raw);
         assert_eq!(parsed.len(), 3);
@@ -2302,11 +2283,17 @@ gemini-pro-orchestrator-neon    Orchestrator (Neon)\n";
         assert_eq!(effort_for_level(neon, Some(ModelThinkingLevel::Max)), None);
         assert_eq!(effort_for_level(neon, Some(ModelThinkingLevel::Off)), None);
 
-        let orch = catalog
-            .iter()
-            .find(|m| m.id == "gemini-pro-orchestrator-neon")
-            .expect("orchestrator in builtin catalog");
-        assert_eq!(effort_for_level(orch, Some(ModelThinkingLevel::High)), None);
+        let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            ]
+        );
     }
 
     #[test]

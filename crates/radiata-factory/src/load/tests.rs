@@ -297,6 +297,14 @@ fn every_load_error_names_its_place() {
         (
             &[(
                 "outputs = { url = \"text\" }",
+                "outputs = { from = \"text\" }",
+            )],
+            &[],
+            "outputs.from: output names are lowercase identifiers (a-z, 0-9, _) and not Python keywords",
+        ),
+        (
+            &[(
+                "outputs = { url = \"text\" }",
                 "outputs = { url = \"Text\" }",
             )],
             &[],
@@ -419,6 +427,14 @@ fn every_load_error_names_its_place() {
             "rubrics/quality.toml: rule[0].default: \"high\" is not a severity",
         ),
         (
+            &[],
+            &[(
+                "rubrics/quality.toml",
+                "[[rule]]\nid = \"a\"\ncheck = \"Does {{nope}} hold?\"\ndefault = \"blocker\"\n",
+            )],
+            "rubrics/quality.toml: states.review-a: {{nope}} is neither a param nor an input of this state",
+        ),
+        (
             &[("name = \"judge-b\"", "name = \"judge-a\"")],
             &[],
             "states.review-b.agent.name: \"judge-a\" already labels state \"review-a\"",
@@ -478,6 +494,19 @@ fn every_load_error_names_its_place() {
             "expected {expected:?} in {found:#?}"
         );
     }
+}
+
+#[test]
+fn a_template_binds_no_params() {
+    let dir = tempfile::tempdir().unwrap();
+    write_dir(dir.path(), MACHINE, FILES);
+    let machine = load_machine_dir(dir.path()).unwrap();
+    let template = crate::compile_template(&machine).unwrap();
+    let mut params = Map::new();
+    params.insert("task".to_string(), json!("t"));
+    let mut bound = compile(&machine, &params).unwrap();
+    bound.as_object_mut().unwrap().remove("params");
+    assert_eq!(template, bound);
 }
 
 #[test]
@@ -607,6 +636,52 @@ fn unknown_subagent_keys_are_refused_not_dropped() {
 }
 
 #[test]
+fn a_state_id_that_is_not_a_file_name_is_refused_before_writing() {
+    let spec =
+        json!({"states": [{"id": "../../victim", "entry": true, "subagent": {"prompt": "P."}}]});
+    assert_eq!(
+        convert_spec(&spec, &meta("a")).unwrap_err(),
+        ["\"../../victim\" is not a state id: lowercase letters, digits and -, at most 64 characters"]
+    );
+}
+
+#[test]
+fn a_null_guard_is_an_unguarded_transition_and_two_joins_to_one_state_are_refused() {
+    let state =
+        |id: &str, entry: bool| json!({"id": id, "entry": entry, "subagent": {"prompt": "P."}});
+    let null_guard = json!({
+        "states": [state("a", true), state("b", false)],
+        "transitions": [{"from": "a", "to": "b", "when": null}],
+    });
+    assert!(convert_spec(&null_guard, &meta("a")).is_ok());
+    let two_joins = json!({
+        "states": [state("a", true), state("b", true), state("c", true), state("d", false)],
+        "transitions": [{"from": ["a", "b"], "to": "d"}, {"from": ["b", "c"], "to": "d"}],
+    });
+    assert_eq!(
+        convert_spec(&two_joins, &meta("a")).unwrap_err(),
+        ["more than one join ends at state \"d\", which machine.toml cannot express"]
+    );
+    let same_join_twice = json!({
+        "states": [state("a", true), state("b", true), state("d", false)],
+        "transitions": [{"from": ["a", "b"], "to": "d"}, {"from": ["a", "b"], "to": "d"}],
+    });
+    assert_eq!(
+        convert_spec(&same_join_twice, &meta("a")).unwrap_err(),
+        ["more than one join ends at state \"d\", which machine.toml cannot express"]
+    );
+}
+
+#[test]
+fn params_are_refused_not_dropped() {
+    let spec = json!({"params": {"task": "ship it"}, "states": [{"id": "a", "entry": true, "subagent": {"prompt": "Do {task}."}}]});
+    assert_eq!(
+        convert_spec(&spec, &meta("a")).unwrap_err(),
+        ["params have no converted form yet: declare each under [params] in machine.toml and write {{name}} where a prompt uses it"]
+    );
+}
+
+#[test]
 fn guards_are_refused_with_the_guard_spelled_out() {
     let errors = convert_spec(&bundled_seed("pr-manager"), &meta("pr-manager")).unwrap_err();
     assert_eq!(
@@ -618,44 +693,54 @@ fn guards_are_refused_with_the_guard_spelled_out() {
     );
 }
 
-/// The ship state reads `assets/notes/style.md` as its `style` input.
-const STYLE_ASSET: (&str, &str) = (
-    "inputs = { plan = \"design.plan\" }\noutputs = { url = \"text\" }",
-    "inputs = { plan = \"design.plan\", style = \"assets/notes/style.md\" }\noutputs = { url = \"text\" }",
-);
-
+/// A relative in-dir path that leaves the machine dir through a symlink is
+/// refused before any text is read (the opus F-10 probe: a
+/// `prompts/a.md -> /tmp/secret` handed the machine outside content, into
+/// a child prompt and the factory page's files).
 #[test]
-fn an_asset_input_compiles_as_a_text_input() {
+#[cfg(unix)]
+fn a_symlink_pointing_outside_the_dir_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let machine = MACHINE.replacen(STYLE_ASSET.0, STYLE_ASSET.1, 1);
-    write_dir(dir.path(), &machine, FILES);
-    write_dir(
-        dir.path(),
-        &machine,
-        &[("assets/notes/style.md", "Be brief.\n")],
-    );
-    let machine = load_machine_dir(dir.path()).unwrap();
-    let mut params = Map::new();
-    params.insert("task".to_string(), json!("t"));
-    let spec = compile(&machine, &params).unwrap();
-    assert_eq!(
-        spec["states"][4]["inputs"],
-        json!([
-            {"name": "plan", "type": "text", "from": "design.plan"},
-            {"name": "style", "type": "text", "from": "assets/notes/style.md"},
-        ])
-    );
+    let outside = dir.path().with_extension("secret");
+    std::fs::write(&outside, "SECRET-OUTSIDE-THE-MACHINE-DIR {task}").unwrap();
+    write_dir(dir.path(), MACHINE, FILES);
+    let symlink = dir.path().join("prompts/design.md");
+    std::fs::remove_file(&symlink).unwrap();
+    std::os::unix::fs::symlink(&outside, &symlink).unwrap();
+    match load_machine_dir(dir.path()) {
+        Ok(_) => panic!("a symlink pointing outside the machine dir loaded"),
+        Err(found) => {
+            let lines: Vec<String> = found.iter().map(ToString::to_string).collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("escapes the machine directory")),
+                "the symlink must name its escape: {lines:?}"
+            );
+            for line in &lines {
+                assert!(
+                    !line.contains("SECRET-OUTSIDE"),
+                    "the outside content must never be read: {line:?}"
+                );
+            }
+        }
+    }
 }
 
+/// The guard does not regress the missing-file report: a machine naming a
+/// nonexistent file still reports the file, not a silent drop.
 #[test]
-fn an_unresolvable_asset_is_a_load_error_with_its_path() {
-    let found = problems(&[STYLE_ASSET], &[]);
-    assert_eq!(found.len(), 1, "{found:?}");
+fn a_missing_file_still_reports_its_own_diagnostic() {
+    let lines = problems(
+        &[(
+            "prompt = \"prompts/design.md\"",
+            "prompt = \"prompts/missing.md\"",
+        )],
+        &[],
+    );
     assert!(
-        found[0].starts_with(
-            "machine.toml: states.ship.inputs.style: \"assets/notes/style.md\" does not exist in the machine directory"
-        ),
-        "{found:?}"
+        lines.iter().any(|line| line.contains("prompts/missing.md")),
+        "the missing file must be named: {lines:?}"
     );
 }
 

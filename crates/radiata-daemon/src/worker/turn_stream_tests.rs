@@ -33,12 +33,14 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         turn_completed: false,
         suppress_aborted_row: false,
         shutdown_requested: false,
+        supervisor_lost: false,
         compacting: false,
         auto_compaction_enabled: true,
         last_activity_ms: 0,
         last_action_snapshot: Some(SessionActionSnapshot::default()),
         rlm_depth: 0,
         runtime_kind: "top-level".to_string(),
+        decision_child: false,
         rlm_child_id: None,
         parent_active_session_id: None,
         parent_session_id: None,
@@ -48,11 +50,13 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         steering_mode: "all".to_string(),
         follow_up_mode: "one-at-a-time".to_string(),
         forced_all_steering: false,
-        scoped_models: Vec::new(),
         retry_abort_requested: false,
         queued_input_suspended: false,
         pending_next_turn: Vec::new(),
         active_action: None,
+        inbox_wake_due: None,
+        inbox_shown_unaccepted: std::collections::BTreeSet::new(),
+        run_cut_at_tool_boundary: false,
         running_tool_calls: std::collections::HashSet::new(),
         running_admission_ids: std::collections::HashSet::new(),
         tool_use_count: 0,
@@ -63,7 +67,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         core,
         input_pauses: crate::session_input_pause::InputPauseTable::new(),
         prompt_admissions: crate::prompt_admission::WorkerAdmissions::new(),
-        work_notify: Arc::new(Notify::new()),
+        work_notify: Arc::new(crate::worker::WorkNotify::new(Arc::default())),
         idle_notify: Arc::new(Notify::new()),
         events: Arc::new(EventPump::new()),
         engine,
@@ -79,6 +83,8 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
             worker_token: String::new(),
         },
         herdr: std::sync::Arc::new(std::sync::Mutex::new(crate::herdr::HerdrReporter::default())),
+        inbox_arrivals: radiata_core::session_engine::inbox::InboxArrivals::default(),
+        inbox_engine: None,
     }
 }
 
@@ -202,124 +208,6 @@ impl SessionEngine for GateProbeEngine {
         _goal_reload: radiata_core::session_engine::goal_driver::GoalBranchReload,
     ) -> anyhow::Result<()> {
         Ok(())
-    }
-}
-
-#[tokio::test]
-async fn the_turn_held_timer_fires_only_for_its_live_delivery() {
-    for (held_past_window, pacing_only) in [(false, false), (true, false), (true, true)] {
-        let (started_tx, started_rx) = oneshot::channel();
-        let started_tx = Mutex::new(Some(started_tx));
-        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
-        let engine: Arc<dyn SessionEngine> = Arc::new(GateProbeEngine {
-            frames: vec![EngineEvent::Done(Ok(()))],
-            before_delivery: Mutex::new(Some(Box::new(move || {
-                started_tx.lock().unwrap().take().unwrap().send(()).unwrap();
-                let _ = finish_rx.recv();
-            }))),
-            ..GateProbeEngine::default()
-        });
-        let runner = burst_runner(Arc::clone(&engine));
-        let core = Arc::clone(&runner.core);
-        core.lock().unwrap().busy = true;
-        let work_notify = Arc::clone(&runner.work_notify);
-        let recovery = Arc::clone(&runner.recovery);
-        let custom_message = pacing_only.then(|| {
-            crate::session_commands::custom_message_value(
-                &crate::engine::KernelNotice::turn_held(60_000).row,
-            )
-        });
-        let message = custom_message
-            .as_ref()
-            .map_or("timer probe", |row| row["content"].as_str().unwrap())
-            .to_string();
-        tokio::time::pause();
-        let turn = tokio::spawn(async move {
-            runner
-                .run_turn(
-                    engine,
-                    Lane::Steering,
-                    vec![QueuedItem {
-                        priority: QueuePriority::Human,
-                        preview: None,
-                        message,
-                        custom_message,
-                        agent_message: None,
-                        queue_key: None,
-                        admission_id: None,
-                        images: Vec::new(),
-                        done: None,
-                        queue_visible: true,
-                        policy: TurnPolicy::Queued,
-                        forced_batch: false,
-                    }],
-                )
-                .await;
-        });
-        started_rx.await.unwrap();
-        tokio::task::yield_now().await;
-        let checkpoint_blocker = (held_past_window && !pacing_only).then(|| {
-            let recovery = Arc::clone(&recovery);
-            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let blocker = std::thread::spawn(move || {
-                let _guard = recovery.lock().unwrap();
-                locked_tx.send(()).unwrap();
-                release_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .is_ok()
-            });
-            locked_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
-            (release_tx, blocker)
-        });
-        if held_past_window {
-            tokio::time::advance(std::time::Duration::from_secs(59)).await;
-            tokio::task::yield_now().await;
-            assert!(core.lock().unwrap().steering.is_empty());
-            tokio::time::advance(std::time::Duration::from_secs(2)).await;
-            tokio::task::yield_now().await;
-            if pacing_only {
-                assert!(core.lock().unwrap().steering.is_empty());
-                assert!(futures::FutureExt::now_or_never(work_notify.notified()).is_none());
-            } else {
-                let (release_tx, blocker) = checkpoint_blocker.unwrap();
-                while core.lock().unwrap().steering.is_empty() {
-                    assert!(
-                        !blocker.is_finished(),
-                        "admission never reached the checkpoint"
-                    );
-                    tokio::task::yield_now().await;
-                }
-                assert!(
-                    release_tx.send(()).is_ok(),
-                    "the journal checkpoint must not block the executor"
-                );
-                assert!(blocker.join().unwrap());
-                tokio::time::resume();
-                tokio::time::timeout(std::time::Duration::from_secs(1), work_notify.notified())
-                    .await
-                    .expect("a held delivery must receive its pacing notice");
-                tokio::time::pause();
-                let mut core = core.lock().unwrap();
-                assert_eq!(core.steering.len(), 1);
-                let row = core.steering[0].custom_message.as_ref().unwrap();
-                assert_eq!(row["customType"], "turn_held_notice");
-                core.steering.clear();
-            }
-        }
-        finish_tx.send(()).unwrap();
-        turn.await.unwrap();
-        // A later busy delivery must not receive the completed turn's timer.
-        core.lock().unwrap().busy = true;
-        tokio::time::advance(std::time::Duration::from_secs(61)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            core.lock().unwrap().steering.is_empty(),
-            "a settled delivery must cancel its pacing timer"
-        );
-        tokio::time::resume();
     }
 }
 
@@ -729,6 +617,104 @@ async fn a_failed_runs_agent_end_follows_its_final_retry_end() {
         ["turn_end", "auto_retry_end", "agent_end"],
         "{events:?}"
     );
+}
+
+/// An abort that lands after core admission keeps the admitted user row,
+/// with or without row suppression: the live context already holds it.
+#[tokio::test]
+async fn an_abort_after_admission_keeps_the_admitted_user_row() {
+    for suppress_aborted_row in [false, true] {
+        let row = json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": "admitted" }],
+            "timestamp": 1,
+        });
+        let events = gate_sighting_events(
+            vec![EngineEvent::UserMessage(row), EngineEvent::DoneAborted],
+            true,
+            suppress_aborted_row,
+        )
+        .await;
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "message_start" && event["message"]["role"] == "user"),
+            "the admitted row reaches the store and clients: {events:?}"
+        );
+    }
+}
+
+/// A shutdown that lands before admission returns a plain prompt to its lane:
+/// a notice row emitted before admission is not the prompt's row. An injected
+/// row or a session command's echo row is the delivery's own row, so that
+/// delivery stays consumed.
+#[tokio::test]
+async fn a_shutdown_before_admission_requeues_a_prompt_behind_a_notice() {
+    let notice = json!({
+        "role": "custom",
+        "customType": "notice",
+        "content": "notice",
+        "display": true,
+        "timestamp": 1,
+    });
+    for (message, custom_message, requeued) in [
+        ("prompt", None, true),
+        ("/compact", None, false),
+        ("injected", Some(notice.clone()), false),
+    ] {
+        let engine = Arc::new(GateProbeEngine {
+            frames: vec![
+                EngineEvent::CustomMessage(notice.clone()),
+                EngineEvent::DoneAborted,
+            ],
+            ..GateProbeEngine::default()
+        });
+        let runner = burst_runner(engine.clone());
+        let core = Arc::clone(&runner.core);
+        let delivered = std::sync::atomic::AtomicUsize::new(0);
+        *engine.before_delivery.lock().unwrap() = Some(Box::new(move || {
+            // The shutdown lands after the first row, before the settle.
+            if delivered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                let mut core = core.lock().unwrap();
+                core.shutdown_requested = true;
+                core.abort_requested = true;
+            }
+        }));
+        runner
+            .run_turn(
+                engine,
+                Lane::Steering,
+                vec![QueuedItem {
+                    priority: QueuePriority::Human,
+                    preview: None,
+                    message: message.to_string(),
+                    custom_message,
+                    agent_message: None,
+                    queue_key: None,
+                    admission_id: None,
+                    images: Vec::new(),
+                    done: None,
+                    queue_visible: true,
+                    policy: TurnPolicy::Queued,
+                    forced_batch: false,
+                }],
+            )
+            .await;
+        let lane: Vec<String> = runner
+            .core
+            .lock()
+            .unwrap()
+            .steering
+            .iter()
+            .map(|item| item.message.clone())
+            .collect();
+        let expected = if requeued {
+            vec![message.to_string()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(lane, expected, "{message}");
+    }
 }
 
 /// A turn aborted under row suppression (a manual compaction or tree move)

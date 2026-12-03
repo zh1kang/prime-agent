@@ -249,6 +249,16 @@ async def host_request(request_type: str, payload: dict[str, Any] | None = None)
     return _parse_host_reply(request_type, reply)
 
 
+def host_request_sync(request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``host_request`` for synchronous callers (harness writes): blocks the
+    calling thread until the host replies. Raises RuntimeError when the host
+    reports an error or no host is serving."""
+    from . import repl
+
+    reply = repl.host_request_sync({**(payload or {}), "type": request_type})
+    return _parse_host_reply(request_type, reply)
+
+
 def emit(data: dict[str, Any]) -> None:
     """Ship one display event (dict of MIME type -> JSON payload) to the host."""
     from . import repl
@@ -259,17 +269,20 @@ def emit(data: dict[str, Any]) -> None:
 async def end_turn() -> dict[str, Any]:
     """End the turn: the sanctioned terminal programmatic call.
 
-    The host marks the cell executing when the request arrives (a detached
-    task's call attributes to that cell, not the task), the cell's tool
-    result confirms the turn ended, and no further assistant response is
-    streamed for the run. Other tool calls in the same message still
-    execute first; the turn ends when the batch's end-turn call finishes
-    Ok (one is enough). The turn returns to the user while background work
-    keeps running: the remaining jobs keep running and their completion
-    notices collect the results. Raises where the host does not support
-    the call (a foreign harness): it never silently no-ops.
+    The host marks the calling cell (a task the cell started counts as that
+    cell, also when another cell runs beside it), the cell's tool result
+    confirms the turn ended, and no further assistant response is streamed
+    for the run. A call from a backgrounded cell, or after the calling cell
+    finished, raises: its turn already returned. Other tool calls in the
+    same message still execute first; the turn ends when the batch's
+    end-turn call finishes Ok (one is enough). The turn returns to the user
+    while background work keeps running: the remaining jobs keep running
+    and their completion notices collect the results. Raises where the host
+    does not support the call (a foreign harness): it never silently no-ops.
     """
-    return await host_request("rlm.end_turn", {})
+    from . import repl
+
+    return await host_request("rlm.end_turn", {"cell": repl.current_cell_id()})
 
 
 async def spawn(
@@ -279,6 +292,7 @@ async def spawn(
     model: str | None = None,
     thinking: str | None = None,
     cwd: str | None = None,
+    kind: str | None = None,
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
@@ -288,8 +302,10 @@ async def spawn(
     defaults to the parent level; levels invalid for the resolved model fail the spawn.
     ``cwd`` starts the child in that directory (relative to the session cwd); defaults
     to the session cwd.
+    ``kind`` selects a dedicated child kind; ``"decision"`` spawns the Decision API
+    child (the model comes from the ``decisionModel`` setting).
     """
-    return await _spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd)
+    return await _spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
 
 
 async def _spawn(
@@ -301,6 +317,7 @@ async def _spawn(
     cwd: str | None = None,
     factory: dict[str, str] | None = None,
     factory_contract: dict[str, Any] | None = None,
+    kind: str | None = None,
 ) -> RLMSpawnHandle:
     """``spawn`` plus the factory executor's run tag (``{runId, specId,
     stateId}``), which the host records on the child's ledger spawn edge,
@@ -319,6 +336,8 @@ async def _spawn(
         kwargs["factory"] = factory
     if factory_contract is not None:
         kwargs["factoryContract"] = factory_contract
+    if kind is not None:
+        kwargs["kind"] = kind
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
     return _spawn_handle_from_payload(payload)
@@ -900,7 +919,7 @@ class _RLMFactoryNamespace:
     async def watch(self, run_id: str, timeout: float = 0.0) -> dict[str, Any]:
         return await watch_factory(run_id, timeout)
 
-    async def emit(self, **outputs: Any) -> dict[str, Any]:
+    async def emit(self, /, **outputs: Any) -> dict[str, Any]:
         """Hand this factory child's outputs back: ``await
         rlm.factory.emit(verdict={...})``. A wrong value raises
         ``FactoryEmitError`` naming the field; fix it and call again."""
@@ -1020,8 +1039,9 @@ class _RLMNamespace:
         model: str | None = None,
         thinking: str | None = None,
         cwd: str | None = None,
+        kind: str | None = None,
     ) -> RLMSpawnHandle:
-        return await spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd)
+        return await spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
 
     async def create_session(
         self,

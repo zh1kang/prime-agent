@@ -17,7 +17,7 @@ env = dict(os.environ, PRIME_AGENT_CODING_AGENT_DIR=str(agent), PA_CAPTAIN_HOME=
            # The model router reads quota from this empty home, not the host's live quota.
            PA_ROUTER_HOME=str(agent), PA_CODEXBAR_BIN="none",
            PRIME_AGENT_FAUX_SCRIPT=json.dumps({"responses": ["Captain received the brief."], "repeatLastResponse": True}))
-for key in ("PRIME_AGENT_KERNEL_PYTHON", "PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION", "RLM_SESSION_ID"):
+for key in ("PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION", "RLM_SESSION_ID"):
     env.pop(key, None)
 MODEL = "anthropic/claude-opus-5-5"
 

@@ -235,13 +235,32 @@ impl SessionUi {
         // finished runs stay in the bash view.
         let shell_rows = crate::bash_view::parse_bash_activities(&self.bash_activities);
         let shells = crate::bash_view::dock_shell_items(&shell_rows);
-        // The dock's factory group lists live runs only — the view's one liveness rule
+        // The dock's machines group lists live runs only — the view's one liveness rule
         // (`FactoryRunSnapshot::is_live`: a live state, or children still in flight — a `done`
         // run whose resident children still run keeps its entry like its panel and its stop
-        // control). Fully terminal runs stay as panels inside the factory page, never in the
+        // control). Fully terminal runs stay as panels inside the run page, never in the
         // dock — the shells group's running-only scoping, one lane over.
         let runs = crate::factory_view::parse_factory_runs(&self.factory_graph);
         let factory_runs = crate::factory_view::dock_factory_items(&runs);
+        // The project Captain's schedules fire Captain turns the way a heartbeat fires a
+        // session turn: they join the heartbeats group, marked `⚓`.
+        let schedules = self
+            .captain_dock
+            .as_ref()
+            .map_or(&[][..], |captain| captain.schedules.as_slice());
+        let scheduled: Vec<(Option<&str>, String)> = schedules
+            .iter()
+            .filter(|schedule| !schedule.paused)
+            .map(|schedule| {
+                (
+                    schedule.next_run_at.as_deref(),
+                    format!(
+                        "⚓ {}",
+                        crate::heartbeats_picker::single_line(&schedule.label)
+                    ),
+                )
+            })
+            .collect();
         // The dock's subagent count is the live running count only:
         // idle and dead registry rows (passivated children the ledger
         // still seeds) never bloat the collapsed indicator — the expanded
@@ -251,17 +270,18 @@ impl SessionUi {
             subagents_running_nested: self.subagent_counts.running_nested,
             subagents_idle: self.subagent_counts.idle,
             subagents_inactive: self.subagent_counts.inactive,
-            heartbeats: self.heartbeat_catalog.len(),
+            heartbeats: self.heartbeat_catalog.len() + schedules.len(),
             heartbeats_active: crate::heartbeats_picker::dock_heartbeat_items(
                 &self.heartbeat_catalog,
+                &scheduled,
                 crate::agents_view_state::now_ms(),
             ),
-            heartbeats_paused: paused_heartbeat_count(&self.heartbeat_catalog),
+            heartbeats_paused: paused_heartbeat_count(&self.heartbeat_catalog)
+                + schedules.iter().filter(|schedule| schedule.paused).count(),
             shells,
             shells_persistent: crate::bash_view::ShellCounts::of(&shell_rows).persistent,
-            factory_specs: crate::factory_view::stored_spec_count(&self.factory_graph),
             factory_runs,
-            factory_counts: crate::factory_view::FactoryRunCounts::of(&runs),
+            factory_running: crate::factory_view::FactoryRunCounts::of(&runs).running,
             // The group renders exactly while the daemon advertises the
             // lane: the factory's opt-in gate (a daemon without the
             // factory lane never mounts the group).
@@ -381,21 +401,27 @@ impl SessionUi {
                     bash_view.select(&id);
                 }
             }
+            // The machines page; a return from a state's child session
+            // reopens the run page on its row, over the machines page —
+            // the agents-view line opens the page alone, and only that
+            // open counts as a new adoption.
             crate::interactive::SessionPanel::FactoryRuns { row, node } => {
-                self.open_factory_page(view);
-                if let (Some(row), Some(Overlay::Factory(factory_view))) =
-                    (row, view.overlay.as_mut())
-                {
-                    factory_view.select(row);
-                    self.sync_factory_selection(view);
+                self.open_factory_page(view, /*user_initiated*/ row.is_none());
+                if row.is_some() {
+                    self.open_factory_runs(view, row);
                 }
+                // A return from a node's child session remounts the node
+                // view it jumped from, on the instance it had selected.
                 if let Some(node) = node {
                     self.open_factory_node(view, &node.run_id, &node.state_id, node.instance);
                 }
             }
         }
         self.panel_returns_to_agents_view = closes_to_agents_view
-            && matches!(view.overlay, Some(Overlay::Bash(_) | Overlay::Factory(_)));
+            && matches!(
+                view.overlay,
+                Some(Overlay::Bash(_) | Overlay::Library(_) | Overlay::Factory { .. })
+            );
     }
 
     /// The close of a panel the agents view requested hands the pane back to it; returns whether
@@ -427,6 +453,11 @@ impl SessionUi {
     /// The selected group's own view (see [`Self::open_dock_group_view`]).
     fn open_dock_group(&mut self, view: &mut AgentView) {
         match self.activity_group {
+            // With a Captain the group is the crew: the Captain panel lists and opens it.
+            crate::chrome::ActivityGroup::Subagents if self.captain_dock.is_some() => {
+                self.emit_activity_opened("crew");
+                self.open_dock_captain_panel(view);
+            }
             crate::chrome::ActivityGroup::Subagents => {
                 self.emit_activity_opened("subagents");
                 // A run that cannot open the scoped agents view shows the note instead of
@@ -452,22 +483,11 @@ impl SessionUi {
             }
             crate::chrome::ActivityGroup::Factory => {
                 self.emit_activity_opened("factory");
-                self.open_factory_page(view);
+                self.open_factory_page(view, /*user_initiated*/ true);
             }
             crate::chrome::ActivityGroup::Captain => {
                 self.emit_activity_opened("captain");
-                self.subagents_focused = false;
-                self.update_subagent_summary(view);
-                let query = self
-                    .captain_dock
-                    .as_ref()
-                    .map(|c| c.project_id.clone())
-                    .unwrap_or_default();
-                self.open_captain_panel(view, &query);
-            }
-            crate::chrome::ActivityGroup::Library => {
-                self.emit_activity_opened("library");
-                self.open_library_page(view);
+                self.open_dock_captain_panel(view);
             }
             crate::chrome::ActivityGroup::Goal => {
                 self.emit_activity_opened("goal");
@@ -476,7 +496,19 @@ impl SessionUi {
         }
     }
 
-    /// The `⚓ captain` sub-row at `index` (a crew thread, a Captain factory run, or a project
+    /// The Captain panel on the dock's project: the crew group's and the Captain group's view.
+    fn open_dock_captain_panel(&mut self, view: &mut AgentView) {
+        self.subagents_focused = false;
+        self.update_subagent_summary(view);
+        let query = self
+            .captain_dock
+            .as_ref()
+            .map(|c| c.project_id.clone())
+            .unwrap_or_default();
+        self.open_captain_panel(view, &query);
+    }
+
+    /// The `⚓ captain` sub-row at `index` (the lead, a Captain factory run, or a project
     /// factory awaiting review), as the dock rendered it.
     pub(crate) fn dock_captain_item(
         &self,
@@ -488,7 +520,7 @@ impl SessionUi {
     }
 
     /// Enter on a `⚓ captain` sub-row: a paused or running Captain run opens its live
-    /// factory page, a factory waiting for review its review page, and a crew thread the
+    /// factory page, a factory waiting for review its review page, and the lead the
     /// Captain panel on the item's project.
     fn open_dock_captain_item(&mut self, view: &mut AgentView, index: usize) {
         self.emit_activity_opened("captain");
@@ -610,11 +642,15 @@ impl SessionUi {
         Ok(())
     }
 
-    /// The expanded dock's heartbeat countdowns ride the run loop's 2s bash-activity poll (the
-    /// collapsed line carries no time label, so it skips the recount).
-    pub(crate) fn refresh_expanded_dock(&mut self, view: &mut AgentView) {
+    /// The heartbeat countdowns ride the run loop's 2s bash-activity poll: the expanded dock
+    /// recounts, and the open `/heartbeats` view repaints its next-run column (the collapsed line
+    /// carries no time label, so it skips both).
+    pub(crate) fn refresh_heartbeat_countdowns(&mut self, view: &mut AgentView) {
         if self.subagents_focused {
             self.sync_activity_dock(view);
+        }
+        if matches!(view.overlay, Some(Overlay::Heartbeats(_))) {
+            self.dirty = true;
         }
     }
 

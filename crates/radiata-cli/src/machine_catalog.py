@@ -37,9 +37,21 @@ def _listing_stamp(pa, agent, levels):
     return [str(pa), _mtime_ns(Path(pa)), os.getenv("PRIME_AGENT_MACHINES_DIR") or "", sorted(files)]
 
 
+def _machine_folder(row):
+    """The folder of a listed machine: a directory row's path is the folder, a MACHINE.md row's
+    path is the file in it."""
+    path = Path(row["path"])
+    return path if row.get("kind") == "directory" else path.parent
+
+
 def _listing_levels(listing):
-    rows = listing.get("levels") if isinstance(listing, dict) else None
-    return sorted(row["path"] for row in rows or () if isinstance(row, dict) and isinstance(row.get("path"), str))
+    """The library folders the listing read machines from."""
+    rows = listing.get("machines") if isinstance(listing, dict) else None
+    return sorted({
+        str(_machine_folder(row).parent)
+        for row in rows or ()
+        if isinstance(row, dict) and isinstance(row.get("path"), str)
+    })
 
 
 _LISTING_MEM = {}  # (pa, agent) -> (stamp, levels, listing_text)
@@ -94,14 +106,21 @@ def factory_listing(pa, agent=None):
 
 @functools.lru_cache(maxsize=1)
 def bundled_modules_dir(pa):
-    """The factory module library that the runtime package ships; it does not move while pa runs."""
-    value = factory_listing(pa).get("modules_dir")
-    return Path(value) if isinstance(value, str) and value else None
+    """The factory module library that the runtime package ships beside its bundled machines;
+    it does not move while pa runs."""
+    for row in factory_listing(pa)["machines"]:
+        if row["source"] == "repo":
+            return _machine_folder(row).parent.parent / "modules"
+    return None
 
 
 def machine_catalog(pa, agent=None):
-    """Installed machines by name. `agent` selects the agent home that owns them."""
-    entries = factory_listing(pa, agent)["machines"]
+    """Installed machines by name; each row's path is its definition file (machine.toml or
+    MACHINE.md). `agent` selects the agent home that owns them."""
+    entries = [
+        {**row, "path": str(_machine_folder(row) / "machine.toml")} if row.get("kind") == "directory" else row
+        for row in factory_listing(pa, agent)["machines"]
+    ]
     roots = {row["source"]: Path(row["path"]).parent.parent for row in entries}
     roots.setdefault("user", personal_machines(agent))
     if os.getenv("PRIME_AGENT_MACHINES_DIR"):

@@ -296,7 +296,10 @@ def finish_stopping(project, state):
                 "UPDATE projects SET state='paused' WHERE id=? AND state='stopping'", (project,)
             )
             return {"ok": True, "state": "paused"}
-        p = record(db, "projects", project)
+        p = db.execute("SELECT lead FROM projects WHERE id=?", (project,)).fetchone()
+        if p is None:
+            # Another process finished the same delete after the caller read the state.
+            return {"ok": True, "state": "deleted"}
         released = db.execute(
             "SELECT count(*) FROM crew WHERE project=? AND kind!='factory'", (project,)
         ).fetchone()[0]
@@ -1953,7 +1956,7 @@ def leader_prompt(db, p, j, factories=([], None), prepared=None):
         f"You plan and decide; crew implements. For implementation, first write or update plan (edit plan), then delegate each task with write true and no model: a prime writer with no model runs on {IMPLEMENT_MODEL} at {IMPLEMENT_THINKING} thinking. Name a model only when the user asks for one. "
         "reply(member,text,request_id), adopt(ref), release(member), archive(member) for a finished thread, grant(machine,allow), "
         "factory-design(text,request_id) for a repeatable pipeline (it runs only after the user approves it); on drift from a shared module or specialist, "
-        "factory-update-module or factory-update-specialist. Never claim a factory draft exists until factory-list and factory-validate confirm it under .prime/machines/<name>/. Use provider prime with a radiata model (e.g. anthropic/claude-opus-5-5, openai-codex/gpt-5.3-codex, "
+        "factory-update-module or factory-update-specialist. Never claim a factory draft exists until factory-list and factory-validate confirm it under .prime/machines/<name>/. Use provider prime with a radiata model (e.g. anthropic/claude-opus-5-5, openai-codex/gpt-6.1-sol, "
         "antigravity/gemini-4-neon) so the user can open the crew thread as a radiata chat; claude, codex, and antigravity run their own CLIs. Use a different stable request_id per assignment.\n"
         "A standing user rule goes into rules if it governs only you, into crew_rules if every crew thread must follow it; keep existing rules and confirm in one line which file changed. "
         "Rewrite the digest whenever crew state changes: Needs you, New, In progress; name each thread or run by its display name, and make sure the digest's Needs you section matches the live Needs you gates (never write 'Needs you - None' while any gate is open). "

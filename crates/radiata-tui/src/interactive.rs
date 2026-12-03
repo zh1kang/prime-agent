@@ -108,7 +108,9 @@ impl SessionSelection {
 pub enum SessionPanel {
     /// The Bash panel, on `shell_id`'s row when a persistent shell row opened it.
     Shells { shell_id: Option<String> },
-    /// The factory page, on `row` when a return from a state's session reopened it.
+    /// The factory page, on `row` when a return from a state's session reopened it; `node`
+    /// remounts the node view (a return from a node's child session reopens the node it
+    /// jumped from, on the instance it had selected).
     FactoryRuns {
         row: Option<crate::factory_view::FactoryRow>,
         node: Option<crate::factory_view::node::NodeTarget>,
@@ -284,17 +286,9 @@ pub trait InteractionTelemetry: Send + Sync {
         &self,
         outcome: &'static str,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
-    /// A scoped-models interaction (`tui scoped models used`): `action` is `cycle_forward` /
-    /// `cycle_backward` or `toggle_scope`; `scoped` reports whether the cycle ran within the
-    /// session's scoped list.
-    fn scoped_models_used(
-        &self,
-        action: &'static str,
-        scoped: bool,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
-    /// An agents-view action ran (`tui agents action`): `action` is `program_shown` (the ctrl+o
-    /// toggle turned a spawn program on), `renamed`, or `content_search` (ctrl+f switched the
-    /// search to message text) — primitives only.
+    /// An agents-view action ran. Actions include `program_shown`, `renamed`, and
+    /// `content_search` (ctrl+g switched the search to message text). Only adoption counts are
+    /// recorded.
     fn agents_view_action(
         &self,
         action: &'static str,
@@ -334,10 +328,6 @@ pub struct InteractiveOptions {
     pub script_path: Option<PathBuf>,
     /// Model flags to carry into the create config.
     pub model_selection: ModelSelection,
-    /// The `--models` scope patterns: raw strings — `provider/id`, globs, `:thinking`
-    /// suffixes — that ride the create config's `models` field; the daemon resolves them into
-    /// the session's scoped list. `None` leaves the scope unset.
-    pub models: Option<Vec<String>>,
     /// Create without a session file (`--no-session`).
     pub no_session: bool,
     pub session: SessionSelection,
@@ -364,7 +354,7 @@ pub struct InteractiveOptions {
     /// Telemetry opt-out: `Some(true)` only when the invocation disabled telemetry; carried on
     /// create/attach so the daemon worker installs no telemetry subscriber.
     pub telemetry_disabled: Option<bool>,
-    /// `/mcp login` / `/mcp logout`: the client-side auth flows the composition root provides;
+    /// MCP connect flows opened from the `/mcp` view, provided by the composition root;
     /// `None` reports the commands as unavailable.
     pub client_auth: Option<crate::client_auth::ClientAuthCommandsHandle>,
     /// `/traces`: the settings + credential state the composition root owns (the trace upload
@@ -411,7 +401,6 @@ impl std::fmt::Debug for InteractiveOptions {
             .field("session_dir", &self.session_dir)
             .field("script_path", &self.script_path)
             .field("model_selection", &self.model_selection)
-            .field("models", &self.models)
             .field("model_catalog", &self.model_catalog)
             .field("no_session", &self.no_session)
             .field("session", &self.session)
@@ -457,11 +446,6 @@ impl InteractiveOptions {
         }
         if let Some(thinking) = self.model_selection.thinking {
             config["thinking"] = json!(thinking.wire_name());
-        }
-        // The raw `--models` patterns ride the create config: the daemon resolves them once per
-        // create.
-        if let Some(models) = &self.models {
-            config["models"] = json!(models);
         }
         // `telemetryDisabled` rides the runtime config: a resume's create reads it back.
         if self.telemetry_disabled == Some(true) {

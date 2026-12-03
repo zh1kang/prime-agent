@@ -79,6 +79,16 @@ On first launch, run `/login` to connect your API keys or local provider CLIs (`
 | `radiata thread absorb <provider> <path>` | Generate a cached context packet from the CLI |
 | `radiata thread captain status` | Inspect Captain projects, crew, usage, and schedules as JSON |
 
+radiata can also serve the Agent2Agent (A2A) 1.0 protocol, so any A2A client can drive it:
+
+```bash
+radiata --mode a2a                                    # Serve A2A on http://127.0.0.1:7800
+PRIME_AGENT_A2A_TOKEN=<secret> radiata --mode a2a --a2a-port 7800
+curl http://127.0.0.1:7800/.well-known/agent-card.json    # Public agent card
+```
+
+Each A2A `contextId` gets its own session, and its tasks run one at a time. A task is one prompt turn, plus the follow-up turns of the work it started (subagents, goal and autonomous continuations); replies stream over SSE. Every route except the agent card requires `Authorization: Bearer <token>`. Without `PRIME_AGENT_A2A_TOKEN`, the mode mints a token for the run, writes it to an owner-only file in the agent dir, and prints the path. To serve several clients, pass `--a2a-clients <file>` instead: a JSON object mapping each client name to its own token, such as `{"ci": "<token>", "dashboard": "<token>"}`. Each client sees only the tasks and contexts it created; another client's task answers like an unknown one, and the same `contextId` from two clients is two conversations. A message whose `acceptedOutputModes` excludes the card's output mode (`text/markdown`) is refused. `CancelTask` stops the task's turn, its queued input, its subagents, and any goal or autonomous loop. `--a2a-max-contexts` (default 64) caps the conversations that hold a live worker; a new `contextId` beyond it is refused. Behind a TLS front, `--a2a-public-url` sets the URL the card advertises. Contexts and tasks live in the server's memory: after a restart, a reused `contextId` starts a new conversation.
+
 See [docs/captain-design.md](docs/captain-design.md), [docs/provider-threads.md](docs/provider-threads.md), and [skills/captain/references/fsm-design-guide.md](skills/captain/references/fsm-design-guide.md) for architecture and FSM authoring details.
 
 ## Upstream Attribution & License

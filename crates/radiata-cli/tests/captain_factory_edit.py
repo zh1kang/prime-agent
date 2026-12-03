@@ -32,7 +32,7 @@ env = dict(
     PATH=str(mock) + ":" + os.environ["PATH"],
     DO_NOT_TRACK="1",
 )
-for key in ("PRIME_AGENT_KERNEL_PYTHON", "PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION"):
+for key in ("PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION"):
     env.pop(key, None)
 subprocess.check_call(["git", "-C", str(a), "init", "-q"])
 subprocess.check_call(["git", "-C", str(a), "-c", "user.name=Fixture", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "base"])
@@ -50,7 +50,7 @@ roles_toml = (
     '# keep this header comment\n'
     'format = 1\nname = "proj-roles"\nversion = 1\ndescription = "Role and state model edits."\n\n'
     '[roles.coder]\nmodel = "anthropic/claude-sonnet-4-6"\nthinking = "medium"\n\n'
-    '[roles.reviewer]\nmodel = "openai-codex/gpt-5.3-codex"\n\n'
+    '[roles.reviewer]\nmodel = "openai-codex/gpt-6.1-sol"\n\n'
     '[states.implement]\nentry = true\nagent = { role = "coder", prompt = "prompts/impl.md" }\n'
     'outputs = { diff = "text" }\nnext = "review"\n\n'
     '[states.review]\nagent = { model = "anthropic/claude-sonnet-4-6", prompt = "prompts/review.md" } # a comment with }\n'
@@ -116,7 +116,15 @@ subprocess.check_call([exe, "factory", "validate", str(pr)], env=env, stdout=sub
 fr = factory("proj-roles")
 act("factory-approve", project=pid, name="proj-roles", digest=fr["digest"])
 assert factory("proj-roles")["state"] == "approved"
-# Captain actor cannot run factory-set-model.
+# Captain actor cannot run factory-set-model. The approval wakes the Captain with a lead turn,
+# and a lead turn may run it, so that turn ends first.
+for _ in range(600):
+    with sqlite3.connect(agent / "captains/projects.sqlite3") as conn:
+        if not conn.execute("select 1 from jobs where purpose='lead' and status in ('queued','running')").fetchone():
+            break
+    time.sleep(0.1)
+else:
+    raise RuntimeError("timeout waiting for the approval's Captain turn")
 cap_cp = subprocess.run([exe, "thread", "captain", "act", "factory-set-model"],
     input=json.dumps({"project": pid, "name": "proj-roles", "state": "implement", "model": "anthropic/claude-sonnet-4-6"}),
     text=True, env=dict(env, PA_CAPTAIN_ACTOR=pid), cwd=a, capture_output=True)

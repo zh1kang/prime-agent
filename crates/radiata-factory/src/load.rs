@@ -6,27 +6,25 @@
 //! so one `factory validate` run lists everything to fix.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::Deserialize;
 use serde_json::Value;
 use toml::Spanned;
 
-use crate::asset::AssetError;
 use crate::duration::parse_duration_ms;
+use crate::limits::{
+    FOREACH_MAX, MAX_CHILDREN, MAX_ENTRIES, MAX_PARALLEL, MAX_RETRIES, MAX_STATES, MAX_TRANSITIONS,
+};
 use crate::machine::{
-    Agent, Diagnostic, FailurePolicy, Foreach, Input, Machine, Output, Param, PythonCall,
-    Reference, Route, Rubric, RubricRule, RunSettings, State, Work, FORMAT_VERSION,
+    Agent, Diagnostic, FailurePolicy, Foreach, Input, Machine, Output, Param, PythonCall, Route,
+    Rubric, RubricRule, RunSettings, State, Work, FORMAT_VERSION,
 };
 use crate::types::{self, parse_slot, parse_type, record_names, Records, Slot, Type};
 
 pub const MACHINE_FILE: &str = "machine.toml";
 pub const CONTEXT_FILE: &str = "prompts/_context.md";
 
-const MAX_STATES: usize = 1024;
-const MAX_RETRIES: i64 = 10;
-const MAX_PARALLEL: i64 = 64;
-const FOREACH_MAX: i64 = 256;
 const LABEL_MAX_CHARS: usize = 64;
 const SEVERITIES: [&str; 4] = ["blocker", "major", "minor", "nit"];
 
@@ -301,12 +299,20 @@ fn build_machine(dir: &Path, raw: RawMachine, problems: &mut Vec<Diagnostic>) ->
 }
 
 pub(crate) fn is_machine_name(text: &str) -> bool {
-    is_state_id(text)
+    crate::library::machine_name_errors(text).is_empty()
 }
 
 pub(crate) fn is_state_id(text: &str) -> bool {
     text.len() <= 64 && types::is_word(text) && !text.contains('_')
 }
+
+/// Python's lowercase keywords: an output name is an `rlm.factory.emit`
+/// keyword argument, so it cannot be one of these.
+const PYTHON_KEYWORDS: [&str; 32] = [
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+    "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+    "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+];
 
 /// A name usable as a Python identifier and a prompt placeholder.
 pub(crate) fn is_identifier(text: &str) -> bool {
@@ -506,10 +512,10 @@ fn build_run(raw: RawRun, problems: &mut Vec<Diagnostic>) -> RunSettings {
             .and_then(|value| bounded(value, 1, MAX_PARALLEL, "run.max_parallel", problems)),
         max_children: raw
             .max_children
-            .and_then(|value| bounded(value, 1, 1_000_000, "run.max_children", problems)),
+            .and_then(|value| bounded(value, 1, MAX_CHILDREN, "run.max_children", problems)),
         max_transitions: raw
             .max_transitions
-            .and_then(|value| bounded(value, 1, 10_000, "run.max_transitions", problems)),
+            .and_then(|value| bounded(value, 1, MAX_TRANSITIONS, "run.max_transitions", problems)),
         failure_policy: raw
             .failure_policy
             .and_then(|text| policy(&text, "run.failure_policy", problems)),
@@ -588,16 +594,36 @@ fn read_text_file(
     problems: &mut Vec<Diagnostic>,
     presence: Presence,
 ) -> Option<String> {
-    // A missing file falls through to the read below, which reports it
-    // with its own diagnostic (or skips an optional file).
-    let full = match crate::asset::resolve(dir, relative) {
-        Ok(full) => full,
-        Err(AssetError::Missing { .. }) => dir.join(relative),
-        Err(error) => {
-            problems.push(Diagnostic::new(MACHINE_FILE, at, error.to_string()));
+    let path = Path::new(relative);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        problems.push(Diagnostic::new(
+            MACHINE_FILE,
+            at,
+            format!("{relative:?} must be a relative path inside the machine directory"),
+        ));
+        return None;
+    }
+    let full = dir.join(path);
+    // A relative in-dir path can still leave the dir through a symlink
+    // (`prompts/a.md -> /tmp/secret`), which would put outside content into
+    // a child prompt. An existing file must canonicalize under the machine
+    // dir; a missing one falls through to the read below, which reports it.
+    if let (Ok(dir_canonical), Ok(full_canonical)) = (dir.canonicalize(), full.canonicalize()) {
+        if !full_canonical.starts_with(&dir_canonical) {
+            problems.push(Diagnostic::new(
+                MACHINE_FILE,
+                at,
+                format!(
+                    "{relative:?} escapes the machine directory (a symlink pointing outside it)"
+                ),
+            ));
             return None;
         }
-    };
+    }
     match std::fs::read(&full) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) if text.trim().is_empty() => {
@@ -715,37 +741,25 @@ fn build_state(
             Some(reference) => (reference, true),
             None => (from.as_str(), false),
         };
-        match Reference::parse(reference) {
-            Ok(Reference::Asset(_)) if optional => problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                &key,
-                "an asset input cannot be optional: remove the ?",
-            )),
-            Ok(Reference::Asset(asset)) => match crate::asset::check(dir, &asset) {
-                Ok(_) => inputs.push(Input {
-                    name,
-                    from: Reference::Asset(asset),
-                    optional,
-                }),
-                Err(error) => problems.push(Diagnostic::new(MACHINE_FILE, &key, error.to_string())),
-            },
-            Ok(from) => inputs.push(Input {
+        match reference.split_once('.') {
+            Some((state, port)) if !state.is_empty() && !port.is_empty() && !port.contains('.') => inputs.push(Input {
                 name,
-                from,
+                state: state.to_string(),
+                port: port.to_string(),
                 optional,
             }),
-            Err(_) => problems.push(Diagnostic::new(MACHINE_FILE, &key, format!("{from:?} must name a state's output as \"<state>.<port>\" or an asset as \"assets/<path>\" (add ? when optional)"))),
+            _ => problems.push(Diagnostic::new(MACHINE_FILE, &key, format!("{from:?} must name a state's output as \"<state>.<port>\" (add ? when optional)"))),
         }
     }
 
     let mut outputs = Vec::new();
     for (name, text) in in_file_order(raw.outputs) {
         let key = format!("{at}.outputs.{name}");
-        if !is_identifier(&name) {
+        if !is_identifier(&name) || PYTHON_KEYWORDS.contains(&name.as_str()) {
             problems.push(Diagnostic::new(
                 MACHINE_FILE,
                 &key,
-                "output names are lowercase identifiers (a-z, 0-9, _)",
+                "output names are lowercase identifiers (a-z, 0-9, _) and not Python keywords: the child emits each one as a keyword argument",
             ));
             continue;
         }
@@ -784,9 +798,15 @@ fn build_state(
     let route = raw
         .route
         .and_then(|table| build_route(&at, table, problems));
-    let max_entries = raw
-        .max_entries
-        .and_then(|value| bounded(value, 1, 1_000_000, &format!("{at}.max_entries"), problems));
+    let max_entries = raw.max_entries.and_then(|value| {
+        bounded(
+            value,
+            1,
+            MAX_ENTRIES,
+            &format!("{at}.max_entries"),
+            problems,
+        )
+    });
     let retries = raw
         .retries
         .and_then(|value| bounded(value, 0, MAX_RETRIES, &format!("{at}.retries"), problems));

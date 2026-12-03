@@ -631,45 +631,6 @@ fn without_a_stored_xai_subscription_the_models_stay_on_completions() {
     assert!(grok.compat.is_none());
 }
 
-#[tokio::test]
-async fn scope_readiness_timeout_keeps_models_available_before_refresh() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let auth = auth_without_env(&serde_json::json!({
-        "prime-inference": {
-            "type": "api_key", "key": "fixture-key",
-            "primeTeam": {"teamId": "team-1", "name": "Fixture"}
-        }
-    }));
-    let mut registry = ModelRegistry::in_memory(auth);
-    registry.catalog = Arc::new(radiata_models::ModelCatalog::with_urls(None, None, &url, &url));
-    let existing = model("internal/existing", "prime-inference");
-    registry.models = vec![existing.clone()];
-    let patterns = vec![
-        "prime-inference/internal/existing".to_string(),
-        "prime-inference/internal/missing".to_string(),
-    ];
-    let resolved = super::super::session_restore::resolve_model_scope_from_models_with_readiness(
-        &mut registry,
-        &patterns,
-        Some(("prime-inference", "internal/missing")),
-        false,
-        0,
-    )
-    .await;
-    assert!(
-        !registry.get_all().contains(&existing),
-        "refresh started before timing out"
-    );
-    assert_eq!(
-        resolved
-            .into_iter()
-            .map(|entry| entry.model)
-            .collect::<Vec<_>>(),
-        vec![existing]
-    );
-}
-
 #[test]
 fn a_prime_base_url_override_voids_the_live_serving_label() {
     let dir = tempfile::tempdir().unwrap();
@@ -911,7 +872,7 @@ fn a_local_cli_is_the_automatic_default_only_without_a_credentialed_provider() {
     );
     let available: Vec<Model> = both.get_available().into_iter().cloned().collect();
     assert!(available.iter().any(|m| m.provider == "anthropic"));
-    let chosen = crate::models::find_automatic_default_model(&available).unwrap();
+    let chosen = crate::models::find_automatic_default_model(&available, &[]).unwrap();
     assert_eq!(
         (chosen.provider.as_str(), chosen.id.as_str()),
         ("my-gateway", "my-model")
@@ -921,6 +882,6 @@ fn a_local_cli_is_the_automatic_default_only_without_a_credentialed_provider() {
         .into_iter()
         .filter(|m| m.provider == "anthropic")
         .collect();
-    let chosen = crate::models::find_automatic_default_model(&cli_only).unwrap();
+    let chosen = crate::models::find_automatic_default_model(&cli_only, &[]).unwrap();
     assert_eq!(chosen.provider, "anthropic");
 }

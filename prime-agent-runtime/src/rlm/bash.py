@@ -25,7 +25,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, NoReturn, cast
 
-from . import _scan_guard, _winjob
+from . import _winjob
+from .inbox_lifecycle import NoticeLifecycle
 
 _IS_POSIX = os.name == "posix"
 
@@ -47,10 +48,8 @@ _COMPLETION_SUFFIX = b"\x1f"
 _CANCEL_TERM_GRACE = 0.5
 _CANCEL_KILL_WAIT = 2.0
 _COMPLETION_NOTICE_COMMAND_CAP = 1000
-# The completion notice's output tail: the last lines are the result the
-# wake should deliver — a pointer-only notice costs the model a retrieval
-# turn (await handle -> stale-snapshot confusion) after every completion.
-_COMPLETION_NOTICE_OUTPUT_CAP = 2000
+# The output tail a [bash-done] wake row shows (the daemon caps it further).
+_COMPLETION_NOTICE_TAIL_CAP = 400
 # Display MIME the host aggregates into a per-cell summary of the bash()
 # commands the cell ran (first capped command, count, line total).
 _BASH_COMMAND_MIME = "application/vnd.prime-agent.bash-command+json"
@@ -82,31 +81,26 @@ def _set_completion_notices_wired(wired: bool) -> None:
     _completion_notices_wired = wired
 
 
-def _completion_notices_are_wired() -> bool:
-    """Read the wiring flag (module-attribute imports of `rlm.bash` bind the
-    `bash()` function, not the module, so the flag needs an importable seam)."""
-    return _completion_notices_wired
+# The machine-facing directive every degraded await carries: the command is
+# backgrounded, so this turn's work on it is done. Shared by the stderr note
+# and the snapshot repr so both tell the same story.
+_DEGRADE_DIRECTIVE = (
+    "The command runs in the background: do not await it again this turn; "
+    "end the turn and collect the final result on the completion notice."
+)
 
 
-# One stderr hint per degrade, budgeted per kernel (nano-rlm's
-# MAX_LONG_RUN_NOTES shape): the first few degrades teach the contract, later
-# ones stay quiet.
-_MAX_DEGRADE_HINTS = 3
-_degrade_hints_written = 0
+def _note_degrade(snapshot: "BashSnapshot") -> None:
+    """Write the snapshot's directive to the awaiting cell's stderr.
 
-
-def _note_degrade(handle: "BashHandle", bound: float) -> None:
-    """Write the degrade hint to the awaiting cell's stderr, within budget."""
-    global _degrade_hints_written
-    if _degrade_hints_written >= _MAX_DEGRADE_HINTS:
-        return
-    _degrade_hints_written += 1
-    sys.stderr.write(
-        f"bash: still running after {bound:g}s (pid {handle._pid}); "
-        "returned a snapshot: r.running is True, r.output is the output so "
-        "far, r.handle is the live handle. End the turn — a completion "
-        "notice arrives when it finishes.\n"
-    )
+    One note per degrade of the cell's own await, never budgeted: for an
+    assignment-form await the note is the model's only feedback (no trailing
+    expression means no repr in the tool result), and a quiet repeat reads as
+    progress. The note is
+    what makes the re-await loop visible: every repeat shows the pid, the
+    growing elapsed, and the end-the-turn contract.
+    """
+    sys.stderr.write(f"{snapshot.directive()}\n")
 
 
 async def _bounded_wait(
@@ -149,91 +143,6 @@ _live_lock = threading.Lock()
 _hook_installed = False
 _hook_lock = threading.Lock()
 
-# ── the waiting keepalive: paced notices for parked sessions ───────────────
-#
-# A parked session with live background work races every idle clock: the
-# eval's idle close can end the session mid-wait (the work never lands), and
-# the product's own idle passivation gate sees user bash, not kernel handles.
-# While any handle is live and no request is in flight, pace one [waiting]
-# notice per window so the session's activity clock stays fresh and the
-# parked-turn contract stays taught — the model stops inventing watcher
-# loops to keep its own session alive. `0` disables; invalid values use 240 seconds.
-try:
-    _WAITING_KEEPALIVE_SECONDS = max(
-        0.0, float(os.environ.get("PRIME_AGENT_BASH_WAITING_KEEPALIVE_SECONDS", "240"))
-    )
-except ValueError:
-    _WAITING_KEEPALIVE_SECONDS = 240.0
-_WAITING_TICK_SECONDS = 15.0
-_waiting_keepalive_task: "asyncio.Task[None] | None" = None
-
-
-def _start_waiting_keepalive() -> None:
-    """Arm the keepalive loop once, on the first detached background launch."""
-    global _waiting_keepalive_task
-    if _waiting_keepalive_task is not None or _WAITING_KEEPALIVE_SECONDS <= 0:
-        return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    _waiting_keepalive_task = loop.create_task(_waiting_keepalive_loop())
-
-
-async def _waiting_keepalive_loop() -> None:
-    """Pace one [waiting] notice per window while background commands run.
-
-    Skips ticks while a request is in flight (the session's own turn keeps
-    the clocks warm) and stops firing once the last handle settles — its own
-    [bash-done] wake takes over. A host without the handler (an older
-    daemon) answers with an error: disable instead of re-asking every
-    window.
-    """
-    from . import repl
-
-    tick = min(_WAITING_TICK_SECONDS, _WAITING_KEEPALIVE_SECONDS / 4.0)
-    # Seed the window at the loop's own start: `time.monotonic()` has an
-    # unspecified origin (typically boot), so a zero seed would make the
-    # first notice wait for host uptime to cross the window instead of one
-    # window of parked work.
-    last_sent: float | None = time.monotonic()
-    while True:
-        await asyncio.sleep(tick)
-        with _live_lock:
-            live = [
-                handle
-                for handle in _live_handles | set(_activity_handles.values())
-                if not handle._reaped
-            ]
-        if not live:
-            continue
-        if repl.request_in_flight():
-            continue
-        now = time.monotonic()
-        if last_sent is not None and now - last_sent < _WAITING_KEEPALIVE_SECONDS:
-            continue
-        shown = live[:_COMPLETION_NOTICE_COMMAND_CAP]
-        pids = [handle._pid for handle in shown]
-        commands = [_capped(handle.command) for handle in shown]
-        try:
-            reply = await repl.host_request(
-                {
-                    "type": "bash.waiting",
-                    "pids": pids,
-                    "commands": commands,
-                    "count": len(live),
-                }
-            )
-        except (OSError, RuntimeError):
-            return
-        # A host without the handler answers with an error reply (an older
-        # daemon, or the TS daemon): disable instead of re-asking every
-        # window.
-        if not isinstance(reply, dict) or reply.get("status") != "ok":
-            return
-        if reply.get("result", {}).get("admitted") is True:
-            last_sent = time.monotonic()
-
 # bash(persistent=True): every session's persistent shells live in one home
 # under the agent dir (the cross-language contract radiata-daemon reads): per shell
 # a <id>.json record assigned to its session (RLM_SESSION_ID, the durable
@@ -275,12 +184,6 @@ def _capped(command: str) -> str:
     return command
 
 
-def _notice_output_tail(output: str) -> str:
-    """The completion notice's output payload: the tail, capped — the final
-    lines are what a wake needs to deliver the result in the wake turn."""
-    if len(output) > _COMPLETION_NOTICE_OUTPUT_CAP:
-        return "... [output truncated at the head]\n" + output[-_COMPLETION_NOTICE_OUTPUT_CAP:]
-    return output
 
 
 def _completion_reaches(
@@ -395,23 +298,36 @@ class BashSnapshot:
     """A degraded await's still-running snapshot (`BashHandle.__await__`).
 
     `r.output`/`r.exit_code` read like a BashResult's — output so far and
-    None while running — and `r.running` is True; `r.handle` is the live
-    handle: collect the final result on the completion notice or with
-    `await r.handle`. The snapshot itself is not awaitable (that was #3076's
-    rejected wrapper shape).
+    None while running — and `r.running` is True. `r.duration` is the
+    command's elapsed running time at `r.result_time` (UTC), the wall-clock
+    moment the snapshot was taken, so repeated snapshots show the elapsed
+    growing. `r.handle` is the live handle: collect the final result on the
+    completion notice. The snapshot itself is not awaitable (that was
+    #3076's rejected wrapper shape), and its repr carries the background
+    directive so a bare-expression await states it in the tool result.
     """
 
     output: str
     exit_code: None
     running: bool
     duration: float
+    result_time: datetime
     handle: "BashHandle"
+
+    def directive(self) -> str:
+        """The model-facing note for this snapshot: elapsed, result time,
+        and the end-the-turn directive, in the stderr note's exact wording."""
+        return (
+            f"bash: still running after {self.duration:g}s "
+            f"(pid {self.handle._pid}, snapshot at "
+            f"{self.result_time.strftime('%Y-%m-%dT%H:%M:%SZ')}). {_DEGRADE_DIRECTIVE}"
+        )
 
     def __repr__(self) -> str:
         return (
             f"<BashSnapshot running pid={self.handle._pid} "
-            f"after {self.duration:g}s: collect on the completion "
-            "notice or await .handle>"
+            f"after {self.duration:g}s at "
+            f"{self.result_time.strftime('%Y-%m-%dT%H:%M:%SZ')}: {_DEGRADE_DIRECTIVE}>"
         )
 
 
@@ -493,12 +409,9 @@ class BashHandle:
         self._result: BashResult | None = None
         self._callbacks: list[Callable[[], None]] = []
         self._reap_callback: Callable[[], None] | None = None
-        self._result_consumed = False
+        self._notice_state = NoticeLifecycle.QUEUED
         self._consumed_notice: Callable[[], None] | None = None
         self._callback_lock = threading.Lock()
-        # The armed scan timeout (PRIME_AGENT_SCAN_TIMEOUT), and whether it fired.
-        self._scan_timeout: float | None = None
-        self._scan_fired = False
         # Serializes kill/reap so a pid fallback can never outlive the process handle.
         self._kill_lock = threading.Lock()
         self._started = time.monotonic()
@@ -663,24 +576,6 @@ class BashHandle:
     def _force_kill(self) -> None:
         if not self._reaped:
             _signal_group(self._pid, signal.SIGKILL)
-
-    def _arm_scan_timeout(self, secs: float) -> None:
-        """Apply the opted-in scan timeout: at the bound the scan's group is
-        killed (the kill() escalation), so a matching scan cannot stall the
-        turn past the user's bound — the incident fix on this dispatch path."""
-        self._scan_timeout = secs
-        timer = threading.Timer(secs, self._scan_timeout_kill)
-        timer.daemon = True
-        timer.start()
-
-    def _scan_timeout_kill(self) -> None:
-        # The flag precedes the kill so _finalize notes the timeout. Guard on
-        # group death like kill(): a backgrounded scan (`find ~ &`) outlives
-        # the foreground result and must still stop at the bound.
-        if self._reaped:
-            return
-        self._scan_fired = True
-        self.kill()
 
     def _pump(self) -> None:
         stdout = self._proc.stdout
@@ -897,17 +792,9 @@ class BashHandle:
         with self._callback_lock:
             if self._done.is_set():
                 return
-            text = self._buffer.text() if output is None else output
-            if self._scan_fired:
-                status = (
-                    f"Command timed out after {self._scan_timeout:g} seconds "
-                    f"({_scan_guard.SCAN_TIMEOUT_ENV})"
-                )
-                # A blank line separates any partial output from the status.
-                text = status if not text else f"{text}\n\n{status}"
             self._result = BashResult(
                 exit_code=exit_code,
-                output=text,
+                output=self._buffer.text() if output is None else output,
                 duration=time.monotonic() - self._started,
             )
             self._done.set()
@@ -923,25 +810,34 @@ class BashHandle:
                 return
         callback()
 
-    def _note_result_consumed(self, awaiter: asyncio.Task[Any] | None = None) -> None:
-        """Record a result read that reaches the model: only reads during a live
-        cell count (a detached reader between turns must keep the notice — it is
-        the idle session's only wake-up), and an awaiting reader must be one the
-        live cell waits for."""
+    def _note_result_consumed(self) -> None:
+        """Record a read of the finished result from any cell or task while a
+        cell is live: a read before completion does not count, and neither does
+        a read with no live cell (it reaches nobody, and the notice is the idle
+        session's only wake-up). Read before the notice left the kernel, the
+        notice is never sent; read after, the host is asked to withdraw it."""
         if not self._done.is_set():
             return
-        owner = _live_cell_owner()
-        if owner is None:
-            return
-        if awaiter is not None and not _creating_cell_waits_for(owner, awaiter):
+        if _live_cell_owner() is None:
             return
         with self._callback_lock:
-            if self._result_consumed:
+            if self._notice_state is NoticeLifecycle.QUEUED:
+                self._notice_state = NoticeLifecycle.CONSUMED
+            elif self._notice_state is NoticeLifecycle.SENT:
+                self._notice_state = NoticeLifecycle.WITHDRAWN
+            else:
                 return
-            self._result_consumed = True
             notice, self._consumed_notice = self._consumed_notice, None
         if notice is not None:
             notice()
+
+    def _claim_notice(self) -> bool:
+        """Mark the notice as sent unless a read already consumed it."""
+        with self._callback_lock:
+            if self._notice_state is not NoticeLifecycle.QUEUED:
+                return False
+            self._notice_state = NoticeLifecycle.SENT
+            return True
 
     def _schedule_background_completion_notice(self) -> None:
         cell_finished = self._creating_cell_finished
@@ -952,10 +848,6 @@ class BashHandle:
         except RuntimeError:
             return
         from . import repl
-
-        # The first detached launch arms the waiting keepalive: parked
-        # sessions with live background work stay awake on paced notices.
-        _start_waiting_keepalive()
 
         activity = {"id": self._activity_id, "pid": self._pid, "active": True}
         # Publish synchronously before bash() returns and the creating cell can end.
@@ -981,7 +873,13 @@ class BashHandle:
             # The cell may do other work before awaiting this handle. Do not classify
             # it as detached until that whole cell has crossed its completion barrier.
             await cell_finished.wait()
-            if self._awaited_by_creating_cell or self._result_consumed or not repl.is_active():
+            # An await of THIS handle that is still in flight owns the
+            # completion: let it resolve and count the result as consumed
+            # before deciding whether anything must be announced. A notice
+            # fired between the exit and the await would interrupt the
+            # awaiting cell and lose the result.
+            await self._awaiters_free_event().wait()
+            if self._awaited_by_creating_cell or not repl.is_active() or not self._claim_notice():
                 return
             command = _capped(self.command)
             reply = await repl.host_request(
@@ -990,9 +888,7 @@ class BashHandle:
                     "pid": self._pid,
                     "command": command,
                     "exitCode": result.exit_code,
-                    # The result rides the wake: a completion notice that
-                    # only points makes every wake cost a retrieval turn.
-                    "output": _notice_output_tail(result.output),
+                    "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
                 }
             )
             if isinstance(reply, dict) and reply.get("status") == "ok":
@@ -1016,7 +912,7 @@ class BashHandle:
         dispatch = functools.partial(self._notify_result_consumed, command)
 
         with self._callback_lock:
-            if not self._result_consumed:
+            if self._notice_state is NoticeLifecycle.SENT:
                 self._consumed_notice = dispatch
                 return
         dispatch()
@@ -1187,6 +1083,29 @@ class BashHandle:
         if delivered:
             _record_journal(self._pid, active=False)
 
+    # Awaiters of THIS handle, anywhere in the session: a later cell can
+    # await a handle an earlier cell created, and the completion notice must
+    # not fire between the process exit and the await that is resolving it —
+    # that arrival would interrupt the awaiting cell and lose the result the
+    # await was about to return. The event is set while no await is in
+    # flight, so the notice waits for every awaiter to clear.
+    def _awaiters_free_event(self) -> asyncio.Event:
+        event = getattr(self, "_awaiter_free", None)
+        if event is None:
+            event = asyncio.Event()
+            event.set()
+            self._awaiter_free = event
+        return event
+
+    def _begin_await(self) -> None:
+        self._awaiters = getattr(self, "_awaiters", 0) + 1
+        self._awaiters_free_event().clear()
+
+    def _end_await(self) -> None:
+        self._awaiters = max(0, getattr(self, "_awaiters", 1) - 1)
+        if self._awaiters == 0:
+            self._awaiters_free_event().set()
+
     def __await__(self) -> Generator[Any, None, BashResult | BashSnapshot]:
         # A handle awaited before any other API use is a one-shot command tied
         # to the await (kill-on-cancel); touching the handle API first marks it
@@ -1203,6 +1122,7 @@ class BashHandle:
         self._released = True
         completed = False
         degraded = False
+        self._begin_await()
         try:
             result = yield from _bounded_wait(wait, bound).__await__()
             if result is None:
@@ -1222,10 +1142,17 @@ class BashHandle:
             ):
                 self._awaited_by_creating_cell = True
             if completed:
-                self._note_result_consumed(current_task)
+                self._note_result_consumed()
+            self._end_await()
         if degraded:
-            _note_degrade(self, cast("float", bound))
-            return self._degrade_snapshot()
+            snapshot = self._degrade_snapshot()
+            # Only the calling cell's own await gets the note, while that cell
+            # runs (beside a newer cell too): a background task's note would
+            # land in a later, unrelated cell's output.
+            context = _current_cell_completion_context()
+            if context is not None and _creating_cell_waits_for(context[1], current_task):
+                _note_degrade(snapshot)
+            return snapshot
         return cast("BashResult", result)
 
     def _degrade_snapshot(self) -> BashSnapshot:
@@ -1237,6 +1164,7 @@ class BashHandle:
             exit_code=None,
             running=True,
             duration=time.monotonic() - self._started,
+            result_time=datetime.now(timezone.utc),
             handle=self,
         )
 
@@ -1319,15 +1247,11 @@ class PersistentBashHandle(BashHandle):
         self._completion_error: OSError | ValueError | None = None
         self._callbacks: list[Callable[[], None]] = []
         self._reap_callback: Callable[[], None] | None = None
-        self._result_consumed = False
+        self._notice_state = NoticeLifecycle.QUEUED
         self._consumed_notice: Callable[[], None] | None = None
         self._callback_lock = threading.Lock()
         self._reaped = False
         self._kill_lock = threading.Lock()
-        # The dispatch never arms a scan timeout on a persistent shell, so
-        # these stay inert here; _finalize reads them on both classes.
-        self._scan_timeout: float | None = None
-        self._scan_fired = False
         self._started_at = started_at
         self._started = time.monotonic() - max(
             0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(started_at)).total_seconds()
@@ -1414,7 +1338,6 @@ class PersistentBashHandle(BashHandle):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        _start_waiting_keepalive()
         loop.create_task(self._notify_completion()).add_done_callback(_consume_notice_task)
 
     async def _notify_completion(self) -> None:
@@ -1424,11 +1347,19 @@ class PersistentBashHandle(BashHandle):
             result = await self._wait()
             if self._creating_cell_finished is not None:
                 await self._creating_cell_finished.wait()
-            if self._awaited_by_creating_cell or self._result_consumed or not repl.is_active():
+            # Same gate as a background command: an in-flight await owns the completion.
+            await self._awaiters_free_event().wait()
+            if self._awaited_by_creating_cell or not repl.is_active() or not self._claim_notice():
                 return
             command = _capped(self.command)
             reply = await repl.host_request(
-                {"type": "bash.completed", "pid": self._pid, "command": command, "exitCode": result.exit_code}
+                {
+                    "type": "bash.completed",
+                    "pid": self._pid,
+                    "command": command,
+                    "exitCode": result.exit_code,
+                    "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
+                }
             )
             if isinstance(reply, dict) and reply.get("status") == "ok":
                 self._arm_consumed_notice(command)
@@ -1489,7 +1420,7 @@ def bash(
             "launch the command (bash() returns immediately and "
             "auto-backgrounds it) and end the turn; a [bash-done] "
             "notification resumes you. An await always yields after 1 second."
-            if _completion_notices_are_wired()
+            if _completion_notices_wired
             else "launch the command (bash() returns immediately) and read "
             "the handle in a later cell; this session has no [bash-done] "
             "notice, so an await waits until the command finishes."
@@ -1502,17 +1433,11 @@ def bash(
         )
     if not isinstance(command, str) or not command:
         raise TypeError("command must be a non-empty str")
-    # A persistent shell ends only on its own exit or an explicit kill(), so
-    # the auto-timeout never arms there.
-    scan_timeout = None if persistent else _scan_guard.scan_timeout_from_env(command)
-    _scan_guard.note_scan_cost(command, scan_timeout)
     if persistent:
         handle: BashHandle = _spawn_persistent(command)
     else:
         _install_shutdown_hook()
         handle = BashHandle(command)
-        if scan_timeout is not None:
-            handle._arm_scan_timeout(scan_timeout)
     from . import repl
 
     repl.emit(

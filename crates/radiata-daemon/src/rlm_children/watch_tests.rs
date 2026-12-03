@@ -1,5 +1,6 @@
 use super::*;
 use crate::protocol::{response_failure, response_success};
+use radiata_core::session_engine::rlm_host::RlmSpawnKind;
 use radiata_core::session_engine::semantic_edges::{
     ChildCancelledReason, SemanticEdgeIdentity, SemanticEdgeLedgerEvent, SemanticEdgeRecorder,
 };
@@ -420,10 +421,10 @@ struct FakeChildSubagents {
     peer_gate: Option<Arc<FakePeerGate>>,
     /// Holds the task `prompt` in flight: the worker has not accepted it yet.
     prompt_gate: Option<Arc<FakePeerGate>>,
-    /// Holds kill confirmation so tests control the retirement window.
-    kill_gate: Option<Arc<FakePeerGate>>,
     /// Holds one `get_state` answer: the worker has not answered yet.
     state_gate: Option<Arc<FakePeerGate>>,
+    /// Holds kill confirmation so tests control the retirement window.
+    kill_gate: Option<Arc<FakePeerGate>>,
 }
 
 #[derive(Default)]
@@ -489,86 +490,12 @@ async fn spawn_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandle {
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor")
-}
-
-#[cfg(unix)]
-#[tokio::test(start_paused = true)]
-async fn nonce_retries_preserve_delete_notices_and_bound_settlement() {
-    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
-    let (mut sessions, _kill_rx) =
-        sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
-    let dir = tempfile::tempdir().unwrap();
-    Arc::get_mut(&mut sessions.inner).unwrap().agent_dir = dir.path().to_path_buf();
-    let _handle = spawn_child(&sessions).await;
-    let record = sessions.inner.children.lock().await[0].clone();
-    {
-        let mut row = record.lock().await;
-        row.notice_delivered = true;
-        row.retirement
-            .apply(super::retirement::RetirementEvent::KillConfirmed(
-                super::retirement::RetirementIntent::Delete { was_running: true },
-            ));
-    }
-    let store = dir.path().join("rlm-notice-nonces");
-    std::fs::write(&store, "blocked").unwrap();
-    let message = create_rlm_child_terminal_notice(
-        &RlmChildTerminalNotice::Cancelled {
-            child_id: "child".to_string(),
-            session_name: "lane".to_string(),
-            reason: None,
-        },
-        1,
-    );
-    let delivery = sessions.inner.deliver_terminal_notice(&record, message);
-    tokio::pin!(delivery);
-    assert!(futures::poll!(&mut delivery).is_pending());
-    assert!(matches!(
-        follow_up_rx.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
-    std::fs::remove_file(&store).unwrap();
-    delivery.await;
-    let command = tokio::time::timeout(
-        Duration::from_millis(WATCH_POLL_INTERVAL_MS * 2),
-        follow_up_rx.recv(),
-    )
-    .await
-    .expect("the delete notice is delivered after the store recovers")
-    .unwrap();
-    assert!(crate::child_status_notices::consume(
-        dir.path(),
-        command["rlmNoticeNonce"].as_str(),
-    ));
-    assert!(matches!(
-        follow_up_rx.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
-    // Notice failure must not hold the caller's settlement hook forever.
-    std::fs::remove_dir(&store).unwrap();
-    std::fs::write(&store, "blocked").unwrap();
-    let message = create_rlm_child_failure_message("child", "lane", "error", 2);
-    let closing = sessions.inner.deliver_terminal_notice(&record, message);
-    tokio::pin!(closing);
-    assert!(futures::poll!(&mut closing).is_pending());
-    tokio::time::timeout(
-        Duration::from_millis(NOTICE_DELIVERY_TIMEOUT_MS + WATCH_POLL_INTERVAL_MS),
-        closing,
-    )
-    .await
-    .expect("notice retries stop within the delivery budget");
-    assert!(matches!(
-        follow_up_rx.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
-    sessions
-        .close_children(ChildCloseReason::Killed)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -590,6 +517,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
             factory: Some(radiata_core::session_engine::rlm_host::RlmFactoryTag {
@@ -614,7 +542,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
 
     child_state.background_jobs.store(0, Ordering::SeqCst);
     let settled = sessions
-        .collect(vec![handle.rlm_child_id], 10_000)
+        .collect(vec![handle.rlm_child_id.clone()], 10_000)
         .await
         .expect("collect after background completion delivery");
     assert!(
@@ -622,6 +550,71 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
         "the child turn stays settled: {settled:?}"
     );
     assert_eq!(settled[0].factory_task_busy, Some(false));
+
+    // The completion notice's follow-up turn still works in the checkout.
+    *child_state.live_state.lock().unwrap() =
+        Some(json!({ "isStreaming": true, "sessionActions": { "queuedCount": 0 } }));
+    let follow_up = sessions
+        .collect(vec![handle.rlm_child_id], 10_000)
+        .await
+        .expect("collect during the follow-up turn");
+    assert!(follow_up[0].settled, "the run never reopens: {follow_up:?}");
+    assert_eq!(follow_up[0].factory_task_busy, Some(true));
+}
+
+/// A refresh whose direct read was idle but whose settle re-check sees the
+/// child busy again records the factory task as busy, never the stale idle.
+#[tokio::test]
+async fn an_idle_read_that_the_recheck_sees_busy_records_factory_task_busy() {
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let child_state = Arc::new(FakeChildSubagents::default());
+    // A parked idle wait keeps the settle watcher out of the scripted reads.
+    let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
+        follow_up_tx,
+        10_000,
+        FakeKill::Success,
+        FakeChild::Healthy,
+        Arc::clone(&child_state),
+    )
+    .await;
+    sessions
+        .spawn(RlmSpawnRequest {
+            prompt: "f20 child task".to_string(),
+            name: Some("f20-worker".to_string()),
+            model: None,
+            thinking: None,
+            kind: RlmSpawnKind::Subagent,
+            cwd: None,
+            spawned_by_request_id: None,
+            factory: Some(radiata_core::session_engine::rlm_host::RlmFactoryTag {
+                run_id: "run".to_string(),
+                spec_id: "spec".to_string(),
+                state_id: "state".to_string(),
+                contract: None,
+            }),
+        })
+        .await
+        .expect("spawn must succeed against the fake supervisor");
+    let record = Arc::clone(&sessions.inner.children.lock().await[0]);
+    assert!(
+        super::host::wait_for_prompt_state(
+            &record,
+            super::host::PromptWait::Admission,
+            Some(Instant::now() + Duration::from_secs(10)),
+        )
+        .await,
+        "the spawned task prompt must be admitted"
+    );
+    child_state.scripted_states.lock().unwrap().extend([
+        json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+        json!({ "isStreaming": true, "sessionActions": { "queuedCount": 0 } }),
+    ]);
+
+    assert!(
+        sessions.inner.refresh_record(&record).await,
+        "the re-check saw it busy"
+    );
+    assert_eq!(record.lock().await.factory_task_busy, Some(true));
 }
 
 /// The task-activity write is part of the direct read: while one refresh
@@ -651,6 +644,7 @@ async fn factory_task_activity_is_written_inside_the_direct_observation() {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
             factory: Some(radiata_core::session_engine::rlm_host::RlmFactoryTag {
@@ -664,14 +658,15 @@ async fn factory_task_activity_is_written_inside_the_direct_observation() {
         .expect("spawn must succeed against the fake supervisor");
     let record = Arc::clone(&sessions.inner.children.lock().await[0]);
     let direct_observation = Arc::clone(&record.lock().await.direct_observation);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !record.lock().await.run.prompt_admitted() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the spawned task prompt must be admitted"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    assert!(
+        super::host::wait_for_prompt_state(
+            &record,
+            super::host::PromptWait::Admission,
+            Some(Instant::now() + Duration::from_secs(10)),
+        )
+        .await,
+        "the spawned task prompt must be admitted"
+    );
     record.lock().await.factory_task_busy = Some(true);
 
     gate.armed.store(true, Ordering::SeqCst);
@@ -736,6 +731,7 @@ async fn a_deleted_factory_child_confirms_task_quiescence() {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
             factory: Some(radiata_core::session_engine::rlm_host::RlmFactoryTag {
@@ -771,6 +767,7 @@ async fn a_factory_child_settles_without_a_parent_notice() {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
             factory: Some(radiata_core::session_engine::rlm_host::RlmFactoryTag {
@@ -1214,6 +1211,213 @@ async fn a_child_spawned_mid_turn_prompts_after_the_parent_turn_completes() {
     gate.release.notify_one();
 }
 
+/// The recursion budget bounds subagents only: at a maxed-out depth (a
+/// depth-2 leaf under the default max of 2) an ordinary spawn refuses
+/// with the depth-limit error, while a refinement child (`refine_child`)
+/// still admits — refinement is its parent's one-shot
+/// refinement run, so refusing it at the limit would lock every depth-2
+/// session out of `refine.run()` and the compaction-triggered
+/// refinement. Red when the `!refine_child` skip is lost: the ordinary
+/// half fails on the admit, the refine half fails on the refusal.
+#[tokio::test]
+async fn a_refine_child_spawns_past_the_recursion_limit_while_an_ordinary_child_refuses() {
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
+    sessions.set_identity(ParentIdentity {
+        rlm_depth: 2,
+        model: Some("mock/mock-1".to_string()),
+        cwd: Some(std::env::temp_dir().to_string_lossy().to_string()),
+        ..ParentIdentity::with_default_depth()
+    });
+    // The ordinary spawn refuses at the limit.
+    let error = sessions
+        .spawn(RlmSpawnRequest {
+            prompt: "depth-2 leaf task".to_string(),
+            name: Some("d2-worker".to_string()),
+            model: None,
+            thinking: None,
+            cwd: None,
+            spawned_by_request_id: None,
+            kind: RlmSpawnKind::Subagent,
+            factory: None,
+        })
+        .await
+        .expect_err("the ordinary spawn must refuse at the limit");
+    assert!(
+        error
+            .to_string()
+            .contains("RLM recursion depth limit reached"),
+        "the refusal names the gate: {error}"
+    );
+    // The refinement child admits past the same limit and runs.
+    let mut outcomes = refine_outcomes(&sessions);
+    spawn_refine_child(&sessions).await;
+    next_refine_outcome(&mut outcomes, Duration::from_secs(10)).await;
+}
+
+/// A refinement child spawns nothing — no subagent, decision child, or
+/// refinement child: its children would be ordinary sessions that can
+/// write the harness, so only the refinement's parent commits harness
+/// edits. Red when any spawn kind admits under a refinement identity.
+#[tokio::test]
+async fn a_refinement_child_refuses_every_spawn() {
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
+    sessions.set_identity(ParentIdentity {
+        rlm_depth: 1,
+        model: Some("mock/mock-1".to_string()),
+        cwd: Some(std::env::temp_dir().to_string_lossy().to_string()),
+        refine_child: true,
+        ..ParentIdentity::with_default_depth()
+    });
+    for kind in [
+        RlmSpawnKind::Subagent,
+        RlmSpawnKind::Decision,
+        RlmSpawnKind::Refine,
+    ] {
+        let error = sessions
+            .spawn(RlmSpawnRequest {
+                prompt: "a refinement child's spawn".to_string(),
+                name: None,
+                model: None,
+                thinking: None,
+                cwd: None,
+                spawned_by_request_id: None,
+                kind,
+                factory: None,
+            })
+            .await
+            .expect_err("a refinement child's spawn must refuse");
+        assert!(
+            error.to_string().contains("refinement child cannot spawn"),
+            "the {kind:?} refusal names the gate: {error}"
+        );
+    }
+    assert!(
+        sessions.list_subagents().await.expect("roster").is_empty(),
+        "nothing was admitted"
+    );
+}
+
+/// The spawn-wait polarity, refinement half: a refinement child's prompt
+/// waits for its parent's release, never a turn boundary — the parent
+/// engine spawns it off-turn (`/refine` included), so a boundary would idle
+/// the child for its whole budget. Red when the turn wait comes back (the refinement
+/// child idles behind a boundary that never fires).
+#[tokio::test]
+async fn a_refine_childs_prompt_waits_for_its_release_not_the_turn_boundary() {
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
+    sessions.notify_turn_started();
+    let mut outcomes = refine_outcomes(&sessions);
+    // No boundary ever fires: the release alone sends the prompt, and the
+    // child's run ends.
+    spawn_refine_child(&sessions).await;
+    next_refine_outcome(&mut outcomes, Duration::from_secs(10)).await;
+}
+
+/// A refinement child's settle hands its final message to the refine
+/// terminal hook as the proposal — never a terminal notice into the parent
+/// conversation, even when the child messaged its parent — and the
+/// registry retires the one-shot record on its own: the engine never polls
+/// for it. Red when the notice still rides the follow-up route, when a
+/// child that messaged its parent skips the hook, or when the retire is
+/// dropped (the completed record lingers like an ordinary subagent's row).
+#[tokio::test]
+async fn a_refine_child_settle_reaches_the_refine_hook_and_retires_the_record() {
+    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
+    let mut outcomes = refine_outcomes(&sessions);
+    spawn_refine_child(&sessions).await;
+    sessions.mark_replied("child-live").await;
+    let (active_session_id, outcome) =
+        next_refine_outcome(&mut outcomes, Duration::from_secs(10)).await;
+    assert_eq!(active_session_id, "child-live");
+    assert_eq!(
+        outcome,
+        RefineChildOutcome::Answered("the child final answer".to_string()),
+        "the finished run's final message is the proposal"
+    );
+    // The settle retired the record: the roster empties on its own.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let rows = sessions
+            .list_subagents()
+            .await
+            .expect("the roster read succeeds");
+        if rows.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the settled refinement child never retired; rows: {rows:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(
+        follow_up_rx.try_recv().is_err(),
+        "a refinement child's end never reaches the parent conversation"
+    );
+}
+
+/// A refinement child whose worker dies mid-run (the unreachable give-up)
+/// hands the failure to the refine terminal hook, never the failure row.
+/// Red when `settle_failed` still delivers the generic child-failure notice.
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_refine_child_hands_its_failure_to_the_refine_hook() {
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+        }
+    });
+    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Unreachable)
+            .await;
+    let mut outcomes = refine_outcomes(&sessions);
+    spawn_refine_child(&sessions).await;
+    let (active_session_id, outcome) =
+        next_refine_outcome(&mut outcomes, Duration::from_secs(3_600)).await;
+    assert_eq!(active_session_id, "child-live");
+    assert_eq!(
+        outcome,
+        RefineChildOutcome::Failed(Some("Child worker unreachable".to_string()))
+    );
+    assert!(
+        follow_up_rx.try_recv().is_err(),
+        "no child-failure notice reaches the parent conversation"
+    );
+}
+
+/// A user cancel suppresses an ordinary child's terminal notice, but a
+/// refinement child's cancel still reaches the refine terminal hook, so its
+/// refinement fails instead of staying in flight. Red when the cancel path
+/// skips the hook.
+#[tokio::test]
+async fn a_cancelled_refine_child_reaches_the_refine_hook() {
+    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 60_000, FakeKill::Success, FakeChild::Healthy)
+            .await;
+    let mut outcomes = refine_outcomes(&sessions);
+    let handle = spawn_refine_child(&sessions).await;
+    assert!(sessions.cancel_child_run(&handle.rlm_child_id).await);
+    let (_, outcome) = next_refine_outcome(&mut outcomes, Duration::from_secs(10)).await;
+    assert_eq!(
+        outcome,
+        RefineChildOutcome::Failed(Some("Cancelled by user".to_string()))
+    );
+    assert!(
+        follow_up_rx.try_recv().is_err(),
+        "no terminal notice reaches the parent conversation"
+    );
+}
+
 /// A `collect` that lands while the task prompt is still in flight reads
 /// the child's pre-prompt idle worker: the child is still running, never a
 /// `done` settle with no answer (the factory settled its verifier before
@@ -1470,6 +1674,170 @@ async fn a_cancelled_child_keeps_its_display_running_through_the_watcher_settle(
     assert_eq!(display.status, "running");
 }
 
+/// The decision spawn resolves its model from the child's eventual cwd,
+/// never the parent's: project-scoped settings (`<cwd>/.prime/agent/settings.json`)
+/// can name a different `decisionModel` in the two directories, and the
+/// child's engine reads its own cwd — the admission must agree.
+#[tokio::test]
+async fn a_decision_spawn_resolves_the_model_from_the_child_cwd() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_dir = tmp.path().join("agent");
+    let parent_cwd = tmp.path().join("parent");
+    let child_cwd = tmp.path().join("child");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(parent_cwd.join(".prime/agent")).unwrap();
+    std::fs::create_dir_all(child_cwd.join(".prime/agent")).unwrap();
+    std::fs::write(
+        agent_dir.join("models.json"),
+        r#"{ "providers": { "fixture-decisions": {
+            "baseUrl": "https://fixture.example", "apiKey": "fixture-key", "api": "mock",
+            "models": [
+                { "id": "parent-model", "input": ["text"] },
+                { "id": "child-model", "input": ["text"] }
+            ]
+        } } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        parent_cwd.join(".prime/agent/settings.json"),
+        json!({ "decisionModel": "fixture-decisions/parent-model" }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        child_cwd.join(".prime/agent/settings.json"),
+        json!({ "decisionModel": "fixture-decisions/child-model" }).to_string(),
+    )
+    .unwrap();
+    let socket = tmp.path().join("decision-cwd.sock");
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let (kill_tx, _kill_rx) = mpsc::unbounded_channel();
+    spawn_fake_supervisor(
+        socket.clone(),
+        follow_up_tx,
+        0,
+        kill_tx,
+        FakeSupervisorScript {
+            kill: FakeKill::Success,
+            child: FakeChild::Healthy,
+            child_subagents: Arc::new(FakeChildSubagents::default()),
+            peers: Arc::new(std::sync::Mutex::new(Vec::new())),
+        },
+    )
+    .await;
+    let sessions = SupervisorChildSessions::new(
+        Arc::new(crate::supervisor_link::SupervisorLink::new(socket)),
+        agent_dir.clone(),
+        "parent-live".to_string(),
+        std::sync::Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+            agent_dir, /*telemetry_disabled*/ true,
+        )),
+        String::new(),
+    );
+    sessions.set_identity(ParentIdentity {
+        model: Some("mock/mock-1".to_string()),
+        cwd: Some(parent_cwd.to_string_lossy().to_string()),
+        ..ParentIdentity::with_default_depth()
+    });
+    let handle = sessions
+        .spawn(RlmSpawnRequest {
+            prompt: "kickoff".to_string(),
+            name: Some("f20-worker".to_string()),
+            model: None,
+            thinking: None,
+            kind: RlmSpawnKind::Decision,
+            cwd: Some(child_cwd.to_string_lossy().to_string()),
+            spawned_by_request_id: None,
+            factory: None,
+        })
+        .await
+        .expect("the decision spawn resolves through the child cwd");
+    assert_eq!(
+        handle.model, "fixture-decisions/child-model",
+        "the decision model comes from the child's project settings, not the parent's"
+    );
+    let _ = sessions.delete_subagent(handle.rlm_child_id).await;
+}
+
+/// A decision child's spawn task is a readiness handshake, not its run:
+/// the watcher's settle tail withholds the ledger display's completed
+/// flip for it — a completed display would stop the update roster from
+/// reviving a child meant to serve decisions.
+#[tokio::test]
+async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle() {
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
+    let display_dir = tempfile::tempdir().unwrap();
+    let display_file = display_dir.path().join("rlm-subagent.json");
+    std::fs::write(
+        &display_file,
+        json!({ "type": "rlm_subagent", "childId": "child-id",
+                "sessionDir": display_dir.path(), "status": "running" })
+        .to_string(),
+    )
+    .unwrap();
+    let record = Arc::new(Mutex::new(ChildRecord {
+        rlm_child_id: "child-id".to_string(),
+        session_name: "lane".to_string(),
+        active_session_id: "child-live".to_string(),
+        session_id: Some("child-file".to_string()),
+        session_dir: display_dir.path().to_string_lossy().to_string(),
+        model: String::new(),
+        label: "task".to_string(),
+        started_at_ms: 0,
+        run: RunState::reseeded(RunVerdict::Done),
+        decision_child: true,
+        answer_preview: Some("Decision child ready.".to_string()),
+        answer_text: Some("Decision child ready.".to_string()),
+        answer_captured: true,
+        replied_since_task: true,
+        progress_note: None,
+        tool_use_count: None,
+        live_observation: None,
+        direct_observation: Arc::new(Mutex::new(())),
+        notice_delivered: false,
+        factory: false,
+        factory_task_busy: None,
+        refine_child: false,
+        retirement: Retirement::live(),
+        session_file: Some(
+            display_dir
+                .path()
+                .join("session.jsonl")
+                .display()
+                .to_string(),
+        ),
+        last_emitted_status: None,
+        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+    }));
+    sessions
+        .inner
+        .children
+        .lock()
+        .await
+        .push(Arc::clone(&record));
+    let (settle_tx, mut settle_rx) = mpsc::unbounded_channel();
+    sessions.set_settle_hook(Arc::new(move || {
+        let _ = settle_tx.send(());
+    }));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sessions.inner.watch_child_settle(&record),
+    )
+    .await
+    .expect("the watcher settles the record");
+    tokio::time::timeout(Duration::from_secs(10), settle_rx.recv())
+        .await
+        .expect("the watcher's settle hook fires")
+        .expect("hook channel open");
+    let display = crate::rlm_ledger::read_rlm_subagent_display(display_dir.path())
+        .expect("display entry stays readable");
+    assert_eq!(
+        display.status, "running",
+        "a decision child meant to serve never completes its ledger display"
+    );
+}
+
 /// The `follow_up` carries exactly the TS failure row (`createRlmChildFailureMessage`).
 fn assert_failure_row(follow_up: &Value, child_id: &str, error: &str) {
     let custom = &follow_up["customMessage"];
@@ -1582,6 +1950,48 @@ async fn a_replied_child_whose_final_turn_failed_sends_no_failure_row() {
     assert!(extra.is_err(), "a replied child must not deliver a notice");
     let entries = sessions.list_subagents().await.expect("child roster");
     assert_eq!(entries[0].status, "error");
+}
+
+/// Route the registry's refinement-child terminal outcomes into a channel
+/// (the engine's refine terminal hook).
+fn refine_outcomes(
+    sessions: &SupervisorChildSessions,
+) -> mpsc::UnboundedReceiver<(String, RefineChildOutcome)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    sessions.set_refine_terminal_hook(Arc::new(move |active_session_id, outcome| {
+        let _ = tx.send((active_session_id.to_string(), outcome));
+    }));
+    rx
+}
+
+/// Spawn a refinement child and release its held task prompt (the
+/// engine's admission does both once the flight is recorded).
+async fn spawn_refine_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandle {
+    let handle = sessions
+        .spawn(RlmSpawnRequest {
+            prompt: "refinement planning pass".to_string(),
+            name: None,
+            model: None,
+            thinking: None,
+            cwd: None,
+            spawned_by_request_id: None,
+            kind: RlmSpawnKind::Refine,
+            factory: None,
+        })
+        .await
+        .expect("the refinement child spawn must succeed against the fake supervisor");
+    sessions.release_child_prompt(&handle.rlm_child_id).await;
+    handle
+}
+
+async fn next_refine_outcome(
+    outcomes: &mut mpsc::UnboundedReceiver<(String, RefineChildOutcome)>,
+    budget: Duration,
+) -> (String, RefineChildOutcome) {
+    tokio::time::timeout(budget, outcomes.recv())
+        .await
+        .expect("the refinement child's terminal outcome reaches the hook")
+        .expect("the outcome channel stays open")
 }
 
 /// An unreachable child delivers the failure row, not the no-reply notice.
@@ -3246,6 +3656,7 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         label: "task".to_string(),
         started_at_ms: 0,
         run: RunState::admitted(),
+        decision_child: false,
         answer_preview: None,
         answer_text: None,
         answer_captured: false,
@@ -3257,14 +3668,9 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         notice_delivered: false,
         factory: false,
         factory_task_busy: None,
+        refine_child: false,
         retirement: Retirement::live(),
-        usage_registration_forgotten: false,
         session_file: None,
-        attributed_rows: Some(0),
-        pending_usage_report: None,
-        usage_watch_live: false,
-        usage_rearm: false,
-        emit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         last_emitted_status: None,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
@@ -3318,6 +3724,7 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         label: "task".to_string(),
         started_at_ms: 0,
         run: RunState::admitted(),
+        decision_child: false,
         answer_preview: Some("the captured say".to_string()),
         answer_text: Some("the captured say".to_string()),
         answer_captured: true,
@@ -3329,8 +3736,8 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         notice_delivered: false,
         factory: false,
         factory_task_busy: None,
+        refine_child: false,
         retirement: Retirement::live(),
-        usage_registration_forgotten: false,
         session_file: Some(
             std::env::temp_dir()
                 .join(format!(
@@ -3340,11 +3747,6 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
                 .to_string_lossy()
                 .to_string(),
         ),
-        attributed_rows: Some(0),
-        pending_usage_report: None,
-        usage_watch_live: false,
-        usage_rearm: false,
-        emit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         last_emitted_status: None,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));

@@ -325,9 +325,17 @@ without its project Python code.",
     ]),
 ];
 
-/// Command names that once existed and now print removal guidance.
-pub const REMOVED_COMMAND_NAMES: &[&str] =
-    &["app", "daemon", "install", "manage", "remove", "uninstall"];
+/// Command names that print guidance to the replacement command instead of
+/// starting a session.
+pub const REMOVED_COMMAND_NAMES: &[&str] = &[
+    "app",
+    "daemon",
+    "install",
+    "machine",
+    "manage",
+    "remove",
+    "uninstall",
+];
 
 pub fn public_command_names() -> Vec<&'static str> {
     COMMAND_SPECS
@@ -348,13 +356,30 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
         options: &[
             ("-p, --print", "Print a response and exit"),
             (
-                "--mode <text|json|rpc|acp|daemon>",
+                "--mode <text|json|rpc|acp|a2a|daemon>",
                 "Select the output mode (default: text)",
             ),
             ("--cwd <dir>", "Use a specific working directory"),
             ("--offline", "Disable startup network operations"),
             ("--verbose", "Force verbose startup"),
             ("--daemon-socket <path>", "Use a specific daemon socket"),
+            (
+                "--a2a-host <host>",
+                "Bind address for --mode a2a (default: 127.0.0.1)",
+            ),
+            ("--a2a-port <port>", "Port for --mode a2a (default: 7800)"),
+            (
+                "--a2a-max-contexts <n>",
+                "Most live --mode a2a conversations (default: 64)",
+            ),
+            (
+                "--a2a-public-url <url>",
+                "Public URL of a TLS front for --mode a2a",
+            ),
+            (
+                "--a2a-clients <file>",
+                "JSON file of --mode a2a client names to tokens",
+            ),
         ],
     },
     OptionGroup {
@@ -363,10 +388,6 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
             ("--provider <name>", "Select a model provider"),
             ("--model <id>", "Select a model"),
             ("--api-key <key>", "Use an API key for this run"),
-            (
-                "--models <patterns>",
-                "Set comma-separated models for cycling",
-            ),
             (
                 "--thinking <level>",
                 "Set reasoning: off, minimal, low, medium, high, xhigh, max",

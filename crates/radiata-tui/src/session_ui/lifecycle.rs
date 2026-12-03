@@ -73,7 +73,6 @@ impl SessionUi {
             session_dir: options.session_dir.clone(),
             script_path: options.script_path.clone(),
             model_selection: options.model_selection.clone(),
-            models: options.models.clone(),
             model_catalog: options.model_catalog.clone(),
             model_configured_providers: options.model_configured_providers.clone(),
             model_recent_models: options.model_recent_models.clone(),
@@ -160,6 +159,7 @@ impl SessionUi {
             bash_list_epoch: 0,
             bash_updates: activity_updates.bash,
             factory_graph: serde_json::json!({"runs": []}),
+            factory_overview: serde_json::json!({"runs": []}),
             factory_view_session: None,
             factory_target_session_id: None,
             factory_refresh_in_flight: false,
@@ -169,8 +169,9 @@ impl SessionUi {
             factory_updates: activity_updates.factory,
             library_updates: activity_updates.library,
             library_list_epoch: 0,
-            library_view_session: None,
             library_detail_epoch: 0,
+            library_overview_in_flight: false,
+            library_overview_epoch: 0,
             factory_selected_run: None,
             subagents_focused: false,
             activity_group: crate::chrome::ActivityGroup::Subagents,
@@ -335,10 +336,16 @@ impl SessionUi {
                     text: "Reconnected — the daemon is finishing its restore; queued work resumes when the session comes up.".to_string(),
                     kind: crate::chat::StatusKind::Info,
                 }),
+                // A supervisor that kept serving (an abandoned update) names no update.
                 _ => view.push_entry(crate::chat::ChatEntry::Status {
-                    text: format!(
-                        "Reconnected to radiata (update {update_id}) — your session and queued work resumed."
-                    ),
+                    text: if update_id.is_empty() {
+                        "Reconnected to radiata — your session and queued work resumed."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Reconnected to radiata (update {update_id}) — your session and queued work resumed."
+                        )
+                    },
                     kind: crate::chat::StatusKind::Info,
                 }),
             },
@@ -782,55 +789,69 @@ impl SessionUi {
                 .factory_view_session
                 .as_deref()
                 .is_some_and(|session| session != self.session_id)
-                || (matches!(view.overlay, Some(Overlay::Factory(_)))
+                || (matches!(view.overlay, Some(Overlay::Factory { .. }))
                     && self.factory_view_session.as_deref() != Some(self.session_id.as_str()))
             {
-                view.close_overlay_if(|overlay| matches!(overlay, Overlay::Factory(_)));
+                view.close_overlay_if(|overlay| matches!(overlay, Overlay::Factory { .. }));
                 self.factory_selected_run = None;
                 self.factory_view_session = None;
                 self.factory_target_session_id = None;
                 self.factory_graph = serde_json::json!({"runs": []});
             }
-            // An agents-view panel the rebind tore down takes its return-to-agents-view flag
-            // with it; a kept factory page keeps it.
-            self.panel_returns_to_agents_view &= matches!(view.overlay, Some(Overlay::Factory(_)));
+            // A same-session reattach replaces the worker but keeps this
+            // mounted page, so retarget its outstanding node request to the
+            // new active-session id. The epoch drops any reply from before
+            // the reattach instead of leaving the page blank.
+            let reattached_node = self
+                .factory_view_session
+                .as_deref()
+                .filter(|session| *session == self.session_id.as_str())
+                .and(view.run_page())
+                .and_then(|factory_view| factory_view.node.as_ref())
+                .map(|node| {
+                    (
+                        node.run_id.clone(),
+                        node.state_id.clone(),
+                        // The instance the user asked for: a view still
+                        // loading it (a return from a child session) has
+                        // no selection yet, only the requested selector.
+                        node.target().instance,
+                    )
+                });
+            if let Some((run_id, state_id, selector)) = reattached_node {
+                self.open_factory_node(view, &run_id, &state_id, selector);
+            }
             // The goal panel dies with the old session too: it is a
             // snapshot of the previous session's goal state, and until
             // the new session's own `goal_update` lands it would keep
             // owning the frame over the rebind with stale content. The usage panel's
             // session spend belongs to the old session as well.
-            view.close_overlay_if(|overlay| {
-                matches!(
-                    overlay,
-                    Overlay::Goal(_) | Overlay::Info(_) | Overlay::Usage(_) | Overlay::Router(_)
-                )
+            // The machines page dies only when another session took its
+            // place (it tells its own rows from other sessions' by the
+            // session that opened it); a same-session reattach keeps it,
+            // like the run page.
+            let foreign_page =
+                |page: &crate::factory_view::LibraryView| !page.opened_by(&self.session_id);
+            view.close_overlay_if(|overlay| match overlay {
+                Overlay::Goal(_) | Overlay::Info(_) | Overlay::Usage(_) | Overlay::Router(_) => {
+                    true
+                }
+                Overlay::Library(page) => foreign_page(page),
+                _ => false,
             });
-            // Preserve the browser across same-session reattach, like the factory page.
-            if self
-                .library_view_session
-                .as_deref()
-                .is_some_and(|session| session != self.session_id)
-            {
-                view.close_overlay_if(|overlay| matches!(overlay, Overlay::Library(_)));
-                self.library_view_session = None;
-                self.library_detail_epoch = self.library_detail_epoch.wrapping_add(1);
-                self.library_list_epoch = self.library_list_epoch.wrapping_add(1);
+            if let Some(Overlay::Factory { page, .. }) = view.overlay.as_mut() {
+                if page.as_deref().is_some_and(foreign_page) {
+                    *page = None;
+                }
             }
+            // An agents-view panel the rebind tore down takes its return-to-agents-view flag
+            // with it; a kept machines or run page keeps it.
+            self.panel_returns_to_agents_view &= matches!(
+                view.overlay,
+                Some(Overlay::Factory { .. } | Overlay::Library(_))
+            );
             self.speed_stats = None;
             view.chrome.speed_text = None;
-        }
-        if let Some(Overlay::Library(library)) = view.overlay.as_ref() {
-            // Retry after recovery and fence replies from the previous attachment.
-            let open_machine = library.open_machine_name();
-            self.library_list_epoch = self.library_list_epoch.wrapping_add(1);
-            self.spawn_library_list_refresh();
-            // An open drill-in rides the same retry: its request carried the
-            // previous wire id, so re-issue it rather than leaving the page on
-            // the loader until the user backs out and drills in again.
-            if let Some(name) = open_machine {
-                self.library_detail_epoch = self.library_detail_epoch.wrapping_add(1);
-                self.spawn_library_graph_fetch(name);
-            }
         }
         // Retry countdowns belong to the previous event stream. The fresh
         // snapshot's activity flags own this attachment; only a new retry
@@ -1088,6 +1109,9 @@ fn attached_session_cwd(snapshot: &Value) -> Option<PathBuf> {
 }
 
 #[cfg(all(test, unix))]
+pub(super) use backfill_tests::mock_session_with_handler;
+
+#[cfg(all(test, unix))]
 mod backfill_tests {
     use super::*;
     use serde_json::json;
@@ -1097,68 +1121,71 @@ mod backfill_tests {
     async fn mock_session(
         socket: &std::path::Path,
         backfill_tx: mpsc::UnboundedSender<TranscriptPageNote>,
-    ) -> (
-        SessionUi,
-        tokio::task::JoinHandle<()>,
-        mpsc::UnboundedReceiver<Value>,
-    ) {
-        let (requests_tx, requests_rx) = mpsc::unbounded_channel();
+    ) -> (SessionUi, tokio::task::JoinHandle<()>) {
+        mock_session_with_capabilities(socket, backfill_tx, &[]).await
+    }
+
+    /// The mock session whose daemon hello advertises `capabilities`.
+    async fn mock_session_with_capabilities(
+        socket: &std::path::Path,
+        backfill_tx: mpsc::UnboundedSender<TranscriptPageNote>,
+        capabilities: &[&str],
+    ) -> (SessionUi, tokio::task::JoinHandle<()>) {
+        mock_session_with_handler(socket, backfill_tx, capabilities, |kind, _| {
+            (kind == "get_messages").then(|| {
+                json!({"messages": [{"role": "user", "content": "rebuilt transcript", "timestamp": 1}]})
+            })
+        })
+        .await
+    }
+
+    /// Mock session whose daemon server delegates each incoming command to `handle_command`
+    /// (`None` falls back to the standard `attach` snapshot or `{}`).
+    pub(in crate::session_ui) async fn mock_session_with_handler<F>(
+        socket: &std::path::Path,
+        backfill_tx: mpsc::UnboundedSender<TranscriptPageNote>,
+        capabilities: &[&str],
+        mut handle_command: F,
+    ) -> (SessionUi, tokio::task::JoinHandle<()>)
+    where
+        F: FnMut(&str, &Value) -> Option<Value> + Send + 'static,
+    {
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let mut hello = serde_json::to_vec(&json!({
+            "type": "daemon_hello",
+            "protocol": {"name": "prime-agent.daemon", "version": 7},
+            "serverCapabilities": capabilities,
+            "clientId": "mock",
+        }))
+        .unwrap();
+        hello.push(b'\n');
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
-            write.write_all(b"{\"type\":\"daemon_hello\",\"protocol\":{\"name\":\"prime-agent.daemon\",\"version\":7},\"serverCapabilities\":[\"factory_activity\"],\"clientId\":\"mock\"}\n").await.unwrap();
+            write.write_all(&hello).await.unwrap();
             let mut lines = BufReader::new(read).lines();
-            let mut attach_count = 0;
-            let mut graph_replies = Vec::new();
             while let Some(line) = lines.next_line().await.unwrap() {
                 let request: Value = serde_json::from_str(&line).unwrap();
-                let kind = request["command"]["type"].as_str().unwrap();
-                if kind == "factory_activity" && request["command"]["action"] == "library" {
-                    requests_tx.send(request["command"].clone()).unwrap();
-                }
-                let data = match kind {
-                    "factory_activity" if request["command"]["specId"].is_string() => {
-                        json!({"specId": request["command"]["specId"], "machine": {}})
-                    }
-                    "factory_activity" => json!({"machines": [
-                        {"name": "first", "description": "first machine", "source": "repo"},
-                        {"name": "second", "description": "second machine", "source": "repo"},
-                    ]}),
-                    "attach" => {
-                        attach_count += 1;
-                        let active_id = format!("active-{attach_count}");
-                        json!({
-                            "activeSessionId": active_id, "snapshot": {
-                                "activeSessionId": active_id, "summary": {"id": "s1", "cwd": "/tmp"},
-                                "state": {"sessionId": "s1", "cwd": "/tmp", "isStreaming": false},
-                                "messages": [], "historyBefore": 1, "lastEventSequence": 0,
-                            }, "replay": {"status": "complete", "toSequence": 0},
-                            "lastEventSequence": 0,
-                        })
-                    }
-                    "get_messages" => {
-                        json!({"messages": [{"role": "user", "content": "rebuilt transcript", "timestamp": 1}]})
-                    }
+                let command = &request["command"];
+                let kind = command["type"].as_str().unwrap();
+                let data = handle_command(kind, command).unwrap_or_else(|| match kind {
+                    "attach" => json!({
+                        "activeSessionId": "s1", "snapshot": {
+                            "activeSessionId": "s1", "summary": {"id": "s1", "cwd": "/tmp"},
+                            "state": {"sessionId": "s1", "cwd": "/tmp", "isStreaming": false},
+                            "messages": [], "historyBefore": 1, "lastEventSequence": 0,
+                        }, "replay": {"status": "complete", "toSequence": 0},
+                        "lastEventSequence": 0,
+                    }),
                     _ => json!({}),
-                };
+                });
                 let mut reply = serde_json::to_vec(&json!({
                     "type": "response", "id": request["id"], "command": kind,
                     "success": true, "data": data,
                 }))
                 .unwrap();
                 reply.push(b'\n');
-                if kind == "factory_activity" && request["command"]["specId"].is_string() {
-                    // Hold graph replies until a reattach, without holding other requests.
-                    graph_replies.push(reply);
-                    continue;
-                }
                 write.write_all(&reply).await.unwrap();
-                if kind == "attach" {
-                    for graph_reply in graph_replies.drain(..) {
-                        write.write_all(&graph_reply).await.unwrap();
-                    }
-                }
             }
         });
         let mut options =
@@ -1191,961 +1218,264 @@ mod backfill_tests {
         )
         .await
         .unwrap();
-        (session, server, requests_rx)
+        (session, server)
     }
 
-    fn library_view(view: &AgentView) -> Option<&crate::factory_view::LibraryView> {
-        match view.overlay.as_ref() {
-            Some(Overlay::Library(library)) => Some(library),
-            _ => None,
-        }
-    }
-
-    fn library_view_mut(view: &mut AgentView) -> Option<&mut crate::factory_view::LibraryView> {
-        match view.overlay.as_mut() {
-            Some(Overlay::Library(library)) => Some(library),
-            _ => None,
-        }
-    }
-
+    /// A drill-in reply that lands after a run page opened over the machines page drops: Esc
+    /// from the run page returns to the list as it was left, not to a drill-in.
     #[tokio::test]
-    async fn library_rebind_preserves_only_the_same_durable_session() {
+    async fn a_drill_in_reply_behind_the_run_page_drops() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, mut requests) = mock_session(
-                &dir.path().join("library-rebind.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
+            let socket = dir.path().join("drill.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
             let mut view = AgentView::new(crate::theme::Theme::builtin(
                 "prime",
                 crate::theme::ColorMode::TrueColor,
             ));
-            session.open_library_page(&mut view);
-            assert_eq!(requests.recv().await.unwrap()["action"], "library");
-            library_view_mut(&mut view).unwrap().apply_machines(
-                crate::factory_view::parse_library_machines(&json!({"machines": [
-                    {"name": "first", "description": "", "source": "repo"},
-                    {"name": "second", "description": "", "source": "repo"},
-                ]})),
-            );
-            let down = crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Down,
-                crossterm::event::KeyModifiers::NONE,
-            );
-            session
-                .handle_key(down, &mut view, &mut true)
-                .await
-                .unwrap();
-            session.attach_session("s1", DockFold::Held).await.unwrap();
-            session.rebuild_view(&mut view, &RebuildKind::Rebind);
-            assert_eq!(
-                requests.recv().await.unwrap()["action"],
-                "library",
-                "reattach retargets the list fetch"
-            );
-            assert_eq!(
-                library_view(&view)
-                    .unwrap()
-                    .selected_machine()
-                    .unwrap()
-                    .name,
-                "second"
-            );
-            session.session_id = "different-session".to_string();
-            session.rebuild_view(&mut view, &RebuildKind::Rebind);
-            assert!(library_view(&view).is_none());
-            assert!(session.library_view_session.is_none());
-            drop(session);
-            server.abort();
-        })
-        .await
-        .expect("library session path completes within ten seconds");
-    }
-
-    /// One Ctrl+C press dispatched at the library page counts once for the
-    /// force-quit guard: the session loop already reports every dispatched
-    /// key, so the page must not report the same press again. A second
-    /// count would disarm the watchdog while a queued press is unhandled.
-    #[tokio::test]
-    async fn one_library_ctrl_c_press_reports_one_handled_key() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
-                &dir.path().join("library-ctrl-c.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
-            let mut view = AgentView::new(crate::theme::Theme::builtin(
-                "prime",
-                crate::theme::ColorMode::TrueColor,
-            ));
-            view.overlay = Some(Overlay::Library(crate::factory_view::LibraryView::new(
-                Vec::new(),
-                20,
-            )));
-            session
-                .handle_key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Char('c'),
-                        crossterm::event::KeyModifiers::CONTROL,
-                    ),
-                    &mut view,
-                    &mut true,
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                session.exit_guard.handled_ctrl_c(),
-                1,
-                "one dispatched Ctrl+C is one handled press, whichever surface consumes it"
-            );
-            assert!(library_view(&view).is_none(), "the library page closes");
-            drop(session);
-            server.abort();
-        })
-        .await
-        .expect("library Ctrl+C dispatch completes within ten seconds");
-    }
-
-    #[tokio::test]
-    async fn library_graph_reply_survives_same_session_rebind() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, mut requests) = mock_session(
-                &dir.path().join("library-rebind-graph.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
-            let mut view = AgentView::new(crate::theme::Theme::builtin(
-                "prime",
-                crate::theme::ColorMode::TrueColor,
-            ));
-            let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
-            session.library_updates = updates_tx;
-            session.open_library_page(&mut view);
-            assert_eq!(requests.recv().await.unwrap()["action"], "library");
-            session.apply_library_update(updates_rx.recv().await.unwrap(), &mut view);
-            session
-                .handle_key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Enter,
-                        crossterm::event::KeyModifiers::NONE,
-                    ),
-                    &mut view,
-                    &mut true,
-                )
-                .await
-                .unwrap();
-            let graph_request = requests.recv().await.unwrap();
-            assert_eq!(graph_request["specId"], "first");
-            assert_eq!(graph_request["activeSessionId"], session.active_session_id);
-            let previous_active_id = session.active_session_id.clone();
-            let durable_id = session.session_id.clone();
-            session
-                .attach_session(&durable_id, DockFold::Held)
-                .await
-                .unwrap();
-            assert_ne!(session.active_session_id, previous_active_id);
-            assert_eq!(session.session_id, durable_id);
-            session.rebuild_view(&mut view, &RebuildKind::Rebind);
-            let (graph_session, graph_epoch) = loop {
-                let update = updates_rx.recv().await.unwrap();
-                let graph_identity = match &update {
-                    crate::session_ui::LibraryUpdate::Graph { session, epoch, .. } => {
-                        Some((session.clone(), *epoch))
-                    }
-                    crate::session_ui::LibraryUpdate::Machines { .. }
-                    | crate::session_ui::LibraryUpdate::Error { .. } => None,
-                };
-                session.apply_library_update(update, &mut view);
-                if let Some(identity) = graph_identity {
-                    break identity;
-                }
-            };
-            let frame = view.render_frame(100, 30);
-            let text = frame
-                .iter()
-                .flatten()
-                .map(|span| span.content.as_str())
-                .collect::<String>();
-            assert!(
-                text.contains("machine: first"),
-                "the old attachment's pending graph opens after same-session rebind: {text}"
-            );
-            session.apply_library_update(
-                crate::session_ui::LibraryUpdate::Graph {
-                    session: graph_session.clone(),
-                    epoch: graph_epoch,
-                    name: "first".to_string(),
-                    result: Err("graph request failed before reattach".to_string()),
-                },
-                &mut view,
-            );
-            let frame = view.render_frame(100, 30);
-            let text = frame
-                .iter()
-                .flatten()
-                .map(|span| span.content.as_str())
-                .collect::<String>();
-            assert!(
-                text.contains("graph request failed before reattach"),
-                "{text}"
-            );
-            session.session_id = "different-session".to_string();
-            session.rebuild_view(&mut view, &RebuildKind::Rebind);
-            session.open_library_page(&mut view);
-            session.dirty = false;
-            session.apply_library_update(
-                crate::session_ui::LibraryUpdate::Graph {
-                    session: graph_session,
-                    epoch: session.library_detail_epoch,
-                    name: "first".to_string(),
-                    result: Ok(json!({"specId": "first", "machine": {}})),
-                },
-                &mut view,
-            );
-            assert!(
-                !session.dirty,
-                "a different durable session rejects the graph"
-            );
-            drop(session);
-            server.abort();
-        })
-        .await
-        .expect("library graph survives reattachment within ten seconds");
-    }
-
-    #[tokio::test]
-    async fn library_resync_retries_the_list_and_rejects_previous_replies() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, mut requests) = mock_session(
-                &dir.path().join("library-resync.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
-            let mut view = AgentView::new(crate::theme::Theme::builtin(
-                "prime",
-                crate::theme::ColorMode::TrueColor,
-            ));
-            let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
-            session.library_updates = updates_tx;
-            session.open_library_page(&mut view);
-            assert_eq!(requests.recv().await.unwrap()["action"], "library");
-            let previous_epoch = session.library_list_epoch;
-            let previous_reply = updates_rx.recv().await.unwrap();
-            session.apply_library_update(
-                crate::session_ui::LibraryUpdate::Error {
-                    session: session.active_session_id.clone(),
-                    epoch: previous_epoch,
-                    message: "disconnected list request".to_string(),
-                },
-                &mut view,
-            );
-            session.attach_session("s1", DockFold::Held).await.unwrap();
-            session.rebuild_view(&mut view, &RebuildKind::Resync);
-            assert_eq!(requests.recv().await.unwrap()["action"], "library");
-            session.apply_library_update(previous_reply, &mut view);
-            assert!(
-                library_view(&view).unwrap().selected_machine().is_none(),
-                "the previous attachment's list cannot populate the page"
-            );
-            let fresh_reply = updates_rx.recv().await.unwrap();
-            session.apply_library_update(fresh_reply, &mut view);
-            assert_eq!(
-                library_view(&view)
-                    .unwrap()
-                    .selected_machine()
-                    .unwrap()
-                    .name,
-                "first"
-            );
-            session.apply_library_update(
-                crate::session_ui::LibraryUpdate::Error {
-                    session: session.active_session_id.clone(),
-                    epoch: previous_epoch,
-                    message: "late disconnected error".to_string(),
-                },
-                &mut view,
-            );
-            let frame = view.render_frame(100, 30);
-            let text = frame
-                .iter()
-                .flatten()
-                .map(|span| span.content.as_str())
-                .collect::<String>();
-            assert!(!text.contains("disconnected"), "{text}");
-            drop(session);
-            server.abort();
-        })
-        .await
-        .expect("library recovery retries the list within ten seconds");
-    }
-
-    #[tokio::test]
-    async fn library_graph_survives_harmless_keys_but_not_selection_changes() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, mut requests) = mock_session(
-                &dir.path().join("library-harmless-keys.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
-            let mut view = AgentView::new(crate::theme::Theme::builtin(
-                "prime",
-                crate::theme::ColorMode::TrueColor,
-            ));
-            let machines = crate::factory_view::parse_library_machines(&json!({"machines": [
-                {"name": "first", "description": "", "source": "repo"},
-            ]}));
-            for key in [KeyCode::Char('x'), KeyCode::Up, KeyCode::Down] {
-                for result in [
-                    Ok(json!({"specId": "first", "machine": {}})),
-                    Err("graph request failed".to_string()),
-                ] {
-                    view.overlay = Some(Overlay::Library(crate::factory_view::LibraryView::new(
-                        machines.clone(),
-                        20,
-                    )));
-                    session
-                        .handle_library_view_key(
-                            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                            &mut view,
-                        )
-                        .unwrap();
-                    assert_eq!(requests.recv().await.unwrap()["specId"], "first");
-                    let epoch = session.library_detail_epoch;
-                    session
-                        .handle_key(KeyEvent::new(key, KeyModifiers::NONE), &mut view, &mut true)
-                        .await
-                        .unwrap();
-                    let expected = if result.is_ok() {
-                        "machine: first"
-                    } else {
-                        "graph request failed"
-                    };
-                    session.apply_library_update(
-                        crate::session_ui::LibraryUpdate::Graph {
-                            session: session.session_id.clone(),
-                            epoch,
-                            name: "first".to_string(),
-                            result,
-                        },
-                        &mut view,
-                    );
-                    let frame = view.render_frame(100, 30);
-                    let text = frame
-                        .iter()
-                        .flatten()
-                        .map(|span| span.content.as_str())
-                        .collect::<String>();
-                    assert!(
-                        text.contains(expected),
-                        "{key:?} must preserve the pending reply: {text}"
-                    );
-                }
-            }
-            view.overlay = Some(Overlay::Library(crate::factory_view::LibraryView::new(
-                crate::factory_view::parse_library_machines(&json!({"machines": [
-                    {"name": "first", "description": "", "source": "repo"},
-                    {"name": "second", "description": "", "source": "repo"},
-                ]})),
-                20,
-            )));
-            session
-                .handle_library_view_key(
-                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                    &mut view,
-                )
-                .unwrap();
-            assert_eq!(requests.recv().await.unwrap()["specId"], "first");
-            let epoch = session.library_detail_epoch;
-            session
-                .handle_key(
-                    KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-                    &mut view,
-                    &mut true,
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                library_view(&view)
-                    .unwrap()
-                    .selected_machine()
-                    .unwrap()
-                    .name,
-                "second"
-            );
-            for result in [
-                Ok(json!({"specId": "first", "machine": {}})),
-                Err("stale graph failure".to_string()),
-            ] {
-                session.dirty = false;
-                session.apply_library_update(
-                    crate::session_ui::LibraryUpdate::Graph {
-                        session: session.session_id.clone(),
-                        epoch,
-                        name: "first".to_string(),
-                        result,
-                    },
-                    &mut view,
-                );
-                assert!(
-                    !session.dirty,
-                    "changed selection rejects the previous graph result or error"
-                );
-            }
-            let frame = view.render_frame(100, 30);
-            let text = frame
-                .iter()
-                .flatten()
-                .map(|span| span.content.as_str())
-                .collect::<String>();
-            assert!(!text.contains("machine: first"), "{text}");
-            assert!(!text.contains("stale graph failure"), "{text}");
-            drop(session);
-            server.abort();
-        })
-        .await
-        .expect("library graph keys complete within ten seconds");
-    }
-
-    #[tokio::test]
-    async fn library_list_refresh_retires_graph_only_when_selected_machine_changes() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, mut requests) = mock_session(
-                &dir.path().join("library-refresh-selection.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
-            let mut view = AgentView::new(crate::theme::Theme::builtin(
-                "prime",
-                crate::theme::ColorMode::TrueColor,
-            ));
-            let first = json!({"name": "first", "description": "", "source": "repo"});
-            let second = json!({"name": "second", "description": "", "source": "repo"});
-            for remove_selected in [true, false] {
-                for result in [
-                    Ok(json!({"specId": "first", "machine": {}})),
-                    Err("graph request failed".to_string()),
-                ] {
-                    view.overlay = Some(Overlay::Library(crate::factory_view::LibraryView::new(
-                        crate::factory_view::parse_library_machines(&json!({
-                            "machines": [first.clone(), second.clone()]
-                        })),
-                        20,
-                    )));
-                    session
-                        .handle_library_view_key(
-                            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                            &mut view,
-                        )
-                        .unwrap();
-                    assert_eq!(requests.recv().await.unwrap()["specId"], "first");
-                    let epoch = session.library_detail_epoch;
-                    let refreshed = if remove_selected {
-                        vec![second.clone()]
-                    } else {
-                        vec![second.clone(), first.clone()]
-                    };
-                    session.apply_library_update(
-                        crate::session_ui::LibraryUpdate::Machines {
-                            session: session.active_session_id.clone(),
-                            epoch: session.library_list_epoch,
-                            data: json!({"machines": refreshed}),
-                        },
-                        &mut view,
-                    );
-                    assert_eq!(
-                        library_view(&view)
-                            .unwrap()
-                            .selected_machine()
-                            .unwrap()
-                            .name,
-                        if remove_selected { "second" } else { "first" }
-                    );
-                    let reply_text = if result.is_ok() {
-                        "machine: first"
-                    } else {
-                        "graph request failed"
-                    };
-                    session.apply_library_update(
-                        crate::session_ui::LibraryUpdate::Graph {
-                            session: session.session_id.clone(),
-                            epoch,
-                            name: "first".to_string(),
-                            result,
-                        },
-                        &mut view,
-                    );
-                    let frame = view.render_frame(100, 30);
-                    let text = frame
-                        .iter()
-                        .flatten()
-                        .map(|span| span.content.as_str())
-                        .collect::<String>();
-                    assert_eq!(
-                        text.contains(reply_text),
-                        !remove_selected,
-                        "list refresh must retire replies only when selection changes: {text}"
-                    );
-                }
-            }
-            drop(session);
-            server.abort();
-        })
-        .await
-        .expect("library list selection refresh completes within ten seconds");
-    }
-
-    #[tokio::test]
-    async fn library_list_success_does_not_clear_a_graph_failure() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
-                &dir.path().join("library-error-order.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
-            let mut view = AgentView::new(crate::theme::Theme::builtin(
-                "prime",
-                crate::theme::ColorMode::TrueColor,
-            ));
-            let machines = json!({"machines": [
-                {"name": "first", "description": "", "source": "repo"}
-            ]});
-            view.overlay = Some(Overlay::Library(crate::factory_view::LibraryView::new(
-                crate::factory_view::parse_library_machines(&machines),
-                20,
-            )));
-            for graph_failed in [false, true] {
-                session.apply_library_update(
-                    crate::session_ui::LibraryUpdate::Error {
-                        session: session.active_session_id.clone(),
-                        epoch: session.library_list_epoch,
-                        message: "list request failed".to_string(),
-                    },
-                    &mut view,
-                );
-                if graph_failed {
-                    session.apply_library_update(
-                        crate::session_ui::LibraryUpdate::Graph {
-                            session: session.session_id.clone(),
-                            epoch: session.library_detail_epoch,
-                            name: "first".to_string(),
-                            result: Err("graph request failed".to_string()),
-                        },
-                        &mut view,
-                    );
-                }
-                session.apply_library_update(
-                    crate::session_ui::LibraryUpdate::Machines {
-                        session: session.active_session_id.clone(),
-                        epoch: session.library_list_epoch,
-                        data: machines.clone(),
-                    },
-                    &mut view,
-                );
-                let frame = view.render_frame(100, 30);
-                let text = frame
-                    .iter()
-                    .flatten()
-                    .map(|span| span.content.as_str())
-                    .collect::<String>();
-                assert!(!text.contains("list request failed"), "{text}");
-                assert_eq!(
-                    text.contains("graph request failed"),
-                    graph_failed,
-                    "{text}"
-                );
-            }
-            session.apply_library_update(
-                crate::session_ui::LibraryUpdate::Graph {
-                    session: session.session_id.clone(),
-                    epoch: session.library_detail_epoch,
-                    name: "first".to_string(),
-                    result: Ok(json!({"specId": "first", "machine": {}})),
-                },
-                &mut view,
-            );
-            let frame = view.render_frame(100, 30);
-            let text = frame
-                .iter()
-                .flatten()
-                .map(|span| span.content.as_str())
-                .collect::<String>();
-            assert!(text.contains("machine: first"), "{text}");
-            assert!(!text.contains("graph request failed"), "{text}");
-            for replace_list in [false, true] {
-                let two_machines = json!({"machines": [
-                    {"name": "first", "description": "", "source": "repo"},
-                    {"name": "second", "description": "", "source": "repo"}
-                ]});
-                view.overlay = Some(Overlay::Library(crate::factory_view::LibraryView::new(
-                    crate::factory_view::parse_library_machines(&two_machines),
-                    20,
-                )));
-                session.apply_library_update(
-                    crate::session_ui::LibraryUpdate::Graph {
-                        session: session.session_id.clone(),
-                        epoch: session.library_detail_epoch,
-                        name: "first".to_string(),
-                        result: Err("graph request failed".to_string()),
-                    },
-                    &mut view,
-                );
-                if replace_list {
-                    session.apply_library_update(
-                        crate::session_ui::LibraryUpdate::Machines {
-                            session: session.active_session_id.clone(),
-                            epoch: session.library_list_epoch,
-                            data: json!({"machines": [two_machines["machines"][1].clone()]}),
-                        },
-                        &mut view,
-                    );
-                } else {
-                    session
-                        .handle_library_view_key(
-                            crossterm::event::KeyEvent::new(
-                                crossterm::event::KeyCode::Down,
-                                crossterm::event::KeyModifiers::NONE,
-                            ),
-                            &mut view,
-                        )
-                        .unwrap();
-                }
-                assert_eq!(
-                    library_view(&view)
-                        .unwrap()
-                        .selected_machine()
-                        .unwrap()
-                        .name,
-                    "second"
-                );
-                let frame = view.render_frame(100, 30);
-                let text = frame
-                    .iter()
-                    .flatten()
-                    .map(|span| span.content.as_str())
-                    .collect::<String>();
-                assert!(!text.contains("graph request failed"), "{text}");
-            }
-            drop(session);
-            server.abort();
-        })
-        .await
-        .expect("library error ordering completes within ten seconds");
-    }
-
-    #[tokio::test]
-    async fn library_navigation_dirties_selection_and_detail_back() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
-                &dir.path().join("library-keys.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
-            let mut view = AgentView::new(crate::theme::Theme::builtin(
-                "prime",
-                crate::theme::ColorMode::TrueColor,
-            ));
-            session.open_library_page(&mut view);
-            library_view_mut(&mut view).unwrap().apply_machines(
-                crate::factory_view::parse_library_machines(&json!({"machines": [
-                    {"name": "first", "description": "", "source": "repo"},
-                    {"name": "second", "description": "", "source": "repo"},
-                ]})),
-            );
-            session.dirty = false;
-            session
-                .handle_key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Down,
-                        crossterm::event::KeyModifiers::NONE,
-                    ),
-                    &mut view,
-                    &mut true,
-                )
-                .await
-                .unwrap();
-            assert!(
-                session.dirty,
-                "selection navigation repaints without another event"
-            );
-            assert_eq!(
-                library_view(&view)
-                    .unwrap()
-                    .selected_machine()
-                    .unwrap()
-                    .name,
-                "second"
-            );
-            library_view_mut(&mut view)
-                .unwrap()
-                .apply_detail("second", &json!({"specId": "second", "machine": {}}));
-            session.dirty = false;
-            session
-                .handle_key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Esc,
-                        crossterm::event::KeyModifiers::NONE,
-                    ),
-                    &mut view,
-                    &mut true,
-                )
-                .await
-                .unwrap();
-            assert!(session.dirty, "back from detail repaints the list");
-            let frame = view.render_frame(100, 30);
-            let text = frame
-                .iter()
-                .flatten()
-                .map(|span| span.content.as_str())
-                .collect::<String>();
-            assert!(text.contains("machine library"), "{text}");
-            assert!(!text.contains("machine: second"), "{text}");
-            drop(session);
-            server.abort();
-        })
-        .await
-        .expect("library session path completes within ten seconds");
-    }
-
-    #[tokio::test]
-    async fn library_back_fences_the_pending_drill_in() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
-                &dir.path().join("library-back.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
-            let mut view = AgentView::new(crate::theme::Theme::builtin(
-                "prime",
-                crate::theme::ColorMode::TrueColor,
-            ));
-            session.open_library_page(&mut view);
-            library_view_mut(&mut view).unwrap().apply_machines(
-                crate::factory_view::parse_library_machines(&json!({"machines": [
-                    {"name": "first", "description": "", "source": "repo"},
-                ]})),
-            );
-            library_view_mut(&mut view)
-                .unwrap()
-                .apply_detail("first", &json!({"specId": "first", "machine": {}}));
-            let epoch_before_back = session.library_detail_epoch;
-            let issued_at = session.library_detail_epoch;
-            session
-                .handle_key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Esc,
-                        crossterm::event::KeyModifiers::NONE,
-                    ),
-                    &mut view,
-                    &mut true,
-                )
-                .await
-                .unwrap();
-            assert!(
-                session.library_detail_epoch > epoch_before_back,
-                "back from the drill-in bumps the detail epoch"
-            );
-            // A reply issued before the back is stale and must not restore
-            // the detail or its error.
-            session.dirty = false;
-            session.apply_library_update(
-                crate::session_ui::LibraryUpdate::Graph {
-                    session: session.session_id.clone(),
-                    epoch: issued_at,
-                    name: "first".to_string(),
-                    result: Ok(json!({"specId": "first", "machine": {}})),
-                },
-                &mut view,
-            );
-            assert!(!session.dirty, "a reply from before the back is dropped");
-            let frame = view.render_frame(100, 30);
-            let text = frame
-                .iter()
-                .flatten()
-                .map(|span| span.content.as_str())
-                .collect::<String>();
-            assert!(!text.contains("machine: first"), "{text}");
-            drop(session);
-            server.abort();
-        })
-        .await
-        .expect("the back fence completes within ten seconds");
-    }
-
-    #[tokio::test]
-    async fn library_graph_never_blocks_keys_or_reopens_a_replaced_page() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, mut requests) = mock_session(
-                &dir.path().join("library-graph.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
-            let mut view = AgentView::new(crate::theme::Theme::builtin(
-                "prime",
-                crate::theme::ColorMode::TrueColor,
-            ));
-            let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
-            session.library_updates = updates_tx;
-            session.open_library_page(&mut view);
-            let frame = view.render_frame(100, 30);
-            let text = frame
-                .iter()
-                .flatten()
-                .map(|span| span.content.as_str())
-                .collect::<String>();
-            assert!(
-                text.contains("Loading machines"),
-                "the open path mounts a loader: {text}"
-            );
-            let update = updates_rx.recv().await.unwrap();
-            session.apply_library_update(update, &mut view);
-            assert_eq!(requests.recv().await.unwrap()["action"], "library");
-            let enter = crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Enter,
-                crossterm::event::KeyModifiers::NONE,
-            );
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                session.handle_key(enter, &mut view, &mut true),
-            )
-            .await
-            .expect("a hanging graph request cannot hold the input path")
-            .unwrap();
-            assert_eq!(requests.recv().await.unwrap()["specId"], "first");
-            let epoch = session.library_detail_epoch;
-            let stale = |session_id: String| crate::session_ui::LibraryUpdate::Graph {
-                session: session_id,
-                epoch,
-                name: "first".to_string(),
-                result: Ok(json!({"specId": "first", "machine": {}})),
-            };
-            session
-                .handle_key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Down,
-                        crossterm::event::KeyModifiers::NONE,
-                    ),
-                    &mut view,
-                    &mut true,
-                )
-                .await
-                .unwrap();
-            session.dirty = false;
-            session.apply_library_update(stale(session.session_id.clone()), &mut view);
-            assert!(
-                !session.dirty,
-                "selection navigation retires the previous drill-in"
-            );
-            session
-                .handle_key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Esc,
-                        crossterm::event::KeyModifiers::NONE,
-                    ),
-                    &mut view,
-                    &mut true,
-                )
-                .await
-                .unwrap();
-            assert!(
-                library_view(&view).is_none(),
-                "Esc closes while the sink still hangs"
-            );
-            session.open_library_page(&mut view);
-            session.dirty = false;
-            session.apply_library_update(stale(session.session_id.clone()), &mut view);
-            assert!(!session.dirty, "a previous mount cannot reopen its detail");
-            session.apply_library_update(
-                crate::session_ui::LibraryUpdate::Graph {
-                    session: "old-active-session".to_string(),
-                    epoch: session.library_detail_epoch,
-                    name: "first".to_string(),
-                    result: Ok(json!({"specId": "first", "machine": {}})),
-                },
-                &mut view,
-            );
-            assert!(
-                !session.dirty,
-                "a foreign active session cannot deliver a graph"
-            );
-            session.apply_library_update(
-                crate::session_ui::LibraryUpdate::Graph {
-                    session: session.session_id.clone(),
-                    epoch: session.library_detail_epoch,
-                    name: "first".to_string(),
-                    result: Ok(json!({"specId": "first", "machine": {}})),
-                },
-                &mut view,
-            );
-            let frame = view.render_frame(100, 30);
-            let text = frame
-                .iter()
-                .flatten()
-                .map(|span| span.content.as_str())
-                .collect::<String>();
-            assert!(
-                text.contains("machine: first"),
-                "a current reply mounts detail: {text}"
-            );
-            drop(session);
-            server.abort();
-        })
-        .await
-        .expect("library session path completes within ten seconds");
-    }
-
-    #[tokio::test]
-    async fn dock_library_and_factory_replace_each_other_and_consume_paste() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
-                &dir.path().join("library-pages.sock"),
-                mpsc::unbounded_channel().0,
-            )
-            .await;
-            let mut view = AgentView::new(crate::theme::Theme::builtin(
-                "prime",
-                crate::theme::ColorMode::TrueColor,
-            ));
-            session.open_dock_group_from_click(crate::chrome::ActivityGroup::Factory, &mut view);
-            assert!(matches!(view.overlay, Some(Overlay::Factory(_))));
-            session.panel_returns_to_agents_view = true;
-            session.open_dock_group_from_click(crate::chrome::ActivityGroup::Library, &mut view);
-            assert!(matches!(view.overlay, Some(Overlay::Library(_))));
-            assert!(!session.panel_returns_to_agents_view);
-            view.editor.set_text("draft");
-            assert!(view.route_paste("unwanted hidden input"));
-            assert_eq!(view.editor.get_lines().join("\n"), "draft");
-            session.open_dock_group_from_click(crate::chrome::ActivityGroup::Factory, &mut view);
-            assert!(matches!(view.overlay, Some(Overlay::Factory(_))));
-            session.captain_dock = Some(crate::chrome::CaptainDockState {
-                project_id: "proj-1".into(),
-                name: "alpha".into(),
-                state: "active".into(),
-                working: 1,
-                ..Default::default()
+            let page = crate::factory_view::LibraryView::new(Vec::new(), Vec::new(), 20);
+            view.overlay = Some(Overlay::Factory {
+                run: crate::factory_view::FactoryView::from_reply(&json!({ "runs": [] }), 12),
+                page: Some(Box::new(page)),
             });
-            session.open_dock_group_from_click(crate::chrome::ActivityGroup::Captain, &mut view);
-            assert!(matches!(view.overlay, Some(Overlay::Captain(_))));
-            assert_eq!(session.captain_focus_query.as_deref(), Some("proj-1"));
+            let graph = json!({
+                "runId": null, "specId": "rsi", "state": null,
+                "machine": {"states": [{"id": "plan", "entry": true}], "transitions": [], "order": ["plan"]},
+                "nodes": [],
+            });
+            session.apply_library_update(
+                crate::session_ui::LibraryUpdate::Detail {
+                    session: session.active_session_id.clone(),
+                    epoch: session.library_detail_epoch,
+                    name: "rsi".to_string(),
+                    result: Ok(graph),
+                },
+                &mut view,
+            );
+            let page = view.machines_page().expect("the machines page stays under the run page");
+            let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+            let text: String = page
+                .render(&theme, 80, &crate::keybindings::KeybindingsManager::new())
+                .iter()
+                .flatten()
+                .map(|span| span.content.as_str())
+                .collect();
+            assert!(!text.contains("machine: rsi"), "the hidden page stays on its list: {text}");
             drop(session);
             server.abort();
         })
         .await
-        .expect("library session path completes within ten seconds");
+        .expect("mock session open and fold complete within ten seconds");
+    }
+
+    /// A node view remounted on a cold run cache (the run is not listed yet) keeps its template
+    /// files unloaded, so a later refresh still fetches them; it never settles them as empty.
+    #[tokio::test]
+    async fn a_cold_cache_node_mount_keeps_its_files_fetch_pending() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("cold.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["factory_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_agents_view_panel(
+                crate::interactive::SessionPanel::FactoryRuns {
+                    row: Some(crate::factory_view::FactoryRow::header("run-1")),
+                    node: Some(crate::factory_view::node::NodeTarget {
+                        run_id: "run-1".to_string(),
+                        state_id: "worker".to_string(),
+                        instance: None,
+                    }),
+                },
+                true,
+                &mut view,
+            );
+            let node = view
+                .run_page()
+                .and_then(|factory_view| factory_view.node.as_ref())
+                .expect("the node view mounts");
+            assert!(
+                node.files.is_none(),
+                "the files stay unloaded on a cold cache"
+            );
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open and node mount complete within ten seconds");
+    }
+
+    /// A same-session rebind re-requests the instance the node view asked for. A view that came
+    /// back from a child session is still loading that instance: it has no selection yet, only
+    /// the requested selector, and the rebind's new request must keep it.
+    #[tokio::test]
+    async fn a_same_session_rebind_keeps_the_requested_node_instance() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("node.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["factory_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_agents_view_panel(
+                crate::interactive::SessionPanel::FactoryRuns {
+                    row: Some(crate::factory_view::FactoryRow::header("run-1")),
+                    node: Some(crate::factory_view::node::NodeTarget {
+                        run_id: "run-1".to_string(),
+                        state_id: "worker".to_string(),
+                        instance: Some((0, 1)),
+                    }),
+                },
+                true,
+                &mut view,
+            );
+            let target = |view: &AgentView| {
+                view.run_page()
+                    .and_then(|factory_view| factory_view.node.as_ref())
+                    .map(crate::factory_view::node::NodeView::target)
+                    .and_then(|target| target.instance)
+            };
+            assert_eq!(
+                target(&view),
+                Some((0, 1)),
+                "the remount asks for the instance"
+            );
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            assert_eq!(
+                target(&view),
+                Some((0, 1)),
+                "the rebind's request keeps the instance the user asked for"
+            );
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open, node mount and rebind complete within ten seconds");
+    }
+
+    /// A node reply addressed to the active id a reattach replaced still settles its request:
+    /// the epoch alone names the request, so the run refresh keeps refetching the node.
+    #[tokio::test]
+    async fn a_node_reply_for_a_replaced_active_id_settles_its_request() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("reply.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["factory_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_agents_view_panel(
+                crate::interactive::SessionPanel::FactoryRuns {
+                    row: Some(crate::factory_view::FactoryRow::header("run-1")),
+                    node: Some(crate::factory_view::node::NodeTarget {
+                        run_id: "run-1".to_string(),
+                        state_id: "worker".to_string(),
+                        instance: None,
+                    }),
+                },
+                true,
+                &mut view,
+            );
+            let in_flight = |view: &AgentView| {
+                view.run_page()
+                    .and_then(|factory_view| factory_view.node.as_ref())
+                    .is_some_and(crate::factory_view::node::NodeView::request_in_flight)
+            };
+            assert!(in_flight(&view), "the mount sends the node request");
+            let request_epoch = session.factory_node_epoch;
+            // A same-session reattach replaces the active id while the request is out.
+            session.active_session_id = "reattached-worker".to_string();
+            session.apply_factory_update(
+                crate::session_ui::FactoryUpdate::Node {
+                    run_id: "run-1".to_string(),
+                    state_id: "worker".to_string(),
+                    request_epoch,
+                    result: Err("worker replaced".to_string()),
+                },
+                &mut view,
+            );
+            assert!(!in_flight(&view), "the reply settles the request");
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open, node mount and reply complete within ten seconds");
+    }
+
+    /// A same-session rebind while the node's template-files fetch is out sends a new fetch on
+    /// the reattached active session: the old fetch's reply names the replaced session and is
+    /// dropped, so the view must not keep waiting on it.
+    #[tokio::test]
+    async fn a_same_session_rebind_refetches_the_node_files_in_flight() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("files.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["factory_activity"],
+            )
+            .await;
+            let (factory_tx, mut factory_rx) = mpsc::unbounded_channel();
+            session.factory_updates = factory_tx;
+            session.factory_graph = json!({"runs": [
+                {"runId": "run-1", "specId": "pipeline", "machine": {"states": []}},
+            ]});
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_agents_view_panel(
+                crate::interactive::SessionPanel::FactoryRuns {
+                    row: Some(crate::factory_view::FactoryRow::header("run-1")),
+                    node: Some(crate::factory_view::node::NodeTarget {
+                        run_id: "run-1".to_string(),
+                        state_id: "worker".to_string(),
+                        instance: None,
+                    }),
+                },
+                true,
+                &mut view,
+            );
+            session.active_session_id = "s1-reattached".to_string();
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            loop {
+                let update = factory_rx
+                    .recv()
+                    .await
+                    .expect("the session holds the sender");
+                if matches!(
+                    update,
+                    crate::session_ui::FactoryUpdate::NodeFiles { ref session, .. }
+                        if session == "s1-reattached"
+                ) {
+                    break;
+                }
+            }
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("the rebind sends a files fetch on the reattached session within ten seconds");
     }
 
     /// A rebind that tears down an agents-view panel drops its return: a later dock-opened shells
@@ -2155,8 +1485,7 @@ mod backfill_tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("panel.sock");
-            let (mut session, server, _requests) =
-                mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
             let mut view = AgentView::new(crate::theme::Theme::builtin(
                 "prime",
                 crate::theme::ColorMode::TrueColor,
@@ -2192,6 +1521,40 @@ mod backfill_tests {
         .expect("mock session open, rebind and panel close complete within ten seconds");
     }
 
+    /// A same-session rebind keeps the machines page; a page another session opened closes.
+    #[tokio::test]
+    async fn a_same_session_rebind_keeps_the_machines_page() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("machines.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            let page = |owner: &str| {
+                Overlay::Library(crate::factory_view::LibraryView::new(
+                    Vec::new(),
+                    vec![owner.to_string()],
+                    20,
+                ))
+            };
+            view.overlay = Some(page(&session.session_id.clone()));
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            assert!(
+                matches!(view.overlay, Some(Overlay::Library(_))),
+                "the same session's page stays"
+            );
+            view.overlay = Some(page("another-session"));
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            assert!(view.overlay.is_none(), "another session's page closes");
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open and rebinds complete within ten seconds");
+    }
+
     /// An agents-view shell open selects its shell in the Bash panel, also when the shell lands in
     /// a later poll than the panel's first (empty) snapshot.
     #[tokio::test]
@@ -2199,8 +1562,7 @@ mod backfill_tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("shell.sock");
-            let (mut session, server, _requests) =
-                mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
             let shells = json!({"activities": [
                 {"id": "a", "command": "cargo build", "status": "running"},
                 {"id": "s2", "command": "sleep 600", "status": "running"},
@@ -2263,8 +1625,7 @@ mod backfill_tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("reload.sock");
-            let (mut session, server, _requests) =
-                mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
             let mut view = AgentView::new(crate::theme::Theme::builtin(
                 "prime",
                 crate::theme::ColorMode::TrueColor,
@@ -2281,6 +1642,29 @@ mod backfill_tests {
         .expect("mock session open and reload outcome complete within ten seconds");
     }
 
+    /// The open `/heartbeats` view paints its next-run column from the clock at paint time, so
+    /// the 2s countdown tick repaints it.
+    #[tokio::test]
+    async fn the_countdown_tick_repaints_the_open_heartbeats_view() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("countdown.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_heartbeats_view(&mut view);
+            session.dirty = false;
+            session.refresh_heartbeat_countdowns(&mut view);
+            assert!(session.dirty);
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open completes within ten seconds");
+    }
+
     /// Every successful attach clears an expired re-attach window's failure: the flag is
     /// per-connection, so a recovered connection must not keep refusing submits.
     #[tokio::test]
@@ -2288,8 +1672,7 @@ mod backfill_tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("reconnect.sock");
-            let (mut session, server, _requests) =
-                mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
             session.connection = crate::interactive::reconnect::Connection::SessionPlaneFailed(
                 "the session worker is gone".to_string(),
             );
@@ -2423,7 +1806,7 @@ mod backfill_tests {
     async fn captain_model_choices_reuse_the_shared_model_picker() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
+            let (mut session, server) = mock_session(
                 &dir.path().join("captain-picker.sock"),
                 mpsc::unbounded_channel().0,
             )
@@ -2568,7 +1951,7 @@ mod backfill_tests {
     async fn attach_adopts_the_attached_session_cwd() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
-            let (session, server, _requests) =
+            let (session, server) =
                 mock_session(&dir.path().join("cwd.sock"), mpsc::unbounded_channel().0).await;
             assert_eq!(session.cwd, PathBuf::from("/tmp"));
             drop(session);
@@ -2609,9 +1992,10 @@ mod backfill_tests {
     async fn a_dock_opened_factory_page_closes_to_the_dock_and_a_direct_one_to_the_editor() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
+            let (mut session, server) = mock_session_with_capabilities(
                 &dir.path().join("dock-origin.sock"),
                 mpsc::unbounded_channel().0,
+                &["factory_activity"],
             )
             .await;
             let mut view = test_view();
@@ -2619,10 +2003,15 @@ mod backfill_tests {
             session.activity_group = crate::chrome::ActivityGroup::Factory;
             session.subagents_focused = true;
             session.open_dock_group_view(&mut view);
-            assert!(matches!(view.overlay, Some(Overlay::Factory(_))));
+            // The dock's group opens the machines page; the run page opens from it.
+            assert!(matches!(view.overlay, Some(Overlay::Library(_))));
             assert!(view.chrome.nav.opened_from_dock);
             session
-                .handle_factory_view_key(key(crossterm::event::KeyCode::Esc), &mut view)
+                .handle_key(
+                    key(crossterm::event::KeyCode::Esc),
+                    &mut view,
+                    &mut true,
+                )
                 .await
                 .unwrap();
             assert!(view.overlay.is_none());
@@ -2634,7 +2023,7 @@ mod backfill_tests {
 
             session.subagents_focused = false;
             session.open_fsm_page(&mut view);
-            assert!(matches!(view.overlay, Some(Overlay::Factory(_))));
+            assert!(matches!(view.overlay, Some(Overlay::Factory { .. })));
             assert!(!view.chrome.nav.opened_from_dock);
             session
                 .handle_factory_view_key(key(crossterm::event::KeyCode::Esc), &mut view)
@@ -2656,7 +2045,7 @@ mod backfill_tests {
     async fn a_captain_opened_factory_page_returns_to_the_parked_panel() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
+            let (mut session, server) = mock_session(
                 &dir.path().join("captain-origin.sock"),
                 mpsc::unbounded_channel().0,
             )
@@ -2670,7 +2059,7 @@ mod backfill_tests {
                     member: Some("gate-check".into()),
                 }),
             );
-            let Some(Overlay::Factory(page)) = view.overlay.as_ref() else {
+            let Some(Overlay::Factory { run: page, .. }) = view.overlay.as_ref() else {
                 panic!("the factory page mounts over the parked panel");
             };
             assert!(page.returns_to_captain());
@@ -2696,9 +2085,10 @@ mod backfill_tests {
     async fn opening_factory_page_in_captain_chat_targets_live_host_session() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
+            let (mut session, server) = mock_session_with_capabilities(
                 &dir.path().join("captain-host-route.sock"),
                 mpsc::unbounded_channel().0,
+                &["factory_activity"],
             )
             .await;
             let mut view = test_view();
@@ -2735,13 +2125,13 @@ mod backfill_tests {
                 session.captain_snapshot.as_ref().unwrap(),
                 "/s/lead.jsonl",
             );
-            session.open_factory_page(&mut view);
+            session.open_factory_run_page(&mut view);
             assert_eq!(
                 session.factory_activity_session_id(),
                 "host-active-99",
                 "Factory page must target the Captain run's live host session instead of the Captain's lead chat"
             );
-            assert!(matches!(view.overlay, Some(Overlay::Factory(_))));
+            assert!(matches!(view.overlay, Some(Overlay::Factory { .. })));
             session
                 .handle_factory_view_key(key(crossterm::event::KeyCode::Esc), &mut view)
                 .await
@@ -2762,7 +2152,7 @@ mod backfill_tests {
     async fn dock_enter_on_a_captain_sub_row_opens_the_captain_panel() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
+            let (mut session, server) = mock_session(
                 &dir.path().join("captain-item.sock"),
                 mpsc::unbounded_channel().0,
             )
@@ -2838,10 +2228,110 @@ mod backfill_tests {
     }
 
     #[tokio::test]
+    async fn dock_enter_on_the_crew_group_opens_the_captain_panel() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, server) =
+                mock_session(&dir.path().join("crew.sock"), mpsc::unbounded_channel().0).await;
+            let mut view = test_view();
+            session.captain_dock = Some(crate::chrome::CaptainDockState {
+                project_id: "p1".into(),
+                crew: vec![crate::chrome::CaptainDockCrewMember {
+                    label: "parser-fix".into(),
+                    state: "running".into(),
+                    state_text: "working".into(),
+                }],
+                ..Default::default()
+            });
+            session.activity_group = crate::chrome::ActivityGroup::Subagents;
+            session.subagents_focused = true;
+            session.update_subagent_summary(&mut view);
+            let mut running = true;
+            session
+                .handle_key(
+                    key(crossterm::event::KeyCode::Enter),
+                    &mut view,
+                    &mut running,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(view.overlay, Some(Overlay::Captain(_))));
+            assert!(view.chrome.nav.opened_from_dock);
+            assert!(
+                !session.open_agents_view,
+                "the crew group does not hand the pane to the agents view"
+            );
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("crew group flow completes within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn the_dock_heartbeats_group_counts_the_captain_schedules() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, server) = mock_session(
+                &dir.path().join("schedules.sock"),
+                mpsc::unbounded_channel().0,
+            )
+            .await;
+            let job = |id: &str, status: &str, next_run_at: &str| {
+                crate::heartbeats_picker::parse_heartbeat_job(&json!({
+                    "id": id, "status": status, "source": "heartbeat", "label": id,
+                    "activeSessionId": "s1", "sessionId": "s1", "nextRunAt": next_run_at,
+                    "schedule": {"kind": "interval", "expression": "every 30m"},
+                }))
+                .map(|job| crate::heartbeats_picker::HeartbeatEntry {
+                    job,
+                    session_name: None,
+                    first_message: None,
+                })
+                .expect("job parses")
+            };
+            session.heartbeat_catalog = vec![
+                job("own late", "active", "2999-01-03T00:00:00.000Z"),
+                job("own paused", "paused", "2999-01-01T00:00:00.000Z"),
+            ];
+            let schedule =
+                |label: &str, next_run_at: Option<&str>| crate::chrome::CaptainDockSchedule {
+                    label: label.into(),
+                    next_run_at: next_run_at.map(str::to_string),
+                    paused: next_run_at.is_none(),
+                };
+            session.captain_dock = Some(crate::chrome::CaptainDockState {
+                schedules: vec![
+                    schedule("Weekly", None),
+                    schedule("Nightly", Some("2999-01-02T00:00:00.000Z")),
+                ],
+                ..Default::default()
+            });
+            let dock = session.activity_dock_state();
+            assert_eq!(dock.heartbeats, 4);
+            assert_eq!(dock.heartbeats_paused, 2);
+            let labels: Vec<&str> = dock
+                .heartbeats_active
+                .iter()
+                .filter_map(|item| item.split_once(' ').map(|(_, label)| label))
+                .collect();
+            assert_eq!(labels, ["⚓ Nightly", "own late"]);
+
+            session.captain_dock = None;
+            let dock = session.activity_dock_state();
+            assert_eq!((dock.heartbeats, dock.heartbeats_paused), (2, 1));
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("schedule merge completes within ten seconds");
+    }
+
+    #[tokio::test]
     async fn a_turn_the_daemon_no_longer_runs_is_stale_after_the_quiet_window() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
+            let (mut session, server) = mock_session(
                 &dir.path().join("stale-turn.sock"),
                 mpsc::unbounded_channel().0,
             )
@@ -2876,7 +2366,8 @@ mod backfill_tests {
             // A session event inside the window keeps the turn.
             session.last_session_event_at = Some(late + super::STALE_TURN_AFTER * 2);
             assert!(!session.stale_turn_due(late + super::STALE_TURN_AFTER * 2));
-            assert!(!session.stale_turn_due(late + super::STALE_TURN_AFTER * 2 + super::STALE_TURN_AFTER / 2));
+            assert!(!session
+                .stale_turn_due(late + super::STALE_TURN_AFTER * 2 + super::STALE_TURN_AFTER / 2));
 
             // A Captain turn queued behind its job is not stale, and a
             // session with no roster row is unknown, not idle.
@@ -2897,7 +2388,7 @@ mod backfill_tests {
     async fn live_turn_cache_preserves_streaming_thinking_across_project_switches() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
+            let (mut session, server) = mock_session(
                 &dir.path().join("switch-cache.sock"),
                 mpsc::unbounded_channel().0,
             )
@@ -2978,7 +2469,7 @@ mod backfill_tests {
     async fn live_turn_cache_evicts_when_turn_advances_to_tool_and_fences_replayed_events() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut session, server, _requests) = mock_session(
+            let (mut session, server) = mock_session(
                 &dir.path().join("switch-advance.sock"),
                 mpsc::unbounded_channel().0,
             )

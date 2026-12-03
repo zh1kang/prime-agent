@@ -40,7 +40,7 @@ for tool in ("claude", "gh"):
 env = dict(os.environ, PA_CAPTAIN_HOME=str(hub), PRIME_AGENT_CODING_AGENT_DIR=str(hub), PA_CAPTAIN_NATIVE_HOME=str(native),
            PRIME_AGENT_DAEMON_SOCKET=str(temp / "socket"), PRIME_AGENT_SESSION_DIR=str(sessions),
            DO_NOT_TRACK="1", PATH=str(mock) + ":" + os.environ["PATH"])
-for key in ("PRIME_AGENT_KERNEL_PYTHON", "PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION", "RLM_SESSION_ID",
+for key in ("PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION", "RLM_SESSION_ID",
             "PA_CAPTAIN_NATIVE_SOCKET", "PA_CAPTAIN_DISABLE_GH"):
     env.pop(key, None)
 
@@ -179,7 +179,14 @@ try:
     assert nxt > datetime.datetime.now(datetime.timezone.utc) and nxt.astimezone().hour == 3, added
     listed = act("schedule-list", actor=pid, project=pid)["schedules"]
     assert [(s["id"], s["enabled"], s["cron_expr"]) for s in listed] == [(sid, True, "0 3 * * *")], listed
+
+    def published_schedules():
+        return json.loads((hub / "captains/status" / (pid + ".json")).read_text())["schedules"]
+
+    # The status file carries the schedules for the chat's activity dock.
+    assert published_schedules() == [{"id": sid, "title": "Nightly", "next_run_at": added["next_run_at"], "enabled": True}]
     assert act("schedule-toggle", project=pid, id=sid, enabled=False)["next_run_at"] == ""
+    assert published_schedules() == [{"id": sid, "title": "Nightly", "next_run_at": "", "enabled": False}]
     assert one("select enabled,next_run_at from schedules where id=?", sid) == (0, "")
     assert act("schedule-toggle", project=pid, id=sid, enabled=True)["next_run_at"] == added["next_run_at"]
     past = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=1)).isoformat()
@@ -196,7 +203,9 @@ try:
     assert one("select count(*) from jobs where origin like ?", "schedule/" + sid + "/%")[0] == 1
     assert one("select title from notifications where kind='schedule'")[0] == "Schedule ran: Nightly"
     refused("schedule-delete", "Use an action", actor=pid, project=pid, id=sid)
+    assert published_schedules()[0]["next_run_at"] == sched["next_run_at"], published_schedules()
     assert act("schedule-delete", project=pid, id=sid)["deleted"] is True
+    assert published_schedules() == []
     assert act("schedule-list", project=pid)["schedules"] == []
     print("Verified schedule-add, list, toggle, delete, and a due schedule firing one lead job.", flush=True)
 

@@ -3,9 +3,9 @@
 #![allow(clippy::large_futures, clippy::too_many_lines)]
 #![cfg(unix)]
 
-//! E2E verifier for the dock after a session stop: a chat attached to a live session whose kernel
-//! runs a shell drops the shell from its dock when the daemon stops the session, instead of
-//! keeping the dead kernel's last list.
+//! E2E verifier for the dock's shells group against a real kernel: a chat attached to a live
+//! session whose kernel runs a shell counts it, drops it when the shell ends on its own, and drops
+//! it when the daemon stops the session, instead of keeping the dead kernel's last list.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -136,6 +136,8 @@ fn session_running(socket: &Path, dir: &Path, cell: &str) -> String {
             { "content": [{ "type": "toolCall", "name": "python_repl",
                             "arguments": { "code": cell } }] },
             { "text": "started" },
+            // The turn a finished shell's completion notice starts.
+            { "text": "noted" },
         ] })
         .to_string(),
     )
@@ -175,7 +177,6 @@ fn session_running(socket: &Path, dir: &Path, cell: &str) -> String {
 
 fn chat_options(socket: PathBuf, cwd: PathBuf, active: String) -> InteractiveOptions {
     InteractiveOptions {
-        models: None,
         socket_path: socket,
         cwd,
         session_dir: None,
@@ -216,6 +217,49 @@ fn dock_line(frame: &str) -> &str {
         .lines()
         .find(|line| line.contains("subagents") && line.contains("heartbeats"))
         .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_background_shell_shows_in_the_dock_and_leaves_when_it_ends() {
+    let dir = tempfile::TempDir::new_in(std::env::temp_dir().canonicalize().expect("temp root"))
+        .expect("temp dir");
+    let supervisor = spawn_supervisor(dir.path());
+    let active = session_running(&supervisor.socket, dir.path(), "h = bash('sleep 12')");
+
+    let outcome = radiata_tui::interactive::run_interactive(
+        chat_options(supervisor.socket.clone(), dir.path().to_path_buf(), active),
+        UiMode::Headless(HeadlessPlan {
+            steps: vec![
+                HeadlessStep::WaitRender {
+                    needle: "\u{25b8} 1 shell".to_string(),
+                    timeout_ms: 10_000,
+                },
+                HeadlessStep::WaitRender {
+                    needle: "\u{25b8} 0 shells".to_string(),
+                    timeout_ms: 30_000,
+                },
+            ],
+            width: 160,
+            height: 30,
+        }),
+    )
+    .await
+    .expect("the chat run");
+
+    let frames = &outcome.frames;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| dock_line(frame).contains("\u{25b8} 1 shell")),
+        "the dock counted the running shell:\n{}",
+        frames.join("\n")
+    );
+    let last = frames.last().expect("frames");
+    assert!(
+        dock_line(last).contains("\u{25b8} 0 shells"),
+        "the dock dropped the ended shell; last dock: {:?}\n{last}",
+        dock_line(last)
+    );
 }
 
 #[tokio::test]

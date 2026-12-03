@@ -28,7 +28,7 @@ env = dict(
     PATH=str(mock) + ":" + os.environ["PATH"],
     DO_NOT_TRACK="1",
 )
-for key in ("PRIME_AGENT_KERNEL_PYTHON", "PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION"):
+for key in ("PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION"):
     env.pop(key, None)
 subprocess.check_call(["git", "-C", str(a), "init", "-q"])
 subprocess.check_call(["git", "-C", str(a), "-c", "user.name=Fixture", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "base"])
@@ -190,6 +190,15 @@ print("Verified that a forged modules.lock stays inside the factory.")
 spec = dict(project=pid, id="theory", name="ML theory verifier", description="Checks proofs and bounds.",
             model="anthropic/claude-opus-4-6", thinking="high", prompt="Verify every bound you rely on.")
 refused("specialist-write", "crew", actor="crew:" + pid, **spec)
+# An approval wakes the Captain with a lead turn, and a lead turn may write a specialist, so
+# those turns end first.
+for _ in range(600):
+    with sqlite3.connect(db_path) as conn:
+        if not conn.execute("select 1 from jobs where purpose='lead' and status in ('queued','running')").fetchone():
+            break
+    time.sleep(0.1)
+else:
+    raise RuntimeError("timeout waiting for the approvals' Captain turns")
 refused("specialist-write", "turn that answers the user", actor=pid, **spec)
 refused("specialist-write", "lowercase", **dict(spec, id="../evil"))
 refused("specialist-write", "lowercase", **dict(spec, id="Evil"))

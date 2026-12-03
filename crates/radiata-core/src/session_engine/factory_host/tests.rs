@@ -649,7 +649,7 @@ fn a_spec_without_declared_models_preflights_cleanly() {
 fn factory_activity_requests_validate_like_the_kernel_frame() {
     let parse =
         |action: &str, run_id: Option<&str>, spec_id: Option<&str>, timeout_ms: Option<u64>| {
-            FactoryActivityRequest::parse(action, run_id, spec_id, timeout_ms)
+            FactoryActivityRequest::parse(action, run_id, spec_id, timeout_ms, None, None)
         };
     // the happy shapes
     assert_eq!(
@@ -659,6 +659,7 @@ fn factory_activity_requests_validate_like_the_kernel_frame() {
             run_id: None,
             spec_id: None,
             timeout_ms: None,
+            selector: None,
         }
     );
     assert_eq!(
@@ -686,6 +687,7 @@ fn factory_activity_requests_validate_like_the_kernel_frame() {
             run_id: None,
             spec_id: None,
             timeout_ms: None,
+            selector: None,
         }
     );
     // the library action's target-free pair: the list takes no target,
@@ -698,6 +700,7 @@ fn factory_activity_requests_validate_like_the_kernel_frame() {
             run_id: None,
             spec_id: None,
             timeout_ms: None,
+            selector: None,
         }
     );
     assert_eq!(
@@ -707,6 +710,75 @@ fn factory_activity_requests_validate_like_the_kernel_frame() {
             .as_deref(),
         Some("pr-manager")
     );
+    // the node view's read names the run and its state (`specId`).
+    assert_eq!(
+        parse("node", Some("run-1"), Some("review"), None).unwrap(),
+        FactoryActivityRequest {
+            action: "node",
+            run_id: Some("run-1".to_string()),
+            spec_id: Some("review".to_string()),
+            timeout_ms: None,
+            selector: None,
+        }
+    );
+    assert_eq!(
+        parse("node", None, Some("review"), None)
+            .unwrap_err()
+            .to_string(),
+        "factory activity node requires runId"
+    );
+    assert_eq!(
+        parse("node", Some("run-1"), None, None)
+            .unwrap_err()
+            .to_string(),
+        "factory activity node requires specId"
+    );
+    // the node selector: both values or neither, each a non-negative
+    // integer; a malformed value never narrows to "the latest instance".
+    let node = |entry: Option<serde_json::Value>, instance: Option<serde_json::Value>| {
+        FactoryActivityRequest::parse(
+            "node",
+            Some("run-1"),
+            Some("review"),
+            None,
+            entry.as_ref(),
+            instance.as_ref(),
+        )
+    };
+    assert_eq!(
+        node(Some(json!(0)), Some(json!(2))).unwrap().selector,
+        Some((0, 2))
+    );
+    assert_eq!(node(None, None).unwrap().selector, None);
+    for (entry, instance, error) in [
+        (
+            Some(json!(null)),
+            Some(json!(null)),
+            "factory activity node entry must be a non-negative integer",
+        ),
+        (
+            Some(json!("0")),
+            Some(json!(0)),
+            "factory activity node entry must be a non-negative integer",
+        ),
+        (
+            Some(json!(0)),
+            Some(json!(-1)),
+            "factory activity node instance must be a non-negative integer",
+        ),
+        (
+            Some(json!(0)),
+            None,
+            "factory activity node entry and instance selectors must be provided together",
+        ),
+        (
+            None,
+            Some(json!(0)),
+            "factory activity node entry and instance selectors must be provided together",
+        ),
+    ] {
+        assert_eq!(node(entry, instance).unwrap_err().to_string(), error);
+    }
     // unknown action
     assert_eq!(
         parse("bogus", None, None, None).unwrap_err().to_string(),
@@ -768,7 +840,7 @@ async fn factory_compile_answers_the_spec_or_every_problem() {
     .unwrap();
     std::fs::write(machine_dir.join("prompts/greet.md"), "Greet {{who}}.\n").unwrap();
     let mut handlers = crate::kernel::shared::HostRequestHandlers::default();
-    super::register_factory_compile_host_handler(&mut handlers);
+    super::register_factory_compile_host_handler(&mut handlers, dir.path());
     let handler = handlers
         .get(super::FACTORY_COMPILE_REQUEST_TYPE)
         .unwrap()
@@ -795,6 +867,7 @@ async fn factory_compile_answers_the_spec_or_every_problem() {
                 }],
                 "transitions": [],
             },
+            "path": machine_dir.display().to_string(),
         })
     );
     let error = call(json!({"path": machine_dir.display().to_string()}))
@@ -807,6 +880,75 @@ async fn factory_compile_answers_the_spec_or_every_problem() {
             machine_dir.display()
         )
     );
+}
+
+/// `factory.describe` resolves a library machine by name for the machines
+/// page's drill-in: a machine directory answers its template spec (param
+/// placeholders kept), its params and each state's files; a `MACHINE.md`
+/// answers its spec and one inline file per state.
+#[tokio::test]
+async fn factory_describe_answers_a_library_machine_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let machines = dir.path().join("machines");
+    let machine_dir = machines.join("hello-describe");
+    std::fs::create_dir_all(machine_dir.join("prompts")).unwrap();
+    std::fs::write(
+        machine_dir.join("machine.toml"),
+        "format = 1\nname = \"hello-describe\"\nversion = 1\ndescription = \"Say hello\"\n\n[params]\nwho = { type = \"text\" }\n\n[states.greet]\nentry = true\nagent = { prompt = \"prompts/greet.md\" }\n",
+    )
+    .unwrap();
+    std::fs::write(machine_dir.join("prompts/greet.md"), "Greet {{who}}.\n").unwrap();
+    std::fs::create_dir_all(machines.join("notes-describe")).unwrap();
+    std::fs::write(
+        machines.join("notes-describe/MACHINE.md"),
+        "---\nname: notes-describe\ndescription: Take notes.\nversion: 1\nauthor: Tester\n---\n\n```machine-spec\n{\"states\": [{\"id\": \"a\", \"entry\": true, \"subagent\": {\"prompt\": \"Write notes.\"}}], \"transitions\": []}\n```\n",
+    )
+    .unwrap();
+    let mut handlers = crate::kernel::shared::HostRequestHandlers::default();
+    super::register_factory_compile_host_handler(&mut handlers, dir.path());
+    let describe = handlers
+        .get(super::FACTORY_DESCRIBE_REQUEST_TYPE)
+        .unwrap()
+        .clone();
+    let call = |name: &str| {
+        describe(crate::kernel::shared::HostRequestPayload {
+            data: json!({ "name": name }),
+        })
+    };
+
+    let described = call("hello-describe").await.unwrap();
+    assert_eq!(
+        described["params"],
+        json!([{"name": "who", "type": "text"}])
+    );
+    assert_eq!(
+        (&described["files"], &described["state_files"]),
+        (
+            &json!([{"path": "prompts/greet.md", "text": "Greet {{who}}.\n"}]),
+            &json!([{"state": "greet", "paths": ["prompts/greet.md"]}])
+        )
+    );
+    assert_eq!(
+        described["spec"]["states"][0]["subagent"]["prompt"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .next(),
+        Some("Greet {who}.")
+    );
+    assert!(described["spec"].get("params").is_none());
+
+    let described = call("notes-describe").await.unwrap();
+    assert_eq!(described["spec"]["states"][0]["id"], json!("a"));
+    assert_eq!(
+        (&described["files"], &described["state_files"]),
+        (
+            &json!([{"path": "MACHINE.md \u{b7} a", "text": "Write notes."}]),
+            &json!([{"state": "a", "paths": ["MACHINE.md \u{b7} a"]}])
+        )
+    );
+
+    assert!(call("no-such-machine-describe").await.is_err());
 }
 
 /// A temp session dir, a cwd holding `DESIGN.md`, and the emit and check
@@ -974,6 +1116,25 @@ async fn a_refused_emit_writes_nothing() {
     assert!(!fixture.session_dir.join(super::FACTORY_FILES_DIR).exists());
 }
 
+/// A relative file port resolves against the directory the kernel was in
+/// at the emit, not the session's cwd from when the engine was built.
+#[tokio::test]
+async fn a_relative_file_port_resolves_against_the_emit_cwd() {
+    let fixture = EmitFixture::new();
+    let moved = fixture.cwd.join("moved");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::write(moved.join("PLAN.md"), "# Plan\n").unwrap();
+    fixture
+        .request(
+            "factory.emit",
+            json!({"outputs": {"design": "PLAN.md"}, "cwd": moved.display().to_string()}),
+        )
+        .await
+        .unwrap();
+    let copy = fixture.written()["design"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "# Plan\n");
+}
+
 /// `factory.inputs` answers the values bound into the child's contract.
 #[tokio::test]
 async fn factory_inputs_answers_the_bound_inputs() {
@@ -986,9 +1147,10 @@ async fn factory_inputs_answers_the_bound_inputs() {
 
 /// Two emits at the same time both merge: the read-merge-write is one
 /// critical section per session dir, so neither call loses the ports of
-/// the other.
+/// the other. A corrupt outputs file refuses instead of silently resetting
+/// every port that was accepted before.
 #[test]
-fn concurrent_emits_both_merge() {
+fn concurrent_emits_merge_and_a_corrupt_file_refuses() {
     let fixture = EmitFixture::new();
     let emits: Vec<_> = [
         json!({"design": "DESIGN.md"}),
@@ -1018,6 +1180,25 @@ fn concurrent_emits_both_merge() {
         .collect();
     ports.sort();
     assert_eq!(ports, ["design", "verdict"]);
+
+    // A corrupt outputs file refuses: the earlier ports were NOT reset.
+    std::fs::write(fixture.outputs_file(), b"{ not json").unwrap();
+    let error = super::emit_outputs(
+        &fixture.contract,
+        &fixture.session_dir,
+        &fixture.cwd,
+        &json!({"outputs": {"verdict": {"decision": "approve"}}}),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("factory-outputs.json is not readable"),
+        "the corrupt file must refuse loudly: {error}"
+    );
+    assert_eq!(
+        std::fs::read(fixture.outputs_file()).unwrap(),
+        b"{ not json"
+    );
 }
 
 /// The bytes the committed outputs file references for `port`.
@@ -1106,4 +1287,92 @@ fn concurrent_emits_of_one_file_port_commit_one_calls_bytes() {
         let copies = session_dir.join(super::FACTORY_FILES_DIR).join("design");
         assert_eq!(std::fs::read_dir(copies).unwrap().count(), 1);
     }
+}
+
+/// A name resolves through the one library scan: a directory compiles, a
+/// MACHINE.md answers its spec and refuses params, a broken or missing name
+/// says so.
+#[test]
+fn factory_compile_resolves_names_through_the_library_scan() {
+    let repo = tempfile::tempdir().unwrap();
+    let user = tempfile::tempdir().unwrap();
+    let dir = repo.path().join("hello");
+    std::fs::create_dir_all(dir.join("prompts")).unwrap();
+    std::fs::write(
+        dir.join("machine.toml"),
+        "format = 1\nname = \"hello\"\nversion = 1\ndescription = \"Say hello\"\n\n[states.greet]\nentry = true\nagent = { prompt = \"prompts/greet.md\" }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("prompts/greet.md"), "Greet.\n").unwrap();
+    std::fs::create_dir_all(user.path().join("sweep")).unwrap();
+    let md = user.path().join("sweep/MACHINE.md");
+    std::fs::write(
+        &md,
+        "---\nname: sweep\ndescription: Sweep.\n---\n```machine-spec\n{\"states\": [{\"id\": \"a\", \"entry\": true, \"subagent\": {\"prompt\": \"Go.\"}}]}\n```\n",
+    )
+    .unwrap();
+    let levels = [
+        radiata_factory::Level {
+            source: "repo".to_string(),
+            dir: repo.path().to_path_buf(),
+        },
+        radiata_factory::Level {
+            source: "user".to_string(),
+            dir: user.path().to_path_buf(),
+        },
+    ];
+    let compiled = super::compile_machine(&json!({"name": "hello"}), &levels).unwrap();
+    assert_eq!(compiled["path"], dir.display().to_string());
+    assert_eq!(compiled["spec"]["states"][0]["id"], "greet");
+    let file = super::compile_machine(&json!({"name": "sweep"}), &levels).unwrap();
+    assert_eq!(file["path"], md.display().to_string());
+    assert_eq!(file["spec"]["states"][0]["subagent"]["prompt"], "Go.");
+    assert!(
+        super::compile_machine(&json!({"name": "sweep", "params": {"x": 1}}), &levels)
+            .unwrap_err()
+            .to_string()
+            .starts_with("params apply to machine directories")
+    );
+    assert_eq!(
+        super::compile_machine(&json!({"name": "absent"}), &levels)
+            .unwrap_err()
+            .to_string(),
+        "no library machine named \"absent\" (machines: hello, sweep)"
+    );
+}
+
+/// `factory.validate` answers the spec's errors (structure, then limits),
+/// then the name's and description's, and the `max_transitions` bound.
+#[tokio::test]
+async fn factory_validate_checks_a_spec_and_its_export_fields() {
+    let mut handlers = crate::kernel::shared::HostRequestHandlers::default();
+    super::register_factory_compile_host_handler(&mut handlers, Path::new("/nonexistent"));
+    let handler = handlers
+        .get(super::FACTORY_VALIDATE_REQUEST_TYPE)
+        .unwrap()
+        .clone();
+    let call =
+        |data: serde_json::Value| handler(crate::kernel::shared::HostRequestPayload { data });
+    let valid = json!({"states": [{"id": "a", "entry": true, "subagent": "w"}]});
+    assert_eq!(
+        call(json!({"spec": valid})).await.unwrap(),
+        json!({"errors": [], "max_transitions": 10_000})
+    );
+    let reply = call(json!({
+        "spec": {"run": {"max_parallel": 65}, "states": [{"id": "a", "subagent": "w", "retries": 11}]},
+        "name": "Bad Name",
+        "description": "two\nlines",
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        reply["errors"],
+        json!([
+            "state a retries must be an integer between 0 and 10",
+            "factory machine requires at least one entry state",
+            "run max_parallel must be an integer between 1 and 64",
+            "machine name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)",
+            "frontmatter description must be a single line",
+        ])
+    );
 }

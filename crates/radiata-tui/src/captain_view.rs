@@ -610,7 +610,7 @@ impl StepAgent {
         }
     }
 
-    /// `implement · gemini-4-argon · high · running`; a settled step only names its status.
+    /// `implement · gemini-4-carbon · high · running`; a settled step only names its status.
     fn summary(&self) -> String {
         let mut parts = vec![clean(&self.state)];
         if self.is_live() {
@@ -7108,7 +7108,7 @@ impl CaptainView {
         body.into_iter().skip(start).take(room).collect()
     }
 
-    /// One step subagent under its run: `└─ ◐ implement · gemini-4-argon · high · running`,
+    /// One step subagent under its run: `└─ ◐ implement · gemini-4-carbon · high · running`,
     /// then its live progress note.
     fn step_row(theme: &Theme, agent: &StepAgent, selected: bool, width: usize) -> Line {
         let (glyph, color) = agent.glyph();
@@ -7589,7 +7589,6 @@ impl CaptainView {
             &compose.spec(),
             &crate::factory_view::DiagramRenderOptions {
                 selected_state: selected.as_deref(),
-                live_nodes: None,
                 max_width: Some(chart_width.saturating_sub(2)),
                 inherit_model: Some(""),
             },
@@ -7732,7 +7731,6 @@ impl CaptainView {
                 spec,
                 &crate::factory_view::DiagramRenderOptions {
                     selected_state: review.selected_node.as_deref(),
-                    live_nodes: None,
                     max_width: Some(width.saturating_sub(2)),
                     inherit_model: Some(&review.inherit_model),
                 },

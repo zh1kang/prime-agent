@@ -12,10 +12,10 @@ states are specified for the communication series but gated here:
 the watch host handlers (``rlm.watch.*``) do not exist yet, so a state
 carrying a ``wait`` block is rejected at write time.
 
-This module implements the write-time dry run for both forms -- the machine
-validator, the dag-to-machine compiler, the unified entry point
-(``validate_factory_spec`` detects the form), and a canonicalizer that
-applies defaults and returns the canonical MACHINE form -- plus the
+This module asks the host's Rust validator for the write-time dry run of
+both forms (``check_factory_spec``), compiles dag sugar to machine form,
+and canonicalizes a valid spec (defaults applied, the canonical MACHINE
+form) -- plus the
 executor (``FactoryExecutor`` and the ``rlm.factory`` namespace:
 run/status/stop/resume) that runs canonicalized machines through the
 existing RLM supervisor: states are admitted with ``rlm.spawn``, settled
@@ -75,20 +75,12 @@ from .model_router import (
     scan_session_jsonl_quota_error,
 )
 
-FAILURE_POLICIES: tuple[str, ...] = ("fail_fast", "continue", "escalate")
 PORT_TYPES: tuple[str, ...] = ("text", "json")
-LIFECYCLES: tuple[str, ...] = ("task", "resident")
 TRANSITION_ON_KINDS: tuple[str, ...] = ("settled",)
-GUARD_OPS: tuple[str, ...] = ("eq", "ne", "gt", "gte", "lt", "lte", "exists", "contains")
-MAX_NODES = 1024
-MAX_STATES = MAX_NODES
-MAX_RETRIES = 10
-MAX_PARALLEL_MIN = 1
-MAX_PARALLEL_MAX = 64
-FOREACH_MAX_MIN = 1
-FOREACH_MAX_MAX = 256
-MAX_TRANSITIONS_CAP = 10_000
-MAX_CHILDREN_CAP = 1_000_000
+# The spec rules and numeric limits live only in the Rust validator
+# (``radiata_factory::check_spec``), reached through the ``factory.validate``
+# host request: synchronously from harness writes (``check_factory_spec``),
+# asynchronously at run start (``_validate_for_run``).
 TRANSITIONS_PER_STATE_DEFAULT = 10
 RUN_FAILURE_POLICY_DEFAULT = "escalate"
 RUN_MAX_PARALLEL_DEFAULT = 8
@@ -103,9 +95,6 @@ STATE_MAX_ENTRIES_DEFAULT = 1
 #: time instead of failing every spawn admission.
 SUBAGENT_NAME_MAX_LENGTH = 64
 
-_NODE_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-_PARAM_NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]*")
-
 
 def _is_int(value: Any) -> bool:
     """True for real integers; booleans are not accepted as ints."""
@@ -117,85 +106,8 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _is_scalar(value: Any) -> bool:
-    """True for JSON scalars (str, int, float, bool, None); lists and objects are not."""
-    return value is None or isinstance(value, (str, int, float, bool))
-
-
-def _is_positive_int(value: Any) -> bool:
-    return _is_int(value) and value > 0
-
-
-MAX_GUARD_VALUE_DEPTH = 256
-"""Nesting bound on one guard comparison value (``when.value``). Every
-seam the value rides recurses per level — the traversal itself, the
-snapshot's ``deepcopy``, the wire conversion, the reply frames' JSON
-encoder — so a value deeper than this bound cannot ride any of them and
-would exhaust the interpreter's stack on the way to finding out. A
-container nested beyond the bound rejects as part of the same
-finite-JSON-data rule, with the validation answer instead of the crash."""
-
-
-def _value_is_finite(
-    value: Any, _seen: "frozenset[int] | None" = None, _depth: int = 0
-) -> bool:
-    """True when a guard comparison value is JSON clean: every nested
-    float finite, every object key a string, every leaf a JSON scalar,
-    and no cycle.
-    JSON carries no NaN/Infinity tokens, so a non-finite float would
-    serialize as the non-JSON ``NaN``/``Infinity`` tokens and break every
-    strict consumer of the reply frames (the host bridge's parser
-    included) — a machine declaring one is invalid at the source. Object
-    keys must be strings for the same reason at both ends: a non-finite
-    float key carries the token into the frame the same way, and a
-    non-string key (an int, a tuple) is either coerced by the encoder —
-    so the wire object no longer matches the machine's declared one —
-    or rejected by it; either way it is not the declared comparison.
-    Leaves outside JSON's scalar set reject the same way: a tuple (or a
-    set, bytes, any other container the JSON grammar has no spelling
-    for) serializes as something other than the declared shape if the
-    encoder accepts it at all, and the non-finite floats it can carry
-    would ride that path past this check. A self-referential container
-    is rejected too — the encoder refuses circular references outright,
-    so it can never be a valid comparison value — and the traversal
-    stops at the cycle instead of exhausting the interpreter's stack
-    chasing it. ``_seen`` threads the per-branch ancestry (a
-    shared-but-acyclic reference appearing twice stays valid: each
-    branch checks it independently). Depth bounds the nesting the same
-    way: a container nested beyond ``MAX_GUARD_VALUE_DEPTH`` levels
-    cannot ride any of the value's downstream seams (the snapshot's
-    deep copy, the wire conversion, the reply frames' encoder are each
-    recursive per level), so it rejects here with the validation answer
-    instead of exhausting the interpreter's stack further down the
-    write path.
-    """
-    if _depth > MAX_GUARD_VALUE_DEPTH:
-        return False
-    seen = _seen or frozenset()
-    if isinstance(value, (list, dict)):
-        if id(value) in seen:
-            return False
-        seen = seen | {id(value)}
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, (bool, int, str)) or value is None:
-        return True
-    if isinstance(value, list):
-        return all(_value_is_finite(item, seen, _depth + 1) for item in value)
-    if isinstance(value, dict):
-        return all(
-            isinstance(key, str) and _value_is_finite(item, seen, _depth + 1)
-            for key, item in value.items()
-        )
-    return False
-
-
 def _is_nonempty_str(value: Any) -> bool:
     return isinstance(value, str) and value != ""
-
-
-def _valid_node_id(value: Any) -> bool:
-    return _is_nonempty_str(value) and _NODE_ID_PATTERN.fullmatch(value) is not None
 
 
 def _port_list(node: dict[str, Any], key: str) -> list[Any]:
@@ -215,57 +127,16 @@ def _declared_port_types(node: dict[str, Any], key: str) -> dict[str, str]:
     return ports
 
 
-def _effective_output_types(state: dict[str, Any]) -> dict[str, str]:
-    """Output ports readable from a state: its declared outputs."""
-    return _declared_port_types(state, "outputs")
-
-
 def _input_sources(node: dict[str, Any]) -> list[str]:
-    """Source node ids referenced by the node's inputs (an asset input
-    names a file, not a node)."""
+    """Source node ids referenced by the node's inputs."""
     sources: list[str] = []
     for inp in _port_list(node, "inputs"):
         if not isinstance(inp, dict):
             continue
         source = inp.get("from")
-        if isinstance(source, str) and "." in source and not _is_asset_reference(source):
+        if isinstance(source, str) and "." in source:
             sources.append(source.partition(".")[0])
     return sources
-
-
-ASSET_PREFIX = "assets/"
-
-
-def _is_asset_reference(source: Any) -> bool:
-    """True when an input's ``from`` names a machine asset
-    (``assets/<path>``). A state id cannot contain ``/``, so an asset
-    reference is never a ``<state>.<port>`` reference."""
-    return isinstance(source, str) and source.startswith(ASSET_PREFIX)
-
-
-def _resolve_asset(machine_dir: Path, reference: str) -> Path:
-    """The real path of the asset ``reference`` inside ``machine_dir``.
-
-    The Rust loader uses the same rule: the path is relative and has no
-    empty, ``.``, or ``..`` part; its real path (after each symlink) stays
-    under the real machine directory; and it is a file. Raises
-    ``ValueError`` that names the asset path and the machine directory
-    (and the target of a symlink that leaves the directory).
-    """
-    if reference.startswith("/") or any(part in ("", ".", "..") for part in reference.split("/")):
-        raise ValueError(f"{reference!r} must be a relative path inside the machine directory {machine_dir}")
-    try:
-        directory = machine_dir.resolve(strict=True)
-        target = (machine_dir / reference).resolve(strict=True)
-    except FileNotFoundError:
-        raise ValueError(f"{reference!r} does not exist in the machine directory {machine_dir}") from None
-    except OSError as error:
-        raise ValueError(f"cannot read {reference}: {error}") from None
-    if not target.is_relative_to(directory):
-        raise ValueError(f"{reference!r} escapes the machine directory {machine_dir}: it resolves to {target}")
-    if not target.is_file():
-        raise ValueError(f"cannot read {reference}: not a file")
-    return target
 
 
 def _is_machine_form(spec: Any) -> bool:
@@ -273,650 +144,68 @@ def _is_machine_form(spec: Any) -> bool:
     return isinstance(spec, dict) and ("states" in spec or "transitions" in spec)
 
 
-# ---------------------------------------------------------------------------
-# Shared field checks (used by both the dag compiler and the machine validator).
-# ---------------------------------------------------------------------------
+FACTORY_SESSION_REQUIRED = "factory entries need a Prime Agent session (the spec validator runs in its host)"
+_UNSET: Any = object()
 
 
-def _validate_run_fields(run: Any, errors: list[str]) -> int | None:
-    """Shared run-block checks. Returns the run budget when valid, else None.
-
-    ``run`` must already be a dict or None; the caller reports "run must be
-    an object" for other shapes.
-    """
-    if not isinstance(run, dict):
-        return None
-    # Typed fields are validated by PRESENCE, not by "is not None": an
-    # explicit JSON null (run.max_parallel: null) must be rejected with the
-    # field's own message, never silently treated as an omitted default
-    # (a null that survived canonicalization reached the executor without a
-    # usable typed limit).
-    if "budget_ms" in run and not _is_positive_int(run.get("budget_ms")):
-        errors.append("run budget_ms must be a positive integer")
-    run_budget = run.get("budget_ms") if _is_positive_int(run.get("budget_ms")) else None
-    if "failure_policy" in run and run.get("failure_policy") not in FAILURE_POLICIES:
-        errors.append(f"run failure_policy must be one of {list(FAILURE_POLICIES)}, got {run.get('failure_policy')!r}")
-    max_parallel = run.get("max_parallel")
-    if "max_parallel" in run and not (
-        _is_int(max_parallel) and MAX_PARALLEL_MIN <= max_parallel <= MAX_PARALLEL_MAX
-    ):
-        errors.append(f"run max_parallel must be an integer between {MAX_PARALLEL_MIN} and {MAX_PARALLEL_MAX}")
-    max_transitions = run.get("max_transitions")
-    if "max_transitions" in run and not (
-        _is_positive_int(max_transitions) and max_transitions <= MAX_TRANSITIONS_CAP
-    ):
-        errors.append(f"run max_transitions must be a positive integer no greater than {MAX_TRANSITIONS_CAP}")
-    max_children = run.get("max_children")
-    if "max_children" in run and not (
-        _is_positive_int(max_children) and max_children <= MAX_CHILDREN_CAP
-    ):
-        errors.append(f"run max_children must be a positive integer no greater than {MAX_CHILDREN_CAP}")
-    if "repair_wait_ms" in run and not _is_positive_int(run.get("repair_wait_ms")):
-        errors.append("run repair_wait_ms must be a positive integer")
-    if "budget_tokens" in run and not _is_positive_int(run.get("budget_tokens")):
-        errors.append("run budget_tokens must be a positive integer")
-    budget_usd = run.get("budget_usd")
-    if "budget_usd" in run and not (
-        _is_number(budget_usd) and math.isfinite(budget_usd) and budget_usd > 0
-    ):
-        errors.append("run budget_usd must be a positive number")
-    return run_budget
+def _is_json_data(value: Any) -> bool:
+    """True when ``value`` survives a JSON round trip unchanged (no tuples,
+    non-string keys, or non-finite floats), so the spec the host checks is
+    the spec that runs."""
+    try:
+        return json.loads(json.dumps(value, allow_nan=False)) == value
+    except (TypeError, ValueError):
+        return False
 
 
-def _validate_state_fields(
-    state: dict[str, Any],
-    *,
-    run_budget: int | None,
-    states_by_id: dict[str, dict[str, Any]],
-    noun: str,
-    errors: list[str],
-    machine_dir: Path | None = None,
-) -> None:
-    """Field rules shared by dag nodes (noun="node") and machine states
-    (noun="state"): subagent forms, lifecycle, budgets, retries, failure
-    policies, port lists, foreach, and the resident exclusions. An asset
-    input must be a file in ``machine_dir``; with no machine directory, an
-    asset input is an error."""
-    ref = state["id"]
-    # Presence-based checks like the run block: an explicit JSON null on a
-    # typed field is rejected with the field's own message instead of
-    # surviving canonicalization as None.
-    lifecycle = state.get("lifecycle", NODE_LIFECYCLE_DEFAULT)
-    if "lifecycle" in state and lifecycle not in LIFECYCLES:
-        errors.append(f"{noun} {ref} lifecycle must be 'task' or 'resident', got {lifecycle!r}")
-    is_resident = lifecycle == "resident"
+def check_factory_spec(
+    spec: Any = _UNSET, *, name: Any = _UNSET, description: Any = _UNSET
+) -> list[str]:
+    """The errors of a factory spec, then of a machine ``name`` and
+    ``description`` when given, from the host's validator
+    (``factory.validate``, the one copy of the rules). Synchronous, for
+    harness writes and exports; raises ``ValueError`` without a host."""
+    from . import host_request_sync
 
-    if state.get("wait") is not None:
-        # Gated: the watch host handlers (rlm.watch.*) arrive with the
-        # communication series; a wait block would silently no-op until then.
-        errors.append(
-            f"{noun} {ref}: wait states require the watch host handlers (rlm.watch.*); "
-            "they arrive with the communication series - remove the wait block until then"
-        )
-
-    subagent = state.get("subagent")
-    if "python" in state:
-        # A pure-Python state runs a callable instead of spawning a child.
-        python = state.get("python")
-        if "subagent" in state:
-            errors.append(f"{noun} {ref} declares both subagent and python; use exactly one")
-        if not (
-            isinstance(python, dict)
-            and _is_nonempty_str(python.get("import"))
-            and _is_nonempty_str(python.get("callable"))
-        ):
-            errors.append(f"{noun} {ref} python requires non-empty 'import' and 'callable' strings")
-        elif "path" in python and not (
-            _is_nonempty_str(python.get("path")) and os.path.isabs(python["path"])
-        ):
-            errors.append(f"{noun} {ref} python path must be an absolute directory when provided")
-        if is_resident:
-            errors.append(f"python {noun} {ref} cannot be resident")
-        if "foreach" in state:
-            errors.append(f"python {noun} {ref} cannot use foreach")
-    elif _is_nonempty_str(subagent):
-        pass  # Harness subagent entry id or title; resolved at run time.
-    elif isinstance(subagent, dict):
-        # Runtime resolution strips these fields (_resolve_subagents /
-        # _validate_spawn_settings), so whitespace-only values are rejected
-        # here too: a persistable factory must be spawnable.
-        if not isinstance(subagent.get("prompt"), str) or not subagent.get("prompt").strip():
-            errors.append(f"{noun} {ref} inline subagent requires a non-empty prompt")
-        for key in ("name", "model", "thinking"):
-            value = subagent.get(key)
-            if value is not None and (not isinstance(value, str) or not value.strip()):
-                errors.append(f"{noun} {ref} inline subagent {key} must be a non-empty string when provided")
-        configured_name = subagent.get("name")
-        if isinstance(configured_name, str) and len(configured_name.strip()) > SUBAGENT_NAME_MAX_LENGTH:
-            errors.append(
-                f"{noun} {ref} inline subagent name must be at most "
-                f"{SUBAGENT_NAME_MAX_LENGTH} characters, got {len(configured_name.strip())}"
-            )
-    else:
-        errors.append(
-            f"{noun} {ref} requires a subagent: a harness subagent id/title string "
-            "or an inline object with a prompt (or a python state: "
-            '{"python": {"import": "<module>", "callable": "<function>"}})'
-        )
-
-    if "emit" in state:
-        # The output contract a machine directory's compiler writes; its
-        # types are checked in Rust (factory.emit / factory.check).
-        emit = state.get("emit")
-        if not (isinstance(emit, dict) and isinstance(emit.get("outputs"), list)):
-            errors.append(f"{noun} {ref} emit must be an object with an outputs list")
-    if "budget_ms" in state:
-        budget = state.get("budget_ms")
-        if not _is_positive_int(budget):
-            errors.append(f"{noun} {ref} budget_ms must be a positive integer")
-        elif run_budget is not None and budget > run_budget:
-            errors.append(f"{noun} {ref} budget_ms {budget} exceeds the run budget_ms {run_budget}")
-
-    if "retries" in state and not (_is_int(state.get("retries")) and 0 <= state.get("retries") <= MAX_RETRIES):
-        errors.append(f"{noun} {ref} retries must be an integer between 0 and {MAX_RETRIES}")
-    elif is_resident and state.get("retries", NODE_RETRIES_DEFAULT) > 0:
-        errors.append(f"resident {noun} {ref} cannot declare retries")
-
-    if "failure_policy" in state and state.get("failure_policy") not in FAILURE_POLICIES:
-        errors.append(
-            f"{noun} {ref} failure_policy must be one of {list(FAILURE_POLICIES)}, got {state.get('failure_policy')!r}"
-        )
-
-    outputs = state.get("outputs")
-    if outputs is not None and not isinstance(outputs, list):
-        errors.append(f"{noun} {ref} outputs must be a list")
-    elif is_resident and isinstance(outputs, list) and outputs:
-        errors.append(f"resident {noun} {ref} cannot declare outputs")
-    # Duplicate ports are tracked with seen sets (one pass over the list):
-    # a rebuild-and-count scan is quadratic in the port count, and a state
-    # with tens of thousands of ports would block write-time validation.
-    seen_output_names: set[Any] = set()
-    reported_duplicate_outputs: set[Any] = set()
-    for index, out in enumerate(_port_list(state, "outputs")):
-        if not isinstance(out, dict):
-            errors.append(f"{noun} {ref} outputs[{index}] must be an object")
-            continue
-        name, port_type = out.get("name"), out.get("type")
-        if not _is_nonempty_str(name):
-            errors.append(f"{noun} {ref} outputs[{index}] requires a non-empty name")
-        elif name in seen_output_names:
-            if name not in reported_duplicate_outputs:
-                reported_duplicate_outputs.add(name)
-                errors.append(f"{noun} {ref} declares duplicate output name {name!r}")
-        else:
-            seen_output_names.add(name)
-        if port_type not in PORT_TYPES:
-            errors.append(f"{noun} {ref} output {name!r} type must be 'text' or 'json'")
-
-    inputs = state.get("inputs")
-    if inputs is not None and not isinstance(inputs, list):
-        errors.append(f"{noun} {ref} inputs must be a list")
-    seen_input_names: set[Any] = set()
-    reported_duplicate_inputs: set[Any] = set()
-    # One output-type map per source state (a rebuild per input line would
-    # make validating many inputs from one source quadratic in the source's
-    # output count).
-    output_types_by_source: dict[str, dict[str, str]] = {}
-    for index, inp in enumerate(_port_list(state, "inputs")):
-        if not isinstance(inp, dict):
-            errors.append(f"{noun} {ref} inputs[{index}] must be an object")
-            continue
-        name, port_type, source = inp.get("name"), inp.get("type"), inp.get("from")
-        optional = inp.get("optional")
-        if optional is not None and not isinstance(optional, bool):
-            errors.append(f"{noun} {ref} input {name!r} optional must be a boolean when provided")
-        if not _is_nonempty_str(name):
-            errors.append(f"{noun} {ref} inputs[{index}] requires a non-empty name")
-        elif name in seen_input_names:
-            if name not in reported_duplicate_inputs:
-                reported_duplicate_inputs.add(name)
-                errors.append(f"{noun} {ref} declares duplicate input name {name!r}")
-        else:
-            seen_input_names.add(name)
-        if port_type not in PORT_TYPES:
-            errors.append(f"{noun} {ref} input {name!r} type must be 'text' or 'json'")
-        if _is_asset_reference(source):
-            if port_type != "text" or optional:
-                errors.append(f"{noun} {ref} input {name!r} reads an asset: an asset input is a required text input")
-            elif machine_dir is None:
-                errors.append(
-                    f"{noun} {ref} input {name!r} reads the asset {source!r}: "
-                    "only a run of a machine directory has assets"
-                )
-            else:
-                try:
-                    _resolve_asset(machine_dir, source)
-                except ValueError as error:
-                    errors.append(f"{noun} {ref} input {name!r}: {error}")
-            continue
-        if not isinstance(source, str) or "." not in source:
-            errors.append(
-                f"{noun} {ref} input {name!r} requires a 'from' reference of the form '<node_id>.<output_name>'"
-            )
-            continue
-        src_id, _, src_output = source.partition(".")
-        if src_id not in states_by_id:
-            errors.append(f"{noun} {ref} input {name!r} references unknown {noun} {src_id!r}")
-            continue
-        src = states_by_id[src_id]
-        if src.get("lifecycle", NODE_LIFECYCLE_DEFAULT) == "resident":
-            errors.append(f"{noun} {ref} input {name!r} cannot read from resident {noun} {src_id!r}")
-            continue
-        if src_id not in output_types_by_source:
-            output_types_by_source[src_id] = _effective_output_types(src)
-        src_output_types = output_types_by_source[src_id]
-        if src_output not in src_output_types:
-            errors.append(
-                f"{noun} {ref} input {name!r} references output {src_output!r} "
-                f"that {noun} {src_id!r} does not declare"
-            )
-        elif port_type in PORT_TYPES and src_output_types[src_output] != port_type:
-            errors.append(
-                f"{noun} {ref} input {name!r} of type {port_type!r} cannot read from "
-                f"output {src_output!r} of type {src_output_types[src_output]!r}"
-            )
-
-    foreach = state.get("foreach")
-    if foreach is not None:
-        if is_resident:
-            errors.append(f"resident {noun} {ref} cannot use foreach")
-        if not isinstance(foreach, dict):
-            errors.append(f"{noun} {ref} foreach must be an object")
-        else:
-            over = foreach.get("over")
-            if not _is_nonempty_str(over):
-                errors.append(f"{noun} {ref} foreach.over must be a non-empty input name")
-            else:
-                declared_inputs = _declared_port_types(state, "inputs")
-                if over not in declared_inputs:
-                    errors.append(
-                        f"{noun} {ref} foreach.over must name one of this {noun}'s inputs, got {over!r}"
-                    )
-                elif declared_inputs[over] != "json":
-                    errors.append(f"{noun} {ref} foreach.over input {over!r} must have type 'json'")
-            foreach_max = foreach.get("max")
-            if not (_is_int(foreach_max) and FOREACH_MAX_MIN <= foreach_max <= FOREACH_MAX_MAX):
-                errors.append(
-                    f"{noun} {ref} foreach.max must be an integer between {FOREACH_MAX_MIN} and {FOREACH_MAX_MAX}"
-                )
+    if spec is not _UNSET and not _is_json_data(spec):
+        return ["factory spec must be JSON data: lists, objects with string keys, strings, finite numbers, booleans, null"]
+    payload: dict[str, Any] = {}
+    for key, value in (("spec", spec), ("name", name), ("description", description)):
+        if value is not _UNSET:
+            payload[key] = value
+    try:
+        return host_request_sync("factory.validate", payload)["errors"]
+    except RuntimeError as error:
+        raise ValueError(f"{FACTORY_SESSION_REQUIRED}: {error}") from None
 
 
-# ---------------------------------------------------------------------------
-# Machine-form validation.
-# ---------------------------------------------------------------------------
+async def _validate_for_run(spec: Any) -> int:
+    """Check a spec with the host before a run starts; answers the
+    ``max_transitions`` bound the run caps its default at. Raises
+    ``ValueError`` with every error."""
+    from . import host_request
+
+    reply = await host_request("factory.validate", {"spec": spec})
+    if reply["errors"]:
+        raise ValueError("; ".join(reply["errors"]))
+    return reply["max_transitions"]
 
 
-def _validate_guard(
-    when: Any,
-    index: int,
-    src_state: dict[str, Any],
-    errors: list[str],
-) -> None:
-    if not isinstance(when, dict):
-        errors.append(f"transitions[{index}] when must be an object")
-        return
-    output = when.get("output")
-    src_types = _effective_output_types(src_state)
-    if not _is_nonempty_str(output):
-        errors.append(f"transitions[{index}] when requires a non-empty output")
-    elif output not in src_types:
-        errors.append(
-            f"transitions[{index}] when.output {output!r} is not a declared "
-            f"output of state {src_state.get('id')!r}"
-        )
-    else:
-        path = when.get("path")
-        if path is not None:
-            if not _is_nonempty_str(path):
-                errors.append(f"transitions[{index}] when.path must be a non-empty dotted path")
-            elif src_types[output] != "json":
-                errors.append(
-                    f"transitions[{index}] when.path requires a json output, got text output {output!r}"
-                )
-    op = when.get("op")
-    if op not in GUARD_OPS:
-        errors.append(f"transitions[{index}] when.op must be one of {list(GUARD_OPS)}, got {op!r}")
-        return
-    if op == "exists":
-        return  # existence carries no value
-    value = when.get("value")
-    if op in ("gt", "gte", "lt", "lte"):
-        if not _is_number(value):
-            errors.append(f"transitions[{index}] when.op {op!r} requires a numeric value")
-    elif op == "contains":
-        if not isinstance(value, list) or not value:
-            errors.append(f"transitions[{index}] when.op 'contains' requires a non-empty list value")
-    elif op in ("eq", "ne") and not _is_scalar(value):
-        errors.append(f"transitions[{index}] when.op {op!r} requires a scalar value")
-    if not _value_is_finite(value):
-        errors.append(
-            f"transitions[{index}] when.value must be finite JSON data "
-            "(JSON carries no NaN or Infinity, and only JSON shapes "
-            "serialize: lists, objects, strings, numbers, booleans, null, "
-            f"and no container nests deeper than {MAX_GUARD_VALUE_DEPTH} levels)"
-        )
-
-
-def validate_factory_machine(machine: Any, *, machine_dir: Path | None = None) -> list[str]:
-    """Dry-run validation for a machine-form factory spec.
-
-    Returns a list of human-readable error sentences; an empty list means
-    the machine is valid. Rules: states are 1..1024 with unique slug ids and
-    at least one entry state; every state requires a subagent or a python
-    callable (not both) and entry states declare only optional inputs;
-    resident states declare no outputs, foreach, retries, or outgoing
-    transitions; wait blocks are rejected (the watch host handlers arrive
-    with the communication series); transitions reference
-    existing states (self-loops are legal re-entry) and may carry one guard
-    over the from-state's latest settle output; a transition with a LIST of
-    from-states is a join that fires once every source settled (guards are
-    single-source only). There is no acyclicity requirement: arbitrary
-    state machines, including cycles, validate.
-    """
-    if not isinstance(machine, dict):
-        return ["factory machine must be a JSON object"]
-    errors: list[str] = []
-    run = machine.get("run")
-    if run is not None and not isinstance(run, dict):
-        errors.append("run must be an object")
-        run = None
-    run_budget = _validate_run_fields(run, errors)
-    params = machine.get("params")
-    param_names: set[str] = set()
-    if params is not None:
-        if isinstance(params, dict) and all(
-            isinstance(key, str) and _PARAM_NAME_PATTERN.fullmatch(key) for key in params
-        ):
-            param_names = set(params)
-        else:
-            errors.append("params must be an object keyed by lowercase identifiers")
-
-    states = machine.get("states")
-    if not isinstance(states, list):
-        errors.append("factory machine requires a states list")
-        return errors
-    if not 1 <= len(states) <= MAX_STATES:
-        errors.append(f"factory machine must declare between 1 and {MAX_STATES} states, got {len(states)}")
-        return errors
-
-    seen_ids: set[str] = set()
-    states_by_id: dict[str, dict[str, Any]] = {}
-    for index, state in enumerate(states):
-        if not isinstance(state, dict):
-            errors.append(f"states[{index}] must be an object")
-            continue
-        state_id = state.get("id")
-        if not _is_nonempty_str(state_id):
-            errors.append(f"states[{index}] requires a non-empty id")
-        elif not _valid_node_id(state_id):
-            errors.append(f"states[{index}] id must match ^[a-z0-9][a-z0-9-]{{0,63}}$, got {state_id!r}")
-        elif state_id in seen_ids:
-            errors.append(f"states[{index}] duplicates state id {state_id!r}")
-        else:
-            seen_ids.add(state_id)
-            states_by_id[state_id] = state
-
-    # Configured inline subagent names label the spawned children
-    # run-scoped (the spawn label prefixes the configured name with the run
-    # id), so two states sharing one name would still collide within a run
-    # on the supervisor's unique sibling-name requirement at spawn time
-    # (one common per-run prefix preserves the relative collision shape);
-    # reject the duplicate at write time instead (the same reason
-    # duplicate state ids are rejected).
-    seen_subagent_names: dict[str, str] = {}
-    for state_id, state in states_by_id.items():
-        _validate_state_fields(
-            state,
-            run_budget=run_budget,
-            states_by_id=states_by_id,
-            noun="state",
-            errors=errors,
-            machine_dir=machine_dir,
-        )
-        for inp in state.get("inputs") or []:
-            if isinstance(inp, dict) and inp.get("name") in param_names:
-                errors.append(f"state {state_id} input {inp['name']!r} is also a param; rename the input")
-        subagent = state.get("subagent")
-        if isinstance(subagent, dict) and _is_nonempty_str(subagent.get("name")):
-            configured_name = subagent["name"].strip()
-            base_seen = next(
-                (seen for seen in seen_subagent_names if _suffixed_spawn_form(seen, configured_name)),
-                None,
-            )
-            base_current = (
-                None
-                if base_seen is not None
-                else next(
-                    (seen for seen in seen_subagent_names if _suffixed_spawn_form(configured_name, seen)),
-                    None,
-                )
-            )
-            if configured_name in seen_subagent_names:
-                errors.append(
-                    f"state {state_id} subagent name {configured_name!r} is already configured "
-                    f"by state {seen_subagent_names[configured_name]!r}"
-                )
-            elif base_seen is not None:
-                # One state's suffixed labels are another state's verbatim
-                # name (foo vs foo-i1): the supervisor would reject the
-                # duplicate sibling name at spawn time, so reject the
-                # shadowing name at write time. The seen name generates the
-                # labels here.
-                errors.append(
-                    f"state {state_id} subagent name {configured_name!r} collides with the "
-                    f"suffixed spawn labels of state {seen_subagent_names[base_seen]!r} "
-                    f"(configured {base_seen!r}): re-entry, foreach, and retries name children "
-                    f"{base_seen!r}-i<n> and {base_seen!r}-a<n>"
-                )
-            elif base_current is not None:
-                # The reverse direction: THIS state's name generates the
-                # suffixed labels, and an earlier state's name is one of
-                # them.
-                errors.append(
-                    f"state {state_id} subagent name {configured_name!r} suffixed by re-entry, "
-                    f"foreach, and retries ({configured_name!r}-i<n>, {configured_name!r}-a<n>) "
-                    f"collides with state {seen_subagent_names[base_current]!r} "
-                    f"(configured {base_current!r})"
-                )
-            else:
-                seen_subagent_names[configured_name] = state_id
-        if "entry" in state and not isinstance(state.get("entry"), bool):
-            errors.append(f"state {state_id} entry must be a boolean")
-        if "max_entries" in state and not (
-            _is_int(state.get("max_entries")) and state.get("max_entries") >= STATE_MAX_ENTRIES_DEFAULT
-        ):
-            errors.append(f"state {state_id} max_entries must be an integer >= {STATE_MAX_ENTRIES_DEFAULT}")
-        # A REQUIRED input can never bind on an entry state's first entry
-        # (admission has no upstream settle) nor on a self-input's first
-        # entry (no settle exists before an entry settles). Optional inputs
-        # are the loop form (the first entry binds the null sentinel, a
-        # later entry binds the real settle), so only the required variants
-        # are rejected -- the self-input check is the machine-form mirror of
-        # the dag compiler's "node b cannot depend on itself" rule.
-        for inp in _port_list(state, "inputs"):
-            # An asset is always there to bind, so an entry state can
-            # require one.
-            if not isinstance(inp, dict) or inp.get("optional") or _is_asset_reference(inp.get("from")):
-                continue
-            if state.get("entry") is True:
-                errors.append(
-                    f"entry state {state_id} input {inp.get('name')!r} must be optional: "
-                    "an entry state's first entry has no upstream settle to bind"
-                )
-                continue
-            source = inp.get("from")
-            if isinstance(source, str) and "." in source and source.partition(".")[0] == state_id:
-                errors.append(
-                    f"state {state_id} input {inp.get('name')!r} cannot require itself: "
-                    "mark the self-input optional - a required one can never bind on the state's first entry"
-                )
-
-    # The entry check needs at least one well-formed state: a machine whose
-    # only state failed its id check reports that problem alone, and a flag
-    # that is not a boolean never counts as declaring an entry.
-    if states_by_id and not any(state.get("entry") is True for state in states_by_id.values()):
-        errors.append("factory machine requires at least one entry state")
-
-    transitions = machine.get("transitions")
-    if transitions is None:
-        transitions = []
-    if not isinstance(transitions, list):
-        errors.append("factory machine transitions must be a list")
-        return errors
-    for index, transition in enumerate(transitions):
-        if not isinstance(transition, dict):
-            errors.append(f"transitions[{index}] must be an object")
-            continue
-        raw_src = transition.get("from")
-        dst = transition.get("to")
-        # ``from`` is one state id, or a list of them: a JOIN transition that
-        # fires only once every source state has settled (the compiled dag
-        # fan-in shape; a join may not carry a guard -- a guard needs exactly
-        # one from-state's latest settle output to compare against).
-        if isinstance(raw_src, list):
-            sources = raw_src
-            if not sources:
-                errors.append(f"transitions[{index}] from must name at least one state")
-            elif not all(_is_nonempty_str(src) for src in sources):
-                # Type-check BEFORE the set() dedupe: a malformed entry (a
-                # dict, a list) is unhashable and would raise a raw TypeError
-                # instead of reporting a validation error.
-                errors.append(f"transitions[{index}] from entries must be non-empty state id strings")
-            elif len(set(sources)) != len(sources):
-                errors.append(f"transitions[{index}] from must not repeat a state")
-            elif not all(src in states_by_id for src in sources):
-                missing = next(src for src in sources if src not in states_by_id)
-                errors.append(f"transitions[{index}] references unknown from-state {missing!r}")
-            if transition.get("when") is not None:
-                errors.append(
-                    f"transitions[{index}] with multiple from-states cannot carry a when guard; "
-                    "use single-state transitions for guards"
-                )
-        elif _is_nonempty_str(raw_src):
-            sources = [raw_src]
-            if raw_src not in states_by_id:
-                errors.append(f"transitions[{index}] references unknown from-state {raw_src!r}")
-        else:
-            sources = []
-            errors.append(f"transitions[{index}] requires a non-empty from")
-        if not _is_nonempty_str(dst):
-            errors.append(f"transitions[{index}] requires a non-empty to")
-        elif dst not in states_by_id:
-            errors.append(f"transitions[{index}] references unknown to-state {dst!r}")
-        on = transition.get("on", TRANSITION_ON_KINDS[0])
-        if on not in TRANSITION_ON_KINDS:
-            errors.append(f"transitions[{index}] on must be one of {list(TRANSITION_ON_KINDS)}, got {on!r}")
-        for src in sources:
-            # Malformed sources already reported their own error above; a
-            # non-string entry is unhashable and must never reach the dict
-            # lookup (validation reports errors; it never raises).
-            if _is_nonempty_str(src) and src in states_by_id:
-                src_state = states_by_id[src]
-                if src_state.get("lifecycle", NODE_LIFECYCLE_DEFAULT) == "resident":
-                    errors.append(f"transitions[{index}] cannot leave resident state {src!r}")
-                if len(sources) == 1:
-                    when = transition.get("when")
-                    if when is not None:
-                        _validate_guard(when, index, src_state, errors)
-    return errors
-
-
-# ---------------------------------------------------------------------------
-# Dag compatibility: compile the V1 dag form to machine form.
-# ---------------------------------------------------------------------------
-
-
-def _effective_dag_edges(node: dict[str, Any]) -> list[str]:
-    """Effective dependency edges: depends_on plus every inputs[].from source,
-    deduplicated in first-seen order."""
-    edges: list[str] = []
-    for dep in _port_list(node, "depends_on"):
-        if isinstance(dep, str) and dep and dep not in edges:
-            edges.append(dep)
-    for source in _input_sources(node):
-        if source not in edges:
-            edges.append(source)
-    return edges
-
-
-def compile_factory_dag(dag: Any) -> "tuple[dict[str, Any] | None, list[str]]":
-    """Compile a dag-form spec into machine form.
-
-    Returns ``(machine, errors)``: on success the machine is a spec-shaped
-    dict (defaults are applied later by ``canonicalize_factory_spec``) and the
-    error list is empty; on any dag-level error the machine is ``None`` and
-    the errors carry the V1 dag wording. Each node becomes a state with
-    ``entry`` set when it has no effective dependencies and ``max_entries``
-    1; the node's full effective dependency set becomes ONE guard-less join
-    transition (a single dependency stays a plain ``from`` string; several
-    become a ``from`` list). Wait blocks are rejected by the shared field
-    check (they are gated until the communication series); the compiler
-    itself has no wait support.
-    """
-    if not isinstance(dag, dict):
-        return None, ["factory dag must be a JSON object"]
-    errors: list[str] = []
-    run = dag.get("run")
-    if run is not None and not isinstance(run, dict):
-        errors.append("run must be an object")
-        run = None
-    run_budget = _validate_run_fields(run, errors)
-
-    nodes = dag.get("nodes")
-    if not isinstance(nodes, list):
-        return None, errors + ["factory dag requires a nodes list"]
-    if not 1 <= len(nodes) <= MAX_NODES:
-        return None, errors + [f"factory dag must declare between 1 and {MAX_NODES} nodes, got {len(nodes)}"]
-
-    seen_ids: set[str] = set()
-    nodes_by_id: dict[str, dict[str, Any]] = {}
-    for index, node in enumerate(nodes):
-        if not isinstance(node, dict):
-            errors.append(f"nodes[{index}] must be an object")
-            continue
-        node_id = node.get("id")
-        if not _is_nonempty_str(node_id):
-            errors.append(f"nodes[{index}] requires a non-empty id")
-        elif not _valid_node_id(node_id):
-            errors.append(f"nodes[{index}] id must match ^[a-z0-9][a-z0-9-]{{0,63}}$, got {node_id!r}")
-        elif node_id in seen_ids:
-            errors.append(f"nodes[{index}] duplicates node id {node_id!r}")
-        else:
-            seen_ids.add(node_id)
-            nodes_by_id[node_id] = node
-
-    for node_id, node in nodes_by_id.items():
-        _validate_state_fields(
-            node, run_budget=run_budget, states_by_id=nodes_by_id, noun="node", errors=errors
-        )
-        # The self-dependency rule covers the EFFECTIVE edge set, not only
-        # depends_on: a node that reads its own output would compile to a
-        # never-reachable self-loop state, so reject it here like
-        # depends_on: [self].
-        if node_id in _input_sources(node):
-            errors.append(f"node {node_id} cannot depend on itself")
-        depends_on = node.get("depends_on")
-        if depends_on is not None:
-            if not isinstance(depends_on, list):
-                errors.append(f"node {node_id} depends_on must be a list of node ids")
-            else:
-                for dep in depends_on:
-                    if not _is_nonempty_str(dep):
-                        errors.append(f"node {node_id} depends_on entries must be non-empty node id strings")
-                    elif dep == node_id:
-                        errors.append(f"node {node_id} cannot depend on itself")
-                    elif dep not in nodes_by_id:
-                        errors.append(f"node {node_id} depends on unknown node {dep!r}")
-                    elif nodes_by_id[dep].get("lifecycle", NODE_LIFECYCLE_DEFAULT) == "resident":
-                        errors.append(f"node {node_id} cannot depend on resident node {dep!r}")
-    if errors:
-        return None, errors
-
+def _compile_dag(dag: dict[str, Any]) -> dict[str, Any]:
+    """Compile a validated dag-form spec into machine form: each node
+    becomes a state (an entry state when it has no dependency,
+    ``max_entries`` 1), and its whole dependency set (``depends_on`` plus
+    every input source) becomes ONE guard-less join transition, so a fan-in
+    node waits for all its predecessors; a single dependency stays a plain
+    ``from``."""
     machine: dict[str, Any] = {"states": [], "transitions": []}
-    if run is not None:
-        machine["run"] = copy.deepcopy(run)
-    for node in nodes:
-        edges = _effective_dag_edges(node)
+    if dag.get("run") is not None:
+        machine["run"] = copy.deepcopy(dag["run"])
+    for node in dag["nodes"]:
+        edges: list[str] = []
+        for dep in [*_port_list(node, "depends_on"), *_input_sources(node)]:
+            if dep not in edges:
+                edges.append(dep)
         state: dict[str, Any] = {"id": node["id"], "entry": not edges, "max_entries": STATE_MAX_ENTRIES_DEFAULT}
         for key in (
             "subagent", "python", "lifecycle", "budget_ms", "retries", "failure_policy", "inputs", "outputs", "foreach"
@@ -924,51 +213,17 @@ def compile_factory_dag(dag: Any) -> "tuple[dict[str, Any] | None, list[str]]":
             if key in node:
                 state[key] = copy.deepcopy(node[key])
         machine["states"].append(state)
-        # ONE join transition per node with dependencies (not one per
-        # edge): a fan-in node waits for ALL its effective predecessors
-        # before entering, so it can never start after just one parent
-        # settles and then block the other parent's transition at
-        # max_entries with a missing input. A single dependency stays a
-        # plain ``from`` string; dependency-free nodes are entry states and
-        # emit no transition at all.
         if edges:
             machine["transitions"].append({"from": edges[0] if len(edges) == 1 else edges, "to": node["id"]})
-    return machine, []
-
-
-# ---------------------------------------------------------------------------
-# Unified entry points.
-# ---------------------------------------------------------------------------
-
-
-def validate_factory_spec(spec: Any, *, machine_dir: Path | None = None) -> list[str]:
-    """Dry-run validation for a factory spec in either form.
-
-    Detects the form first: a spec carrying "states" or "transitions" is
-    machine form; anything else is dag form and compiles to machine form
-    first. A spec carrying both dag and machine keys is rejected outright.
-    Returns a list of human-readable error sentences; an empty list means
-    the specification is valid. Every rule is enforced before a factory entry
-    is stored, so an invalid spec never reaches the store.
-    """
-    if not isinstance(spec, dict):
-        return ["factory dag must be a JSON object"]
-    if _is_machine_form(spec) and "nodes" in spec:
-        return ["pass either dag or machine form, not both"]
-    if _is_machine_form(spec):
-        return validate_factory_machine(spec, machine_dir=machine_dir)
-    machine, errors = compile_factory_dag(spec)
-    if errors:
-        return errors
-    # Defense in depth: a compiled dag must produce a valid machine.
-    return validate_factory_machine(machine)
+    return machine
 
 
 def _canonicalize_machine(machine: dict[str, Any]) -> dict[str, Any]:
     """Apply defaults to a validated machine and normalize it into a clean dict.
 
     Defaults: run failure_policy 'escalate', run max_parallel 8, run
-    max_transitions 10 per state capped at 10000, run max_children 10000,
+    max_transitions 10 per state (a run caps it at the host's bound), run
+    max_children 10000,
     state entry False, state max_entries 1, state lifecycle 'task', state
     retries 0, state failure_policy copied from the run policy, and
     transition on 'settled'.
@@ -980,8 +235,7 @@ def _canonicalize_machine(machine: dict[str, Any]) -> dict[str, Any]:
         "failure_policy": run_policy,
         "max_parallel": run_in.get("max_parallel", RUN_MAX_PARALLEL_DEFAULT),
         "max_transitions": run_in.get(
-            "max_transitions",
-            min(TRANSITIONS_PER_STATE_DEFAULT * states_count, MAX_TRANSITIONS_CAP),
+            "max_transitions", TRANSITIONS_PER_STATE_DEFAULT * states_count
         ),
         "max_children": run_in.get("max_children", RUN_MAX_CHILDREN_DEFAULT),
     }
@@ -1020,25 +274,12 @@ def _canonicalize_machine(machine: dict[str, Any]) -> dict[str, Any]:
     return canonical
 
 
-def canonicalize_factory_spec(spec: Any, *, machine_dir: Path | None = None) -> dict[str, Any]:
-    """Validate a spec in either form and return the canonical MACHINE form.
-
-    Raises ``ValueError`` with the joined error list when the spec is
-    invalid (including the both-forms rejection). Dag specs compile to
-    machine form first, so the executor sees one shape:
-    ``{"run": ..., "states": [...], "transitions": [...]}``. Asset inputs
-    resolve inside ``machine_dir``, the directory of a machine-directory
-    run; a missing or escaping asset is an error that names the asset.
-    """
-    errors = validate_factory_spec(spec, machine_dir=machine_dir)
-    if errors:
-        raise ValueError("; ".join(errors))
-    assert isinstance(spec, dict)  # validated above
-    if _is_machine_form(spec):
-        machine = spec
-    else:
-        machine, compile_errors = compile_factory_dag(spec)
-        assert machine is not None and not compile_errors  # validated above
+def canonicalize_factory_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    """Return the canonical MACHINE form of a spec the validator accepted
+    (``check_factory_spec`` at write time, ``_validate_for_run`` at run
+    start): dag specs compile to machine form first, so the executor sees
+    one shape, ``{"run": ..., "states": [...], "transitions": [...]}``."""
+    machine = spec if _is_machine_form(spec) else _compile_dag(spec)
     return _canonicalize_machine(machine)
 
 
@@ -1123,36 +364,22 @@ __all__ = [
     "FactoryExecutor",
     "FactoryRun",
     "MachineFile",
-    "MachineResolutionError",
     "canonicalize_factory_spec",
-    "cli_dispatch",
-    "compile_factory_dag",
+    "check_factory_spec",
     "default_factory_executor",
     "export_factory_spec",
-    "export_library_machine",
     "export_machine",
     "factory_enabled",
-    "import_machine",
-    "library_graph",
-    "list_machines",
-    "machine_library_dirs",
-    "parse_machine_file",
     "render_machine_file",
-    "repo_machines_dir",
     "require_factory_enabled",
-    "resolve_machine",
     "resume_factory",
     "run_factory",
     "FactoryEmitError",
     "emit_factory_outputs",
     "factory_inputs",
-    "spec_to_mermaid",
     "status_factory",
     "stop_factory",
     "topological_order",
-    "user_machines_dir",
-    "validate_factory_machine",
-    "validate_factory_spec",
 ]
 
 
@@ -1166,9 +393,6 @@ own roster previews cap at 160 characters, ``compactRlmText``).
 """
 
 ANSWER_BINDING_CAP = 65_536
-NODE_PROMPT_CAP = 65_536
-NODE_INPUTS_CAP = 16_384
-NODE_OUTPUTS_CAP = 16_384
 """Local cap for the settle-capture binding lane, at parity with the
 host's collect bound (the daemon's ANSWER_TEXT_MAX_CHARS: 65,536
 characters).
@@ -1223,9 +447,6 @@ FACTORY_FRAME_CAP = 262_144
 full 1024-state machine cap fits; a snapshot that cannot shrink under the
 cap fails loudly instead of being silently truncated."""
 
-LIBRARY_METADATA_MAX_LENGTH = 1024
-"""Maximum author or version label length in a library activity reply."""
-
 ACTIVITY_ACTIONS = (
     "graph",
     "status",
@@ -1240,10 +461,21 @@ ACTIVITY_ACTIONS = (
 """The host bridge's actions over the factory surface, the
 ``factory_activity`` frame's action vocabulary: one run's
 ``graph``/``status``/``watch``/``stop``/``resume``, a ``run`` by spec id,
-the machine library's list/graph reads, ``node`` inspection, and ``peek`` —
-the unscoped graph minus the rehydration re-arm, the read another session's
-display polls through (the kernel namespace is the same surface plus
-``graph``/``watch`` for agents)."""
+``library`` (one library machine's graph for the machines page's drill-in;
+the daemon answers the machine list itself), ``peek`` — the unscoped graph
+minus the rehydration re-arm, the read another session's display polls
+through — and ``node`` (one run state's detail for the node view). The
+kernel namespace is the same surface plus ``graph``/``watch`` for agents."""
+
+NODE_PROMPT_CAP = 65_536
+"""Byte cap on one ``node`` reply's realized prompt (the exact spawn text
+the child received), with ``promptTruncated`` set when it fires."""
+
+NODE_INPUTS_CAP = 16_384
+"""Byte cap on one ``node`` reply's serialized bound inputs."""
+
+NODE_OUTPUTS_CAP = 16_384
+"""Byte cap on one ``node`` reply's serialized settle outputs."""
 
 ACTIVITY_TIMEOUT_MS_CAP = int(WATCH_TIMEOUT_CAP_SECONDS * 1000)
 """Upper bound on one factory_activity frame's timeoutMs (the watch wait
@@ -1382,17 +614,9 @@ their files retired at the terminal persist already, so this is memory
 bookkeeping only; an evicted run answers ``unknown factory run`` exactly
 like a run of a previous boot (F-12's second half)."""
 
-PERSIST_MIN_INTERVAL = 1.0
-"""Seconds (on the executor's clock) between two registry snapshots of one
-run in the same run state: the ledger events between snapshots replay
-idempotently after a restart (a settle re-collects a child that stayed
-settled under the supervisor), so the bounded staleness trades a small
-replay for a write volume a thousand-state machine can afford. A run state
-change forces the next snapshot immediately."""
-
 ADMISSIONS_JOURNAL_SUFFIX = ".admissions.jsonl"
-"""A run's mutation journal: one ordered line per durable mutation the
-throttle window could otherwise lose — an entry's prepared instance batch
+"""A run's mutation journal: one ordered line per durable mutation made
+between two snapshots — an entry's prepared instance batch
 (``kind: "batch"``, one line when ``_prepare_entry`` binds a prompt per
 instance) and one admitted child (``kind: "admission"``, appended the
 moment the spawn handle lands). The rehydrate replays the lines the
@@ -1401,9 +625,10 @@ durable at O(small) per line; a persist failure degrades durability
 loudly (a ``persist_failed`` ledger row), never the run itself."""
 
 TERMINAL_RUN_STATES = ("done", "failed", "stopped")
-"""The run states past which the durable registry retires a run's files:
-the registry keeps the run in memory for this boot, and a restart forgets
-it — the durable archive holds only runs a restart must continue."""
+"""The run states past which the durable registry retires a run's files once
+it owns no live child: the registry keeps the run in memory for this boot,
+and a restart forgets it — the durable archive holds only runs a restart
+must continue or stop."""
 
 RUN_LOST_PYTHON_CALL = (
     "the kernel restart lost this state's running python call "
@@ -1414,17 +639,15 @@ RUN_LOST_PYTHON_CALL = (
 mid-flight when the kernel restarted: honest about the loss, routed
 through the state's own retry/policy path."""
 
-REPAIR_WAIT_SECONDS = 600.0
-"""How long a child that settled owing outputs has, after the one repair
-message, to emit them before its entry fails with ``missing_output``."""
-
 REPAIR_POLL_SECONDS = 5.0
-"""How often a repairing child's outputs file is re-read."""
+"""How often a settled child is re-read while its repair turn or its
+background work runs (its collect answers at once)."""
 
-REPAIR_WAIT_ENV = "PA_FACTORY_REPAIR_WAIT_SECONDS"
-"""Operator/test override of the repair wait; a run's ``repair_wait_ms`` wins."""
+TASK_WORK_HELD = "task_work_held"
+"""The milestone kind that tells the parent a settled child's background
+work holds the run."""
 
-RUN_OPTIONAL_KEYS = ("budget_ms", "repair_wait_ms", "budget_tokens", "budget_usd")
+RUN_OPTIONAL_KEYS = ("budget_ms", "budget_tokens", "budget_usd")
 """Optional run-block keys carried verbatim through compile and canonicalization."""
 
 RETRY_CONTEXT_CAP = 1500
@@ -1492,20 +715,6 @@ def _run_block(run: "FactoryRun") -> dict[str, Any]:
     return block if isinstance(block, dict) else {}
 
 
-def _repair_wait_seconds(run: "FactoryRun") -> float:
-    """The run's ``repair_wait_ms``, else the env override, else the default."""
-    wait_ms = _run_block(run).get("repair_wait_ms")
-    if _is_positive_int(wait_ms):
-        return wait_ms / 1000.0
-    try:
-        override = float(os.environ.get(REPAIR_WAIT_ENV, ""))
-    except ValueError:
-        override = None
-    if override is not None and math.isfinite(override) and override > 0:
-        return override
-    return REPAIR_WAIT_SECONDS
-
-
 def _add_result_usage(run: "FactoryRun", result: Any) -> None:
     """Fold a settle's ``total_tokens`` / ``cost_usd`` into the run totals
     when the host reports them."""
@@ -1552,14 +761,15 @@ async def emit_factory_outputs(outputs: dict[str, Any]) -> dict[str, Any]:
     Every value is checked against the state's declared types before
     anything is kept; a wrong value raises ``FactoryEmitError`` with the
     exact field, so fix it and call again. A ``file`` output takes a path
-    (``str`` or ``Path``) and the file is copied. Returns ``{"accepted":
-    [...], "missing": [...]}``, the required outputs still owed.
+    (``str`` or ``Path``), relative to the kernel's current directory, and
+    the file is copied. Returns ``{"accepted": [...], "missing": [...]}``,
+    the required outputs still owed.
     """
     from . import host_request
 
     values = {name: os.fspath(value) if isinstance(value, os.PathLike) else value for name, value in outputs.items()}
     try:
-        return await host_request("factory.emit", {"outputs": values})
+        return await host_request("factory.emit", {"outputs": values, "cwd": os.getcwd()})
     except RuntimeError as error:
         raise FactoryEmitError(_emit_error_text(str(error))) from None
 
@@ -1596,7 +806,7 @@ PYTHON_STDERR_TAIL_CAP = 2000
 """How much of a failed python call's stderr its error text carries."""
 
 PYTHON_RUNNER = r"""
-import asyncio, importlib, inspect, json, os, sys
+import asyncio, importlib, importlib.util, inspect, json, os, sys
 sys.path.insert(0, os.getcwd())
 if len(sys.argv) > 3:
     sys.path.insert(0, sys.argv[3])
@@ -1604,7 +814,16 @@ inputs = json.load(sys.stdin.buffer)
 result_stream = os.fdopen(os.dup(1), "w")
 os.dup2(2, 1)
 sys.stdout = sys.stderr
-result = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])(inputs)
+if len(sys.argv) > 3:
+    spec = importlib.util.spec_from_file_location(
+        sys.argv[1], os.path.join(sys.argv[3], sys.argv[1] + ".py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(sys.argv[1], module)
+    spec.loader.exec_module(module)
+else:
+    module = importlib.import_module(sys.argv[1])
+result = getattr(module, sys.argv[2])(inputs)
 if inspect.iscoroutine(result):
     result = asyncio.run(result)
 json.dump(result, result_stream)
@@ -1613,8 +832,10 @@ result_stream.close()
 """The ``python -I -c`` program that runs one python state call: inputs
 arrive as JSON on stdin, everything the call prints (its own subprocesses
 included) goes to stderr, and the returned dict is the only thing written
-to stdout. A target's optional ``path`` (a machine directory's ``nodes/``)
-is searched before the working directory."""
+to stdout. A target with a ``path`` (a machine directory's ``nodes/``)
+loads ``<path>/<import>.py`` by file, so a node named like a module the
+runner already imported (``select.py``, ``types.py``) still runs; the
+``path`` is also searched first, so a node can import its sibling files."""
 
 _FENCED_JSON_RE = re.compile(r"```json\s*(.*?)\s*```", re.DOTALL)
 TERMINAL_ENTRY_STATUSES = ("done", "error", "cancelled")
@@ -2155,9 +1376,6 @@ class _NodeInstance:
     spawned_at: float | None = None
     duration_ms: int | None = None
     answer: str | None = None  # the binding lane's captured answer (ANSWER_BINDING_CAP)
-    answer_truncated: bool = False  # the capture clipped a longer answer at
-    # ANSWER_BINDING_CAP; the node report flags it instead of inferring it
-    # from the already-capped text
     provisional: bool = False  # the answer came from a child EXIT, not a
     # settle: the state reads needs-verify instead of silently counting the
     # exit's last assistant text as delivered work (the M4 class).
@@ -2167,14 +1385,14 @@ class _NodeInstance:
     # call receives them, an emit child gets them from rlm.factory.inputs(), re-runs reuse them
     session_dir: str | None = None  # the child's session dir: its emitted outputs live there
     child_name: str | None = None  # the child's session name (the repair message's receiver)
-    repair_sent: bool = False  # the one "you still owe ..." message went to this child
+    repair_sent: bool = False  # the one "you still owe ..." message went to this child;
+    # while the instance is running again, the repair turn decides it
     text_outputs_checked: str | None = None  # the last answer/emit-file outputs
     # sent to factory.check, so an unchanged candidate is not re-checked each poll
     text_outputs_error: str | None = None  # why factory.check refused that candidate
-    awaiting_outputs_until: float | None = None  # repairing: the child is re-polled
-    # for its emitted outputs until this deadline
     ownership_change_in_progress: bool = False  # an admission or deletion owns the actor slot
     factory_task_activity: str | None = None  # busy, idle, or unverified for factory children
+    hold_announced: bool = False  # the parent was told this settled owner's background work holds the run
     process: "_PythonProcess | None" = None  # a python state's running call
     deadline: float | None = None  # a python call's time limit (seconds on the injected clock)
     resume_note: str | None = None  # the latest reviewer note; replaced, never accumulated
@@ -2285,7 +1503,7 @@ class FactoryRun:
     state: str = "running"  # running | stopping | paused | done | failed | stopped
     started_at: float = 0.0
     max_parallel: int = RUN_MAX_PARALLEL_DEFAULT
-    max_transitions: int = MAX_TRANSITIONS_CAP
+    max_transitions: int = 0
     max_children: int = RUN_MAX_CHILDREN_DEFAULT
     max_transitions_reported: bool = False
     max_children_reported: bool = False
@@ -2296,11 +1514,6 @@ class FactoryRun:
     # status payload carries it with a one-line remedy (the M6 class), so
     # an operator reads WHAT failed from status() instead of archaeology.
     last_error: str | None = None
-    # The machine directory of a machine-directory run: asset inputs
-    # resolve inside it. The assets the run read, by asset path: each
-    # asset is read on its first use, and later entries bind the same text.
-    assets_dir: Path | None = None
-    assets: dict[str, str] = field(default_factory=dict)
     # Caller text placed before every agent state's rendered prompt, such
     # as a project's standing rules. Python states never read it.
     preamble: str | None = None
@@ -2424,10 +1637,14 @@ def _shown(name: str) -> str:
 
 
 def _runs_dir() -> Path | None:
-    """The run registry directory, or ``None`` without a session artifact dir.
+    """The run registry directory, or ``None`` without a session artifact dir
+    or on a daemonless host (a ``--print`` run's children die with its
+    process, so its runs are never saved).
 
     Set-but-empty env values behave as unset (mirrors ``harness._env_dir``).
     """
+    if _daemonless_host():
+        return None
     value = (os.environ.get("RLM_SESSION_DIR") or "").strip()
     return Path(value).expanduser() / RUNS_DIR_NAME if value else None
 
@@ -2487,7 +1704,6 @@ def _instance_json(instance: _NodeInstance) -> dict[str, Any]:
         "child_name": instance.child_name,
         "factory_task_activity": instance.factory_task_activity,
         "repair_sent": instance.repair_sent,
-        "awaiting_outputs_until": instance.awaiting_outputs_until,
         "deadline": instance.deadline,
         "resume_note": instance.resume_note,
         "retry_context": instance.retry_context,
@@ -2507,7 +1723,7 @@ def _instance_from_json(data: dict[str, Any]) -> _NodeInstance:
         "status", "attempt", "retry_base", "infra_respawned", "capture_failed",
         "rate_limit_streak", "child_id", "spawned_at", "duration_ms", "answer",
         "provisional", "error", "tool_uses", "inputs", "session_dir",
-        "child_name", "factory_task_activity", "repair_sent", "awaiting_outputs_until", "deadline",
+        "child_name", "factory_task_activity", "repair_sent", "deadline",
         "resume_note", "retry_context", "repeat_error_sig", "routed_model", "routed_thinking", "routed_tier",
     ):
         setattr(instance, field, data.get(field))
@@ -2633,7 +1849,6 @@ def rebase_run_clocks(
         for entry in state.entries:
             for instance in entry.instances:
                 instance.spawned_at = shift(instance.spawned_at)
-                instance.awaiting_outputs_until = shift(instance.awaiting_outputs_until)
                 instance.deadline = shift(instance.deadline)
 
 
@@ -2762,9 +1977,8 @@ class FactoryExecutor:
     ``rlm.spawn``, settlement via ``rlm.collect``, cancellation via
     ``rlm.delete_subagent``); this executor owns the run state in kernel
     memory, snapshotted to the session artifact dir
-    (``$RLM_SESSION_DIR/factory-runs/<run id>.json``, atomic writes,
-    forced on run state changes and settle evaluations, otherwise
-    throttled to once per ``PERSIST_MIN_INTERVAL`` in the same state) with
+    (``$RLM_SESSION_DIR/factory-runs/<run id>.json``, atomic writes at
+    the control loop's consistent points) with
     a mutation journal for the batches and admissions between snapshots,
     so a kernel restart loses only the control-loop tasks: the registry
     rehydrates on the next factory use and the runs continue. Every host
@@ -2808,18 +2022,12 @@ class FactoryExecutor:
         # Run ids whose snapshots this executor loaded off disk: the
         # boot-once arming queue (each id is armed exactly once per boot).
         self._rehydrated: set[str] = set()
-        # The same ids, kept after arming: on a daemonless host their
-        # children died with the process that spawned them.
-        self._loaded: set[str] = set()
         # (run id, writer) pairs whose write already failed once: a dead
         # disk must not wedge the loop with a ledger row per event, and a
         # writer that recovers clears its own mark.
         self._persist_failed: set[tuple[str, str]] = set()
-        # The throttle marks: run id -> (the run state the last snapshot
-        # persisted, when it persisted). A state change forces the next
-        # snapshot (the operator-visible truth never trails); the same
-        # state re-snapshots at most once per PERSIST_MIN_INTERVAL.
-        self._persist_marks: dict[str, tuple[str, float]] = {}
+        # Run id -> the run revision the last write persisted.
+        self._persist_marks: dict[str, int] = {}
         # Run ids the unscoped graph's per-run guard already reported this
         # boot (round-9 probe R9-03): the TUI polls every 2 seconds, and
         # a line per poll filled the kernel's background buffer with one
@@ -2828,39 +2036,35 @@ class FactoryExecutor:
 
     # -- registry persistence -----------------------------------------------
 
-    def _persist_run(self, run: FactoryRun, *, force: bool = False) -> None:
-        """Snapshot one run to the session artifact dir (atomic write),
-        throttled per run state; terminal runs retire their files instead.
+    def _persist_run(self, run: FactoryRun) -> None:
+        """Snapshot one run to the session artifact dir (atomic write) when it
+        changed since the last write; a finished run retires its files instead.
 
-        A run state change (running, stopping, paused) forces the snapshot —
-        the operator-visible truth never trails — and the same state
-        re-snapshots at most once per PERSIST_MIN_INTERVAL: the mutations
-        between snapshots replay from the journal (prepared batches,
+        Callers persist only at consistent points: the control loop's
+        iteration boundary (before it waits on its children), a fired
+        transition, the loop's exit, and the run/stop/arm entry points. A
+        snapshot therefore never holds a half-applied settle; the mutations
+        made inside one iteration replay from the journal (prepared batches,
         admissions) or re-derive (a settle re-collects a child that stayed
-        settled under the supervisor). A terminal state (done, failed,
-        stopped) retires the snapshot and the journal: the registry keeps
-        the run in memory for this boot, and a restart forgets it — the
-        same shape the in-memory registry always had, so the durable
-        archive holds only live runs. Best-effort, exactly once per run and
-        writer when it fails: the run keeps running (the registry's memory
-        copy is the truth the loop reads); the durability loss is a ledger
-        row, never a wedge.
+        settled under the supervisor). A terminal run (done, failed,
+        stopped) that owns no live actor retires the snapshot and the
+        journal: the registry keeps the run in memory for this boot, and a
+        restart forgets it, so the durable archive holds only runs that can
+        still act. A terminal run with a live resident or in-flight child
+        keeps its snapshot, so ``stop`` still finds it after a restart.
+        Best-effort, exactly once per run and writer when it fails: the run
+        keeps running (the registry's memory copy is the truth the loop
+        reads); the durability loss is a ledger row, never a wedge.
         """
         directory = _runs_dir()
         if directory is None:
-            return  # no session artifact dir: kernel-memory-only registry
-        now = self._now_fn()
-        if run.state in TERMINAL_RUN_STATES:
+            return  # no session artifact dir, or a daemonless host: memory only
+        if self._persist_marks.get(run.run_id) == run.revision:
+            return  # nothing changed since the last write
+        if run.state in TERMINAL_RUN_STATES and not self._has_unresolved_actor(run):
+            self._persist_marks[run.run_id] = run.revision
             self._retire_run_files(run, directory)
             return
-        mark = self._persist_marks.get(run.run_id)
-        if (
-            not force
-            and mark is not None
-            and mark[0] == run.state
-            and now - mark[1] < PERSIST_MIN_INTERVAL
-        ):
-            return  # the same state snapshotted recently; the journal holds the deltas
         staging = directory / f".{run.run_id}.json.tmp"
         try:
             payload = _run_json(run, {"wall": time.time(), "mono": self._now_fn()})
@@ -2868,7 +2072,7 @@ class FactoryExecutor:
             with open(staging, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle)
             os.replace(staging, directory / f"{run.run_id}.json")
-            self._persist_marks[run.run_id] = (run.state, now)
+            self._persist_marks[run.run_id] = run.revision
             self._persist_failed.discard((run.run_id, "snapshot"))
             # A recovered write clears any stale persist-failed marker.
             try:
@@ -2984,8 +2188,6 @@ class FactoryExecutor:
                 os.unlink(path)
             except OSError:
                 pass  # already gone, or never written: nothing to retire
-
-        self._persist_marks.pop(run.run_id, None)
 
     def _retired_record(self, run_id: str) -> dict[str, Any] | None:
         """The tombstone ledger's record for a run id, or None.
@@ -3255,7 +2457,6 @@ class FactoryExecutor:
                 continue
             self._runs[run.run_id] = run
             self._rehydrated.add(run.run_id)
-            self._loaded.add(run.run_id)
         # A marker whose snapshot is ABSENT names the run's FIRST write
         # (round-8 probe R8-03): the marker exists because the snapshot
         # does not, so no snapshot walk ever surfaces it — the run is
@@ -3526,6 +2727,7 @@ class FactoryExecutor:
                 await self._resolve_admission_intents(run)
                 if run.state == "stopping":
                     await self._complete_stop(run, "stopped; rehydrated after a kernel restart")
+                    self._persist_run(run)
                     continue
                 for state_id in list(run.order):
                     state = run.states[state_id]
@@ -3540,6 +2742,7 @@ class FactoryExecutor:
                                 )
                 if run.state == "running":
                     self._start_loop(run)
+                self._persist_run(run)
             except Exception as error:  # noqa: BLE001 - the last shared loop
                 import sys
 
@@ -3595,7 +2798,9 @@ class FactoryExecutor:
         spec = arguments.get("machine")
         if spec is None:
             spec = arguments.get("dag")
+        max_transitions = await _validate_for_run(spec)
         canonical = canonicalize_factory_spec(spec)
+        canonical["run"]["max_transitions"] = min(canonical["run"]["max_transitions"], max_transitions)
         resolved, reference_errors = self._resolve_subagents(harness, canonical)
         if reference_errors:
             raise ValueError("; ".join(reference_errors))
@@ -3607,7 +2812,6 @@ class FactoryExecutor:
         machine: MachineFile,
         *,
         machine_path: Path | None = None,
-        assets_dir: Path | None = None,
         name: str | None = None,
         preamble: str | None = None,
     ) -> dict[str, Any]:
@@ -3619,16 +2823,15 @@ class FactoryExecutor:
         stored entry's (``canonicalize_factory_spec``), the run records the
         machine's name as its spec id, and the result reports the machine
         fields so a caller can trace the run back to the library file.
-        ``assets_dir`` is the directory of a machine-directory run; its
-        asset inputs resolve there.
         """
-        canonical = canonicalize_factory_spec(machine.spec, machine_dir=assets_dir)
+        max_transitions = await _validate_for_run(machine.spec)
+        canonical = canonicalize_factory_spec(machine.spec)
+        canonical["run"]["max_transitions"] = min(canonical["run"]["max_transitions"], max_transitions)
         harness = self._resolve_harness()
         resolved, reference_errors = self._resolve_subagents(harness, canonical)
         if reference_errors:
             raise ValueError("; ".join(reference_errors))
         run = self._create_run(machine.name, canonical, resolved, name=name, preamble=preamble)
-        run.assets_dir = assets_dir
         result = await self._launch_run(run)
         result["machine"] = machine.name
         if machine_path is not None:
@@ -3658,6 +2861,7 @@ class FactoryExecutor:
             # A budget pause during the initial admission leaves the run
             # paused with no loop: resuming is the operator's decision.
             self._start_loop(run)
+        self._persist_run(run)
         return {
             "run_id": run.run_id,
             "spec_id": run.spec_id,
@@ -3748,7 +2952,9 @@ class FactoryExecutor:
         if run.state != "stopping":
             run.state = "stopping"
             self._touch(run)
+            self._persist_run(run)
         stopped = await self._complete_stop(run, "stopped")
+        self._persist_run(run)
         return {"run_id": run.run_id, "state": run.state, "cancelled": stopped}
 
     async def resume(self, run_id: str, note: str | None = None) -> dict[str, Any]:
@@ -3770,7 +2976,7 @@ class FactoryExecutor:
         ``ValueError`` when the run is not paused, and on a daemonless
         (``--print``) host for any run this kernel did not start.
         """
-        if _daemonless_host() and (run_id not in self._runs or run_id in self._loaded):
+        if _daemonless_host() and run_id not in self._runs:
             raise ValueError(
                 f"factory run {run_id!r} did not start in this process: {PRINT_RUNS_NOT_DURABLE}"
             )
@@ -3809,6 +3015,7 @@ class FactoryExecutor:
             await self._finalize(run)
         elif run.state == "running":
             self._start_loop(run)
+        self._persist_run(run)
         return {
             "run_id": run.run_id,
             "state": run.state,
@@ -3986,10 +3193,9 @@ class FactoryExecutor:
         instance_at: int | None = None,
     ) -> dict[str, Any]:
         """One state's node document (the ``node`` lane's reply): the
-        state's live report (the instance list) and prompt template,
-        the selected entry's settle-output preview, and the selected
-        instance's realized prompt, inputs, and answer — capped and
-        flagged, never silently truncated.
+        state's live report (the instance list), the selected entry's
+        settle-output preview, and the selected instance's realized prompt,
+        inputs, and answer — capped and flagged, never silently truncated.
         Stored settle outputs remain full. The default selection is the
         latest entry and its latest instance, or no instance for an empty
         entry, or neither for a state never entered; selectors pick any
@@ -3999,14 +3205,6 @@ class FactoryExecutor:
         if state is None:
             raise ValueError(f"unknown state {state_id!r} in run {run_id!r}")
         entries = state.entries
-        template = state.prompt_template
-        template_truncated = False
-        if template is not None:
-            template_truncated = len(template.encode("utf-8")) > NODE_PROMPT_CAP
-            if template_truncated:
-                template = template.encode("utf-8")[:NODE_PROMPT_CAP].decode(
-                    "utf-8", errors="ignore"
-                )
         if not entries:
             if entry_at is not None:
                 raise ValueError(
@@ -4016,8 +3214,6 @@ class FactoryExecutor:
                 "run_id": run.run_id,
                 "spec_id": run.spec_id,
                 "name": run.name,
-                "template": template,
-                "template_truncated": template_truncated,
                 "state": self._state_report(state, include_answer=False, run_name=run.name),
                 "entry": None,
                 "instance": None,
@@ -4055,11 +3251,14 @@ class FactoryExecutor:
                 inputs_text = inputs_text.encode("utf-8")[:NODE_INPUTS_CAP].decode(
                     "utf-8", errors="ignore"
                 )
-        # The capture caps the answer at ANSWER_BINDING_CAP and records
-        # whether it clipped a longer one; the stored text cannot answer
-        # that itself.
         answer = instance.answer if instance is not None else None
-        answer_truncated = instance.answer_truncated if instance is not None else False
+        answer_truncated = bool(
+            answer and len(answer.encode("utf-8")) > ANSWER_BINDING_CAP
+        )
+        if answer_truncated and answer is not None:
+            answer = answer.encode("utf-8")[:ANSWER_BINDING_CAP].decode(
+                "utf-8", errors="ignore"
+            )
         outputs_text = None
         outputs_truncated = False
         if entry.outputs is not None:
@@ -4094,12 +3293,11 @@ class FactoryExecutor:
             "run_id": run.run_id,
             "spec_id": run.spec_id,
             "name": run.name,
-            "template": template,
-            "template_truncated": template_truncated,
             "state": self._state_report(state, include_answer=False, run_name=run.name),
             "entry": {
                 "index": entry.index,
                 "status": entry.status,
+                "error": entry.error,
                 "outputs": outputs_text,
                 "outputs_truncated": outputs_truncated,
                 "output_errors": entry.output_errors,
@@ -4314,11 +3512,7 @@ class FactoryExecutor:
         spec = arguments.get("machine")
         if spec is None:
             spec = arguments.get("dag")
-        try:
-            canonical = canonicalize_factory_spec(spec)
-        except ValueError as exc:
-            raise ValueError(f"factory spec {ref!r} does not validate: {exc}") from exc
-        return self._spec_snapshot(entry.id, canonical, compact=compact)
+        return self._spec_snapshot(entry.id, canonicalize_factory_spec(spec), compact=compact)
 
     def _signature(self, run: FactoryRun) -> tuple[Any, ...]:
         """The run's live shape a watch treats as a change: the run state,
@@ -4400,8 +3594,8 @@ class FactoryExecutor:
     async def activity(self, request: dict[str, Any]) -> Any:
         """Handle one out-of-band ``factory_activity`` request frame (the
         host bridge's lane): route the action to ``graph``/``status``/
-        ``watch``/``run``/``stop``/``resume``/``library``/``peek``/``node``
-        and return the reply's result payload. Raises ``ValueError`` for malformed
+        ``watch``/``run``/``stop``/``resume``/``library``/``peek`` and
+        return the reply's result payload. Raises ``ValueError`` for malformed
         requests and unknown runs/specs (the reply carries it as the error
         reason). ``library`` serves the machine library: the list with no
         target, or one machine's graph payload when ``specId`` names it.
@@ -4421,12 +3615,13 @@ class FactoryExecutor:
         # refuses with the one refusal message.
         require_factory_enabled()
         # The lane is the factory page's poll: the first frame after a
-        # kernel restart re-arms the rehydrated runs here. ``peek`` is
-        # the one exception: it is the cross-session overview's
-        # read-only live poll, and a display refresh in one session must
-        # never complete another owner's interrupted flows.
+        # kernel restart re-arms the rehydrated runs here. ``peek`` and
+        # ``library`` are the exceptions: the cross-session overview's
+        # read-only live poll must never complete another owner's
+        # interrupted flows, and inspecting a machine's template must
+        # never resume runs as a side effect.
         action = request.get("action")
-        if action != "peek":
+        if action not in ("peek", "library"):
             await self.arm_persisted_runs()
         if action not in ACTIVITY_ACTIONS:
             raise ValueError(f"unknown factory activity action {action!r}")
@@ -4443,46 +3638,28 @@ class FactoryExecutor:
                 f"factory activity timeoutMs must be an integer between 0 and {ACTIVITY_TIMEOUT_MS_CAP}"
             )
         if action == "library":
-            # The library lane: the machine list (no target), or one
-            # machine's graph payload (``specId`` names it) — the same
-            # snapshot shape a stored spec's ``graph`` answers, plus the
-            # machine file's fields and the mermaid rendering. The machine
-            # resolves through the library's own contract (exact folder
-            # before declared name, repo before user at each step; broken
-            # machines name their errors), so the lane, run, and export
-            # never disagree about a name.
+            # One library machine's graph for the machines page's drill-in
+            # (the daemon answers the machine list itself, from its scan):
+            # the Rust loader describes the machine by name — the same
+            # resolution a run uses — and the reply is the snapshot shape a
+            # stored spec's ``graph`` answers, plus the machine's fields.
             if spec_id is None:
-                machines, warnings = await library_listing()
-                return _wire_payload(
-                    {
-                        "machines": [
-                            {
-                                "name": entry["name"],
-                                "description": entry["description"],
-                                "source": entry["source"],
-                                "kind": entry["kind"],
-                            }
-                            for entry in machines
-                        ],
-                        "warnings": warnings,
-                    }
-                )
-            graph = await library_graph_any(spec_id)
-            canonical = canonicalize_factory_spec(graph["spec"])
-            snapshot = self._spec_snapshot(graph["name"], canonical, compact=True)
-            snapshot["mermaid"] = graph["mermaid"]
-            snapshot["description"] = graph["description"]
-            for field in ("version", "author"):
-                value = graph[field]
-                snapshot[field] = (
-                    value
-                    if len(value) <= LIBRARY_METADATA_MAX_LENGTH
-                    else value[: LIBRARY_METADATA_MAX_LENGTH - 1] + "…"
-                )
-            snapshot["params"] = graph.get("params") or []
-            snapshot["files"] = graph.get("files") or []
-            snapshot["state_files"] = graph.get("state_files") or []
-            return _wire_payload(snapshot)
+                raise ValueError("factory activity library requires specId")
+            from . import host_request
+
+            described = await host_request("factory.describe", {"name": spec_id})
+            canonical = canonicalize_factory_spec(described["spec"])
+            snapshot = self._spec_snapshot(described["name"], canonical, compact=True)
+            snapshot["description"] = described["description"]
+            snapshot["version"] = str(described["version"])
+            snapshot["author"] = described.get("author") or ""
+            snapshot["files"] = described.get("files") or []
+            snapshot["state_files"] = described.get("state_files") or []
+            wire = _wire_payload(snapshot)
+            # Param defaults are user values: they keep their keys verbatim
+            # (the row's own fields are single words the wire never renames).
+            wire["params"] = copy.deepcopy(described.get("params") or [])
+            return wire
         if action == "node":
             # The node lane: one state's inspection document — the
             # instance list (the node report's own rows), the selected
@@ -4757,17 +3934,13 @@ class FactoryExecutor:
             del self._runs[run_id]
 
     def _touch(self, run: FactoryRun) -> None:
-        """Bump the run's watch revision, wake every registered watcher, and
-        snapshot the registry: every observable mutation — the events that
-        funnel here and the direct transitions (a stop's ``stopping`` mark,
-        a resume's ``running`` one) — is the last state a kernel restart
-        may recover, so the durable copy never trails the truth."""
+        """Bump the run's watch revision and wake every registered watcher.
+        The revision also tells ``_persist_run`` the run changed."""
         run.revision += 1
         for waiter in run.watchers:
             if not waiter.done():
                 waiter.set_result(run.revision)
         run.watchers = []
-        self._persist_run(run)
 
     def _mark_paused(self, run: FactoryRun) -> None:
         """Record the pause moment: the budget excludes paused time
@@ -4775,6 +3948,18 @@ class FactoryExecutor:
         its start; the resume folds it into ``paused_ms``."""
         if run.pause_started_at is None:
             run.pause_started_at = self._now_fn()
+
+    async def _pause(
+        self, run: FactoryRun, reason: str, kind: str, detail: str, *, node: str | None = None
+    ) -> None:
+        """Pause the run and tell the parent. The budget excludes paused time
+        (elapsed = now - started_at - paused_ms), so every pause records its
+        start; the resume folds it into ``paused_ms``."""
+        run.state = "paused"
+        if run.pause_started_at is None:
+            run.pause_started_at = self._now_fn()
+        run.pause_reason = reason
+        await self._milestone(run, kind, detail, node=node)
 
     def _fold_paused(self, run: FactoryRun) -> None:
         """Fold the completed pause into the budget's paused total."""
@@ -4922,16 +4107,9 @@ class FactoryExecutor:
             run.max_transitions_reported = True
             entry.consumed = False
             run.pending_evaluations.insert(0, (state.state_id, entry.index, position))
-            run.state = "paused"
-            # The budget's pause tracking (F-08 / round-3 probe R3A): the
-            # refactor moved this pause out of _evaluate_settles, and the
-            # move silently dropped the mark — a 2h operator wait then
-            # counted as ACTIVE time and the first resume re-paused on the
-            # run budget.
-            self._mark_paused(run)
-            run.pause_reason = "max_transitions exceeded"
-            await self._milestone(
+            await self._pause(
                 run,
+                "max_transitions exceeded",
                 "max_transitions_exceeded",
                 f"max_transitions {run.max_transitions} exceeded; no new entries; "
                 f"resume with await rlm.factory.resume('{run.run_id}')",
@@ -5052,10 +4230,10 @@ class FactoryExecutor:
             fired = fired or outcome == "fired"
         if fired:
             # A fired transition consumed a settle and entered a target:
-            # both must be durable before the throttle window can lose them,
-            # or a restart replays the settle and re-fires — a max_entries
-            # guard would self-heal, a multi-entry target would double-work.
-            self._persist_run(run, force=True)
+            # both must be durable before the iteration's next await, or a
+            # restart replays the settle and re-fires — a max_entries guard
+            # would self-heal, a multi-entry target would double-work.
+            self._persist_run(run)
 
     # -- readiness, binding, admission --------------------------------------
 
@@ -5139,12 +4317,10 @@ class FactoryExecutor:
         the run resumes. Resuming after the milestone is an explicit operator
         decision, so no further budget pauses fire (budget_reported)."""
         elapsed_ms = self._run_budget_active_ms(run)
-        run.state = "paused"
-        self._mark_paused(run)
-        run.pause_reason = "run budget exceeded"
         run.budget_reported = True
-        await self._milestone(
+        await self._pause(
             run,
+            "run budget exceeded",
             "budget_exceeded",
             f"run budget_ms {run.run_budget_ms} exceeded after {int(elapsed_ms)}ms; no new spawns; "
             f"resume with await rlm.factory.resume('{run.run_id}')",
@@ -5159,7 +4335,7 @@ class FactoryExecutor:
         usage = self._usage_report(run)
         block = _run_block(run)
         budget_tokens = block.get("budget_tokens")
-        if _is_positive_int(budget_tokens) and usage["tokens"] >= budget_tokens:
+        if _is_int(budget_tokens) and budget_tokens > 0 and usage["tokens"] >= budget_tokens:
             return f"budget_tokens {budget_tokens} reached ({usage['tokens']} tokens used)"
         budget_usd = block.get("budget_usd")
         if _is_number(budget_usd) and budget_usd > 0 and usage["cost_usd"] >= budget_usd:
@@ -5195,12 +4371,10 @@ class FactoryExecutor:
         Children already in flight keep running. Resuming after the
         milestone is an explicit operator decision, so no further
         child-budget pauses fire (max_children_reported)."""
-        run.state = "paused"
-        self._mark_paused(run)
-        run.pause_reason = "max_children exceeded"
         run.max_children_reported = True
-        await self._milestone(
+        await self._pause(
             run,
+            "max_children exceeded",
             "max_children_exceeded",
             f"run max_children {run.max_children} exceeded after {run.spawn_count} children; "
             f"no new spawns; resume with await rlm.factory.resume('{run.run_id}')",
@@ -5261,20 +4435,6 @@ class FactoryExecutor:
         items: list[Any] | None = None
         for inp in state.spec.get("inputs") or []:
             name, port_type, source = inp["name"], inp["type"], inp["from"]
-            if _is_asset_reference(source):
-                text = run.assets.get(source)
-                if text is None:
-                    # Validation resolved every asset input inside the
-                    # run's machine directory; the read re-checks the path,
-                    # because the file can change after the run started.
-                    assert run.assets_dir is not None
-                    try:
-                        text = _resolve_asset(run.assets_dir, source).read_text(encoding="utf-8")
-                    except (ValueError, OSError) as error:
-                        return None, f"input {name!r}: {error}"
-                    run.assets[source] = text
-                bound[name] = text
-                continue
             src_id, _, src_output = source.partition(".")
             source_state = run.states.get(src_id)
             latest = source_state.latest_settle() if source_state is not None else None
@@ -5549,6 +4709,12 @@ class FactoryExecutor:
             )
         except RuntimeError as exc:
             instance.ownership_change_in_progress = False
+            if run.state != "running":
+                # stop() ran while the spawn was in flight and waited for it;
+                # no child came of it, so the stop can finish now.
+                if run.state == "stopping":
+                    await self._finish_stop_if_quiescent(run, "stopped")
+                return "stopped"
             last_error = str(exc)
             if _is_rate_limit_error(last_error):
                 if allow_backoff:
@@ -5602,8 +4768,8 @@ class FactoryExecutor:
         instance.session_dir = str(handle.session_dir)
         instance.child_name = handle.name
         instance.factory_task_activity = None
+        instance.hold_announced = False
         instance.repair_sent = False
-        instance.awaiting_outputs_until = None
         instance.spawned_at = self._now_fn()
         instance.status = "running"
         instance.rate_limit_streak = 0
@@ -5762,19 +4928,18 @@ class FactoryExecutor:
 
             try:
                 await host_request("factory.check", {"contract": state.spec["emit"], "outputs": outputs})
+                check_error = None
             except RuntimeError as error:
-                if entry.status != "running":
-                    return
+                check_error = str(error)
+            if instance.status != "running":
+                return  # a stop or fail-fast pass cancelled it during the check
+            if check_error is not None:
                 await self._apply_instance_failure(
-                    run, state, entry, instance, f"python state output: {error}", retry=True
+                    run, state, entry, instance, f"python state output: {check_error}", retry=True
                 )
                 return
-            if entry.status != "running":
-                return
         instance.status = "done"
-        answer = json.dumps(outputs, separators=(",", ":"))
-        instance.answer_truncated = len(answer) > ANSWER_BINDING_CAP
-        instance.answer = answer[:ANSWER_BINDING_CAP]
+        instance.answer = json.dumps(outputs, separators=(",", ":"))[:ANSWER_BINDING_CAP]
         self._event(
             run,
             "settled",
@@ -5853,11 +5018,11 @@ class FactoryExecutor:
             # died without reporting; the answer is preserved on the
             # instance and the state reads needs-verify instead of silently
             # counting the exit as settled work.
-            captured = result.answer_text or result.answer_preview or ""
-            exit_answer = captured[:ANSWER_BINDING_CAP] or None
+            exit_answer = (
+                (result.answer_text or result.answer_preview or "")[:ANSWER_BINDING_CAP] or None
+            )
             if exit_answer:
                 instance.answer = exit_answer
-                instance.answer_truncated = len(captured) > ANSWER_BINDING_CAP
                 instance.provisional = True
                 instance.capture_failed = False  # the preserved text is an exit now
             # Child failures retry (same rendered prompt, attempts+1) while
@@ -5898,9 +5063,9 @@ class FactoryExecutor:
         # keeps the whole fenced JSON; the 160-character roster preview is
         # the fallback (older hosts, a capture that raced a worker
         # teardown). Both are capped locally at ANSWER_BINDING_CAP.
-        captured = result.answer_text or result.answer_preview or ""
-        instance.answer_truncated = len(captured) > ANSWER_BINDING_CAP
-        instance.answer = captured[:ANSWER_BINDING_CAP] or None
+        instance.answer = (
+            (result.answer_text or result.answer_preview or "")[:ANSWER_BINDING_CAP] or None
+        )
         instance.provisional = False  # a real settle supersedes any exit capture
         instance.capture_failed = False
         self._event(
@@ -5928,6 +5093,7 @@ class FactoryExecutor:
                 await self._settle_emitted(run, state, entry)
                 return
             capture_failure = await self._capture_outputs(run, state, entry)
+            failed = [instance]
             if entry.status != "running":
                 return  # a stop()/fail_fast pass claimed the entry mid-capture
             if capture_failure is not None:
@@ -5940,12 +5106,28 @@ class FactoryExecutor:
                 # valueless settle: no settle is queued (a dependent never
                 # enters on an unbound required input), retries then
                 # failure_policy apply, and the answer stays provisional
-                # for needs_verify if the entry fails permanently.
-                instance.provisional = True
-                instance.capture_failed = True
-                await self._apply_instance_failure(
-                    run, state, entry, instance, capture_failure, retry=True
-                )
+                # for needs_verify if the entry fails permanently. A
+                # foreach entry retries each instance that omitted a
+                # required port, not only the last one to settle.
+                # Every omitted instance is error before the first failure
+                # can publish an escalate pause: a resume() during that
+                # pause notice re-admits all of them, not only the first.
+                for failed_instance in failed:
+                    failed_instance.status = "error"
+                    failed_instance.provisional = True
+                    failed_instance.capture_failed = True
+                generation = run.loop_generation
+                for failed_instance in failed:
+                    await self._apply_instance_failure(
+                        run, state, entry, failed_instance, capture_failure, retry=True
+                    )
+                    if run.loop_generation != generation:
+                        return  # resume() re-admitted the entry; this list is stale
+                    # Once one instance spent its retries and failed the
+                    # entry, the other omitted instances still settle as
+                    # errors under the same failure.
+                    if entry.status not in ("running", "error"):
+                        return
                 return
             entry.status = "done"
             self._queue_settle(run, state, entry)
@@ -6119,10 +5301,10 @@ class FactoryExecutor:
 
         Settled means told: every required port carries an accepted value.
         A child that ended its turn still owing a port gets one repair
-        message in the same session and is re-polled for its outputs; it
-        is never replaced by a fresh child (two writers in one worktree).
-        A child that still owes a port after the repair window fails the
-        entry with ``missing_output``, without a retry.
+        message in the same session; it is never replaced by a fresh child
+        (two writers in one worktree). When that repair turn ends, a child
+        that still owes a port fails the entry with ``missing_output``,
+        without a retry.
         """
         owed = self._emitted_outputs(state, entry)
         if owed:
@@ -6302,7 +5484,6 @@ class FactoryExecutor:
             return None
         instance.repair_sent = True
         instance.status = "running"
-        instance.awaiting_outputs_until = self._now_fn() + _repair_wait_seconds(run)
         self._event(
             run,
             "repair_requested",
@@ -6441,7 +5622,6 @@ class FactoryExecutor:
             instance.retry_base += 1
             instance.status = "pending"
             instance.error = None
-            instance.awaiting_outputs_until = None
             instance.repair_sent = False
             instance.answer = None
             instance.provisional = False
@@ -6484,7 +5664,6 @@ class FactoryExecutor:
         """Hold the entry under escalate. Resume re-admits it as a fresh attempt."""
         instance.status = "error"
         instance.error = reason
-        instance.awaiting_outputs_until = None
         self._event(
             run,
             "settled",
@@ -6514,15 +5693,27 @@ class FactoryExecutor:
             return
         await self._hold_for_provider_quota(run, state, entry, instance, reason)
 
-    def _pause_for_unverified_task_activity(
+    async def _announce_task_work_hold(self, run: FactoryRun, state: _StateRun, instance: _NodeInstance) -> None:
+        """Tell the parent that a child whose turn ended started holding the
+        run with background work (once per hold of each child); the hold
+        itself ends when that work does."""
+        run.milestones.discard(TASK_WORK_HELD)  # every child's hold is its own notice
+        await self._milestone(
+            run,
+            TASK_WORK_HELD,
+            f"{state.state_id}: its child {instance.child_name or instance.child_id} ended its turn but still "
+            "runs background work, so no new child starts on the shared checkout until it ends; "
+            "delete that child to cancel its work",
+            node=state.state_id,
+        )
+
+    async def _pause_for_unverified_task_activity(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry, instance: _NodeInstance
     ) -> None:
         if run.state != "running":
             return
         instance.factory_task_activity = "unverified"
-        run.state = "paused"
-        self._mark_paused(run)
-        run.pause_reason = (
+        reason = (
             f"factory task activity UNVERIFIED for {state.state_id}; "
             f"child ownership remains with {instance.child_id or 'this instance'}"
         )
@@ -6533,9 +5724,15 @@ class FactoryExecutor:
             entry=entry.index,
             instance=instance.index,
             child=instance.child_id,
-            detail=run.pause_reason,
+            detail=reason,
         )
-        self._touch(run)
+        await self._pause(
+            run,
+            reason,
+            "paused",
+            f"{reason}; resume with await rlm.factory.resume('{run.run_id}')",
+            node=state.state_id,
+        )
 
     async def _poll_repair(
         self,
@@ -6550,12 +5747,13 @@ class FactoryExecutor:
         answer: str | None = None,
         result_error: str | None = None,
     ) -> None:
-        """Re-read a repairing child's outputs, failing only after it is idle."""
+        """Decide a repair when its turn ends: the child reads idle again
+        (the queued repair message keeps it busy until its turn starts).
+        Emitted means done; anything still owed fails with ``missing_output``."""
         if (
             instance.status != "running"
             or instance.ownership_change_in_progress
             or run.state in ("stopping", "stopped")
-            or instance.awaiting_outputs_until is None
         ):
             return
         instance.factory_task_activity = (
@@ -6563,18 +5761,17 @@ class FactoryExecutor:
         )
         owed = self._emitted_outputs(state, entry).get(instance.index)
         if owed is not None and await self._bind_text_outputs(run, state, entry, instance, answer):
-            if instance.status != "running" or instance.awaiting_outputs_until is None:
+            if instance.status != "running":
                 return
             owed = self._emitted_outputs(state, entry).get(instance.index)
         if owed is None:
-            instance.awaiting_outputs_until = None
             instance.status = "done"
             self._event(run, "repaired", node=state.state_id, entry=entry.index, instance=instance.index)
             if entry.status == "running" and all(i.status == "done" for i in entry.instances):
                 await self._settle_emitted(run, state, entry)
             return
         if task_busy is None:
-            self._pause_for_unverified_task_activity(run, state, entry, instance)
+            await self._pause_for_unverified_task_activity(run, state, entry, instance)
             return
         if settled and not task_busy:
             provider_error = _detect_provider_auth_or_quota_error(
@@ -6583,18 +5780,7 @@ class FactoryExecutor:
             if provider_error is not None:
                 await self._pause_for_provider_error(run, state, entry, instance, provider_error)
                 return
-        # On a daemonless (--print / factory-host) host, agent_message.send
-        # queues the repair turn synchronously and collect reports settled and
-        # not busy only after that repair turn and its background bash finish.
-        # On any host, a settled error or cancelled status can only come from
-        # the repair turn because repair is requested only after a done settle.
-        repair_finished = (
-            settled
-            and not task_busy
-            and (status in ("error", "cancelled") or _daemonless_host())
-        )
-        if not task_busy and (repair_finished or self._now_fn() >= instance.awaiting_outputs_until):
-            instance.awaiting_outputs_until = None
+        if not task_busy:
             hidden_quota = _detect_hidden_provider_quota_error(instance, _effective_model(state, instance))
             if hidden_quota is not None:
                 await self._pause_for_provider_error(run, state, entry, instance, hidden_quota)
@@ -6723,16 +5909,10 @@ class FactoryExecutor:
                 result = by_child.get(instance.child_id or "")
                 if result is None:
                     continue
-                captured = result.answer_text or result.answer_preview or ""
-                answer = captured[:ANSWER_BINDING_CAP] or None
+                answer = (result.answer_text or result.answer_preview or "")[:ANSWER_BINDING_CAP] or None
                 if answer and (instance.answer is None or len(answer) > len(instance.answer)):
                     instance.answer = answer
                     changed = True
-                # The reported text cannot say whether it was clipped: the
-                # capture that produced it owns the flag, so a longer source
-                # with the same capped prefix still flags.
-                if answer and instance.answer == answer:
-                    instance.answer_truncated = len(captured) > ANSWER_BINDING_CAP
             if changed:
                 entry.answer = self._entry_answer(entry)
             missing = any(
@@ -6907,11 +6087,9 @@ class FactoryExecutor:
             if run.state != "running":
                 return  # stop() landed during the cancellations; it wins
             if self._has_unresolved_actor(run):
-                run.state = "paused"
-                self._mark_paused(run)
-                run.pause_reason = "child retirement failed; the actor remains owned by this run"
-                await self._milestone(
+                await self._pause(
                     run,
+                    "child retirement failed; the actor remains owned by this run",
                     "paused",
                     "failure cascade could not confirm child retirement; resume after the child is safe to replace",
                     node=state.state_id,
@@ -6934,11 +6112,9 @@ class FactoryExecutor:
         elif policy == "continue":
             pass  # the entry stays error; dependents see the error settle at binding
         else:  # escalate (default)
-            run.state = "paused"
-            self._mark_paused(run)
-            run.pause_reason = "stuck_repeat_error" if stuck else reason
-            await self._milestone(
+            await self._pause(
                 run,
+                "stuck_repeat_error" if stuck else reason,
                 "paused",
                 f"{run.last_error if stuck else f'state {state.state_id} failed: {reason}'}; resume with await rlm.factory.resume('{run.run_id}') "
                 "to re-admit the failed entry as a fresh attempt",
@@ -7094,37 +6270,40 @@ class FactoryExecutor:
                 for instance in entry.instances:
                     if (
                         instance.status != "running"
-                        or instance.process is None
+                        or "python" not in state.spec
                         or instance.ownership_change_in_progress
                     ):
                         continue
                     process = instance.process
-                    instance.ownership_change_in_progress = True
-                    try:
-                        await process.stop()
-                    except Exception as exc:
-                        instance.ownership_change_in_progress = False
-                        self._event(
-                            run,
-                            "cancel_failed",
-                            node=state_id,
-                            entry=entry.index,
-                            instance=instance.index,
-                            error=str(exc),
-                        )
-                    else:
+                    if process is not None:
+                        instance.ownership_change_in_progress = True
+                        try:
+                            await process.stop()
+                        except Exception as exc:
+                            instance.ownership_change_in_progress = False
+                            self._event(
+                                run,
+                                "cancel_failed",
+                                node=state_id,
+                                entry=entry.index,
+                                instance=instance.index,
+                                error=str(exc),
+                            )
+                            continue
                         instance.ownership_change_in_progress = False
                         instance.process = None
-                        instance.status = "cancelled"
-                        if entry.status == "running" and all(
-                            other.status not in ("pending", "running", "error")
-                            and other.process is None
-                            and other.child_id is None
-                            and not other.ownership_change_in_progress
-                            for other in entry.instances
-                        ):
-                            entry.status = "cancelled"
-                        self._event(run, "cancelled", node=state_id, entry=entry.index, instance=instance.index)
+                    # A call whose exit is being settled (its output check in
+                    # flight) has no process left; it is claimed here too.
+                    instance.status = "cancelled"
+                    if entry.status == "running" and all(
+                        other.status not in ("pending", "running", "error")
+                        and other.process is None
+                        and other.child_id is None
+                        and not other.ownership_change_in_progress
+                        for other in entry.instances
+                    ):
+                        entry.status = "cancelled"
+                    self._event(run, "cancelled", node=state_id, entry=entry.index, instance=instance.index)
 
     async def _cancel_running(self, run: FactoryRun) -> None:
         from . import delete_subagent
@@ -7243,6 +6422,7 @@ class FactoryExecutor:
 
         try:
             await self._loop_body(run, generation)
+            self._persist_run(run)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -7269,6 +6449,7 @@ class FactoryExecutor:
                     await self._milestone(run, "failed", f"executor error: {exc}")
                 except Exception:
                     pass
+                self._persist_run(run)
 
     async def _loop_body(self, run: FactoryRun, generation: int) -> None:
         import asyncio
@@ -7281,6 +6462,9 @@ class FactoryExecutor:
         # so this task exits at its next check instead of continuing as a
         # second concurrent control loop.
         while self._loop_alive(run, generation):
+            # The iteration boundary is a consistent point: every settle the
+            # last iteration applied is complete before the loop waits again.
+            self._persist_run(run)
             in_flight = [
                 (run.states[state_id], entry, instance)
                 for state_id in run.order
@@ -7291,11 +6475,9 @@ class FactoryExecutor:
             task_owners = self._factory_task_owners(run)
             owner_polls = [item for item in task_owners if item[2].status != "running"]
             active_work = in_flight + owner_polls
-            repairing = [item for item in in_flight if item[2].awaiting_outputs_until is not None]
+            repairing = [item for item in in_flight if item[2].repair_sent]
             children = [
-                item
-                for item in in_flight
-                if item[2].child_id is not None and item[2].awaiting_outputs_until is None
+                item for item in in_flight if item[2].child_id is not None and not item[2].repair_sent
             ]
             python_calls = [item for item in in_flight if item[2].process is not None]
             results_by_child: dict[str, Any] = {}
@@ -7354,7 +6536,7 @@ class FactoryExecutor:
                 )
                 if state.spec.get("emit") is not None and missing:
                     if result.factory_task_busy is None and state.lifecycle != "resident":
-                        self._pause_for_unverified_task_activity(run, state, entry, instance)
+                        await self._pause_for_unverified_task_activity(run, state, entry, instance)
                         return
                     if result.factory_task_busy is True:
                         task_work_waiting = True
@@ -7363,19 +6545,37 @@ class FactoryExecutor:
                 if result.factory_task_busy is True and state.lifecycle != "resident":
                     task_work_waiting = True
                 if instance.factory_task_activity == "unverified" and state.lifecycle != "resident":
-                    self._pause_for_unverified_task_activity(run, state, entry, instance)
+                    await self._pause_for_unverified_task_activity(run, state, entry, instance)
                     return
             for state, entry, instance in owner_polls:
                 if run.loop_generation != generation:
                     return
+                if run.state != "running":
+                    # A stop or pause that landed during the collect owns the
+                    # owners now: a stale poll must not re-mark them busy.
+                    # The python exits below still apply.
+                    break
                 result = results_by_child.get(instance.child_id or "")
                 if result is None or not result.settled or result.factory_task_busy is None:
                     instance.factory_task_activity = "unverified"
-                    self._pause_for_unverified_task_activity(run, state, entry, instance)
+                    await self._pause_for_unverified_task_activity(run, state, entry, instance)
                     return
                 instance.factory_task_activity = "busy" if result.factory_task_busy else "idle"
-                task_work_waiting = task_work_waiting or result.factory_task_busy
-            if task_work_waiting and not python_calls and not repairing:
+                if not result.factory_task_busy:
+                    instance.hold_announced = False
+                    continue
+                if not instance.hold_announced:
+                    instance.hold_announced = True
+                    await self._announce_task_work_hold(run, state, instance)
+                task_work_waiting = True
+            child_still_running = any(
+                not result.settled
+                for _, _, instance in children
+                if (result := results_by_child.get(instance.child_id or "")) is not None
+            )
+            if task_work_waiting and not child_still_running and not python_calls and not repairing:
+                # Every collected child read settled, so the collect returned
+                # without waiting; a still-running child's collect already waited.
                 await self._sleep_fn(REPAIR_POLL_SECONDS)
             for state, entry, instance in repairing:
                 if run.loop_generation != generation:
@@ -7669,8 +6869,8 @@ def boot_arm_persisted_runs() -> bool:
     test process) stays on the lazy first-call path.
     """
     global _BOOT_ARM_TASK
-    if _BOOT_ARM_TASK is not None or _DEFAULT_EXECUTOR is not None:
-        return False  # already armed, or a test executor owns the namespace
+    if _BOOT_ARM_TASK is not None:
+        return False  # already armed
     if not factory_enabled():
         return False  # the opt-in gate stays authoritative, even at boot
     if not _runs_dir_snapshots():
@@ -7749,18 +6949,17 @@ async def run_factory(
 
     A path to a machine directory (``machine.toml``) runs that directory.
     Otherwise the argument names a stored factory entry (a runtime
-    instance) first; when no entry carries that id, it resolves a machine
-    from the library (repo directory first, user second; within a level a
-    machine directory wins over a MACHINE.md of the same name) and runs the
-    template directly: ``await rlm.factory.run("review-sweep")`` starts the
-    library machine without creating a harness entry. Harness entries
-    remain runtime instances; machines are templates.
+    instance) first; when no entry carries that id, the session's Rust
+    library scan resolves the name (the ``factory.compile`` host request,
+    the same scan ``prime-agent factory list`` shows) and the template runs
+    directly: ``await rlm.factory.run("review-sweep")`` starts the library
+    machine without creating a harness entry. Harness entries remain
+    runtime instances; machines are templates.
 
-    A machine directory is loaded, checked, and compiled by the session's
-    Rust loader (the ``factory.compile`` host request, the same one
-    ``prime-agent factory validate`` uses) with ``params`` bound; params
-    apply to machine directories only. ``preamble`` is text placed before
-    every agent state's prompt, such as a project's crew rules.
+    A machine directory is loaded, checked, and compiled by the Rust loader
+    with ``params`` bound; params apply to machine directories only.
+    ``preamble`` is text placed before every agent state's prompt, such as
+    a project's crew rules.
     """
     if preamble is not None and not isinstance(preamble, str):
         raise TypeError(f"preamble must be a str, got {type(preamble).__name__}")
@@ -7768,57 +6967,36 @@ async def run_factory(
     if params is not None and not isinstance(params, dict):
         raise TypeError(f"params must be a dict, got {type(params).__name__}")
     executor = await _armed_executor()
-    harness = executor._resolve_harness()
+    if executor._resolve_harness().get("factory", spec_id) is not None:
+        if params:
+            raise ValueError(
+                f"params apply to machine directories (machine.toml); {spec_id!r} is a stored "
+                "factory entry, which takes none"
+            )
+        return await executor.run(spec_id, name=name, preamble=preamble)
     directory = _machine_dir_argument(spec_id)
-    if directory is None and harness.get("factory", spec_id) is None:
-        directory = _resolve_machine_dir(spec_id)
     if directory is not None:
         _refuse_project_factory(directory)
-        from . import host_request
+    from . import host_request
 
-        compiled = await host_request(
-            "factory.compile", {"path": str(directory), "params": params or {}}
-        )
-        machine = MachineFile(
-            name=compiled["name"],
-            description=compiled["description"],
-            version=str(compiled["version"]),
-            author=compiled.get("author") or "",
-            spec=compiled["spec"],
-        )
-        return await executor.run_machine(
-            machine, machine_path=directory, assets_dir=directory, name=name, preamble=preamble
-        )
-    if params:
+    target = {"path": str(directory)} if directory is not None else {"name": spec_id}
+    try:
+        compiled = await host_request("factory.compile", {**target, "params": params or {}})
+    except RuntimeError as error:
+        if directory is not None:
+            raise ValueError(str(error)) from None
         raise ValueError(
-            f"params apply to machine directories (machine.toml); {spec_id!r} is a stored "
-            "factory entry or a MACHINE.md machine, which take none"
-        )
-    if harness.get("factory", spec_id) is None:
-        try:
-            machine, path = resolve_machine(spec_id)
-        except MachineResolutionError as error:
-            if error.broken:
-                raise ValueError(
-                    f"the library machine {spec_id!r} exists but is broken ({error})"
-                ) from None
-            raise ValueError(
-                f"unknown factory spec {spec_id!r}: no stored factory entry and "
-                f"no library machine with that name ({error})"
-            ) from None
-        except ValueError as error:
-            # An id that is not a legal machine name (spaces, capitals) can
-            # never resolve from the library either; the unknown-spec frame
-            # must not lose the lookup to the name-rule sentence. Only the
-            # name-rule error can arrive here: every library-file failure
-            # (unreadable, non-UTF-8, unparseable, spec-invalid) is a
-            # MachineResolutionError in the first except arm.
-            raise ValueError(
-                f"unknown factory spec {spec_id!r}: no stored factory entry, and "
-                f"the id is not a valid machine name either ({error})"
-            ) from None
-        return await executor.run_machine(machine, machine_path=path, name=name, preamble=preamble)
-    return await executor.run(spec_id, name=name, preamble=preamble)
+            f"unknown factory spec {spec_id!r}: no stored factory entry, and {error}"
+        ) from None
+    machine = MachineFile(
+        name=compiled["name"],
+        description=compiled["description"] or "",
+        version=str(compiled["version"]),
+        author=compiled.get("author") or "",
+        spec=compiled["spec"],
+    )
+    return await executor.run_machine(machine, machine_path=Path(compiled["path"]), name=name, preamble=preamble
+    )
 
 
 async def status_factory(run_id: str) -> dict[str, Any]:
@@ -7892,7 +7070,7 @@ def _machine_structure(
     run_block = machine.get("run") if isinstance(machine.get("run"), dict) else {}
     run_out: dict[str, Any] = {
         "max_parallel": run_block.get("max_parallel", RUN_MAX_PARALLEL_DEFAULT),
-        "max_transitions": run_block.get("max_transitions", MAX_TRANSITIONS_CAP),
+        "max_transitions": run_block.get("max_transitions"),
         "failure_policy": run_block.get("failure_policy", RUN_FAILURE_POLICY_DEFAULT),
         "max_children": run_block.get("max_children", RUN_MAX_CHILDREN_DEFAULT),
     }
@@ -8128,9 +7306,7 @@ def _cap_factory_frame(frame: dict[str, Any]) -> None:
     takes the oldest DROPPABLE row (a live row never silently drops: the
     dock's count, the page's panels, and the ``/factory off`` guard read
     this list, and every live run reports). A frame that still cannot fit
-    fails loudly (a graph must never truncate silently). Oversized
-    library lists shed descriptions, never machine names or sources;
-    library detail sheds optional Mermaid text, never the structured graph."""
+    fails loudly (a graph must never truncate silently)."""
     while len(json.dumps(frame)) > FACTORY_FRAME_CAP:
         result = frame.get("result")
         events = result.get("events") if isinstance(result, dict) else None
@@ -8139,15 +7315,6 @@ def _cap_factory_frame(frame: dict[str, Any]) -> None:
             continue
         runs = result.get("runs") if isinstance(result, dict) else None
         if isinstance(runs, list) and _shed_runs_frame(runs):
-            continue
-        machines = result.get("machines") if isinstance(result, dict) else None
-        if isinstance(machines, list) and any(row.get("description") for row in machines if isinstance(row, dict)):
-            for row in machines:
-                if isinstance(row, dict):
-                    row["description"] = ""
-            continue
-        if isinstance(result, dict) and "mermaid" in result:
-            del result["mermaid"]
             continue
         frame.pop("result", None)
         frame["status"] = "error"
@@ -8179,206 +7346,22 @@ def _cap_factory_frame(frame: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 # Machine library: MACHINE.md files (import, export, share).
 #
-# A MACHINE.md is the shareable unit of the machine library, mirroring the
-# SKILL.md/skills conventions: YAML frontmatter (name, description, version,
-# author) followed by one fenced ``machine-spec`` block whose payload is a
-# JSON factory spec in the exact schema ``validate_factory_spec`` accepts
-# (machine form, or dag sugar that compiles to one) -- no new spec parser.
-# The library resolves from two levels, repo first, user second:
-#
-# - repo: the bundled machines shipped INSIDE the runtime package
-#   (``src/rlm/machines/<name>/MACHINE.md``, wheel package data, so every
-#   installed kernel sees the same seeds a checkout does);
-#   ``PRIME_AGENT_MACHINES_DIR`` redirects the level at a team directory.
-# - user: ``<agent dir>/machines/<name>/MACHINE.md`` (personal machines).
-#
-# ``import_machine`` is the library's gate: it parses the file, passes the
-# spec through the SAME write-time validator as every factory write (an
-# invalid spec never persists, with exact user-correctable errors), then
-# writes the file verbatim into the user library so its documentation
-# travels with the spec. ``export_machine`` serializes a library machine, a
-# stored factory entry's spec, or a run's canonical machine back to
-# MACHINE.md (byte-pretty, stable formatting for diffs). Harness entries
-# remain runtime instances; machines in the library are templates, so
-# ``run_factory`` falls back to the library when its argument names no
-# stored entry: ``await rlm.factory.run("review-sweep")``.
+# A MACHINE.md is a v1 machine file: YAML frontmatter (name, description,
+# version, author) followed by one fenced ``machine-spec`` block whose
+# payload is a JSON factory spec in the schema ``check_factory_spec``
+# accepts. The machine library (MACHINE.md files and machine directories)
+# belongs to the Rust ``radiata_factory`` scan: ``prime-agent factory list |
+# import | export`` and ``run_factory``'s name lookup (the
+# ``factory.compile`` host request) all read it. This module renders
+# MACHINE.md for ``export_machine`` (a stored entry or a live run).
 # ---------------------------------------------------------------------------
 
-MACHINE_FILE_NAME = "MACHINE.md"
 MACHINE_DIR_FILE_NAME = "machine.toml"
 """The file that makes a directory a machine directory (the format
 ``prime-agent factory validate`` checks; loaded by the session's Rust
 loader through the ``factory.compile`` host request)."""
 MACHINE_SPEC_FENCE = "machine-spec"
-MACHINES_DIR_NAME = "machines"
-MACHINE_NAME_MAX_LENGTH = 64
-MACHINE_DESCRIPTION_MAX_LENGTH = 1024
-MACHINE_FRONTMATTER_FIELDS: tuple[str, ...] = ("name", "description", "version", "author")
-
-_MACHINE_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*")
 _PLAIN_FRONTMATTER_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/@+~-]*")
-
-
-def machine_name_errors(name: Any) -> list[str]:
-    """Name rules mirrored from the skill library (validate_name)."""
-    if not isinstance(name, str) or not name:
-        return ["machine name must be a non-empty string"]
-    errors: list[str] = []
-    if len(name) > MACHINE_NAME_MAX_LENGTH:
-        errors.append(f"machine name exceeds {MACHINE_NAME_MAX_LENGTH} characters ({len(name)})")
-    if _MACHINE_NAME_PATTERN.fullmatch(name) is None:
-        errors.append(
-            "machine name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)"
-        )
-    if name.endswith("-"):
-        errors.append("machine name must not end with a hyphen")
-    return errors
-
-
-def machine_description_errors(description: Any) -> list[str]:
-    """Description rules mirrored from the skill library (validate_description).
-
-    One rule is the library's own: the description is one listing row, so
-    embedded line breaks are a format error.
-    """
-    if not isinstance(description, str) or not description.strip():
-        return ["frontmatter description is required"]
-    if len(description) > MACHINE_DESCRIPTION_MAX_LENGTH:
-        return [
-            "frontmatter description exceeds "
-            f"{MACHINE_DESCRIPTION_MAX_LENGTH} characters ({len(description)})"
-        ]
-    if "\n" in description or "\r" in description:
-        return ["frontmatter description must be a single line"]
-    return []
-
-
-def _unquote_frontmatter_value(raw: str, field: str) -> "tuple[str | None, str | None]":
-    """Unquote one frontmatter value: plain, single-quoted, or double-quoted.
-
-    Plain values must stay YAML-safe (no colon anywhere), so a rendered
-    value always parses back identically.
-    """
-    value = raw.strip()
-    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-        try:
-            unquoted = json.loads(value)
-        except ValueError as error:
-            return None, f"frontmatter {field} has an invalid double-quoted value ({error})"
-        if not isinstance(unquoted, str):
-            return None, f"frontmatter {field} must be a string scalar"
-        return unquoted, None
-    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
-        return value[1:-1].replace("''", "'"), None
-    if ":" in value:
-        return (
-            None,
-            f"frontmatter {field} is not a plain scalar (quote the value to include ':' characters)",
-        )
-    return value, None
-
-
-def _parse_machine_frontmatter(
-    text: str, *, source: str
-) -> "tuple[dict[str, str] | None, str, list[str]]":
-    """Parse the strict frontmatter subset MACHINE.md allows.
-
-    The subset is deliberately narrower than full YAML: one ``key: value``
-    line per field, the four machine fields only, quoted values for
-    anything that is not a plain scalar. The error sentences are the
-    import gate's user-correctable surface. Returns
-    ``(fields, body, [])`` on success or ``(None, "", errors)``.
-    """
-    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    lines = normalized.split("\n")
-    if not lines or lines[0].rstrip() != "---":
-        return None, "", [f"{source}: MACHINE.md must start with a `---` frontmatter block"]
-    fields: dict[str, str] = {}
-    errors: list[str] = []
-    close_index: int | None = None
-    for index in range(1, len(lines)):
-        line = lines[index].rstrip()
-        if line == "---":
-            close_index = index
-            break
-        if not line.strip():
-            errors.append(f"{source}: frontmatter line {index + 1} is empty (one `key: value` line per field)")
-            continue
-        key, separator, raw_value = line.partition(":")
-        if not separator:
-            errors.append(f"{source}: frontmatter line {index + 1} must be `key: value`")
-            continue
-        key = key.strip()
-        if key not in MACHINE_FRONTMATTER_FIELDS:
-            errors.append(
-                f"{source}: unknown frontmatter key {key!r} "
-                f"(allowed: {', '.join(MACHINE_FRONTMATTER_FIELDS)})"
-            )
-            continue
-        if key in fields:
-            errors.append(f"{source}: frontmatter field {key!r} is declared more than once")
-            continue
-        if not raw_value.strip():
-            errors.append(f"{source}: frontmatter field {key!r} requires a value")
-            continue
-        unquoted, error = _unquote_frontmatter_value(raw_value, key)
-        if error is not None:
-            errors.append(f"{source}: {error}")
-            continue
-        assert unquoted is not None
-        fields[key] = unquoted
-    if close_index is None:
-        return None, "", [f"{source}: frontmatter is not closed (end it with a `---` line)"]
-    body = "\n".join(lines[close_index + 1 :])
-    if errors:
-        return None, "", errors
-    return fields, body, []
-
-
-def _extract_machine_spec_blocks(body: str, *, source: str) -> "tuple[str | None, list[str]]":
-    """Return the single fenced ``machine-spec`` payload from the body.
-
-    Other fenced blocks (prose examples, JSON listings) are skipped as
-    opaque units: their content never participates in the fence scan.
-    """
-    lines = body.split("\n")
-    contents: list[str] = []
-    index = 0
-    while index < len(lines):
-        line = lines[index].rstrip()
-        if not line.lstrip().startswith("```"):
-            index += 1
-            continue
-        open_index = index
-        info = line.strip()[3:].strip()
-        index += 1
-        content_lines: list[str] = []
-        closed = False
-        while index < len(lines):
-            fence_line = lines[index].rstrip()
-            if fence_line == "```":
-                closed = True
-                index += 1
-                break
-            content_lines.append(lines[index])
-            index += 1
-        if info != MACHINE_SPEC_FENCE:
-            if not closed:
-                return None, [f"{source}: the ```{info} fence opened at line {open_index + 1} is never closed"]
-            continue
-        if not closed:
-            return None, [f"{source}: the ```{MACHINE_SPEC_FENCE} fence is never closed"]
-        contents.append("\n".join(content_lines))
-    if not contents:
-        return None, [
-            f"{source}: MACHINE.md requires exactly one fenced ```{MACHINE_SPEC_FENCE} block; found none"
-        ]
-    if len(contents) > 1:
-        return None, [
-            f"{source}: MACHINE.md requires exactly one fenced ```{MACHINE_SPEC_FENCE} block; "
-            f"found {len(contents)}"
-        ]
-    return contents[0], []
 
 
 @dataclass(frozen=True)
@@ -8390,48 +7373,6 @@ class MachineFile:
     version: str
     author: str
     spec: "dict[str, Any]"
-
-
-def parse_machine_file(text: str, *, source: str = "machine file") -> "tuple[MachineFile | None, list[str]]":
-    """Parse one MACHINE.md. Returns ``(machine, [])`` or ``(None, errors)``.
-
-    This owns the FILE format only (frontmatter, fence, JSON payload); the
-    spec stays in the existing validated schema, and the import and run
-    gates pass it through ``validate_factory_spec`` separately.
-    """
-    fields, body, errors = _parse_machine_frontmatter(text, source=source)
-    if fields is None:
-        return None, errors
-    payload, errors = _extract_machine_spec_blocks(body, source=source)
-    if errors:
-        return None, errors
-    assert payload is not None
-    try:
-        spec = json.loads(payload)
-    except ValueError as error:
-        return None, [
-            f"{source}: the ```{MACHINE_SPEC_FENCE} block must contain a JSON object ({error})"
-        ]
-    if not isinstance(spec, dict):
-        return None, [
-            f"{source}: the ```{MACHINE_SPEC_FENCE} block must contain a JSON object, "
-            f"got a {type(spec).__name__}"
-        ]
-    name = fields.get("name", "")
-    errors = machine_name_errors(name)
-    errors.extend(machine_description_errors(fields.get("description")))
-    if errors:
-        return None, errors
-    return (
-        MachineFile(
-            name=name,
-            description=fields["description"],
-            version=fields.get("version", ""),
-            author=fields.get("author", ""),
-            spec=spec,
-        ),
-        [],
-    )
 
 
 def _render_frontmatter_value(value: str) -> str:
@@ -8521,7 +7462,7 @@ def render_machine_file(machine: MachineFile) -> str:
     """Render a MachineFile back to canonical MACHINE.md text.
 
     Byte-stable: the same machine always renders to the same bytes (stable
-    formatting for diffs), and ``parse_machine_file`` of the output
+    formatting for diffs), and the Rust ``parse_machine_md`` of the output
     recovers the same machine.
     """
     frontmatter = [
@@ -8547,383 +7488,6 @@ def render_machine_file(machine: MachineFile) -> str:
     sections.append("```")
     return "\n".join(sections) + "\n"
 
-
-# ---------------------------------------------------------------------------
-# Mermaid rendering: one spec's graph as diagram text (the library view's
-# copyable payload — GitHub, previews, and external tools render it).
-# ---------------------------------------------------------------------------
-
-_MERMAID_ID_PATTERN = re.compile(r"[a-z0-9_]+")
-
-# stateDiagram keywords: an id spelled like these parses as a statement
-# (`note`, `state`, `class`, `style`, `direction`, `as`, `end`), not a node.
-_MERMAID_STATE_RESERVED = frozenset(
-    {"note", "state", "class", "style", "classdef", "direction", "as", "end", "click", "linkstyle"}
-)
-
-
-def _mermaid_state_ids(states: list[Any]) -> dict[str, str]:
-    """Map every state id to a mermaid-safe ``stateDiagram-v2`` identifier.
-
-    Mermaid state ids cannot carry hyphens (the parser reads
-    ``review-a --> b`` as a malformed edge) while machine ids may, so a
-    hyphenated id aliases to its underscored form — with a deterministic
-    numeric suffix when two ids alias to the same spelling (``a-b`` and
-    ``a_b``), so two states never merge into one diagram node. Safe ids
-    pass through verbatim.
-    """
-    ids: dict[str, str] = {}
-    taken: set[str] = set()
-    for state in states:
-        if not isinstance(state, dict) or not isinstance(state.get("id"), str):
-            continue
-        state_id = state["id"]
-        safe = (
-            _MERMAID_ID_PATTERN.fullmatch(state_id) is not None
-            and state_id not in _MERMAID_STATE_RESERVED
-        )
-        base = state_id if safe else state_id.replace("-", "_")
-        if base in _MERMAID_STATE_RESERVED:
-            base = f"{base}_state"
-        candidate = base
-        suffix = 2
-        while candidate in taken:
-            candidate = f"{base}_{suffix}"
-            suffix += 1
-        taken.add(candidate)
-        ids[state_id] = candidate
-    return ids
-
-
-def _mermaid_label(text: str) -> str:
-    """Escape label text with Mermaid's numeric character entities."""
-    return "".join(
-        char if char.isalnum() or char in " ._-" else f"#{ord(char)};"
-        for char in text
-    )
-
-
-def _mermaid_guard_label(when: Any) -> str:
-    """One guard's edge label: ``<output>[.<path>] <op>[ <value>]``.
-
-    The same shape the machine contract and the TUI's compact guard
-    rendering use (``verdict.approved eq false``): the output, the dotted
-    path when the guard drills one, the op, and the JSON value when the
-    guard declares one (``exists`` carries none).
-    """
-    if not isinstance(when, dict):
-        return ""
-    output = when.get("output")
-    path = when.get("path")
-    target = f"{output}.{path}" if isinstance(path, str) and path else str(output)
-    label = f"{target} {when.get('op')}"
-    if when.get("op") != "exists" and "value" in when:
-        label += f" {json.dumps(when.get('value'))}"
-    return _mermaid_label(label)
-
-
-def _machine_to_mermaid_lines(machine: dict[str, Any]) -> list[str]:
-    """Machine form: a ``stateDiagram-v2``.
-
-    Every state is a node (one ``state`` declaration per state, labeled
-    with the state's own id — the declaration keeps an edge-less state on
-    the diagram instead of dropping it), every entry state is marked with
-    a ``[*] -->`` edge, and every transition is an edge per source state
-    labeled with its guard (``stateDiagram-v2`` has no multi-source edge,
-    so a join renders its connectivity: one edge per source).
-    """
-    states = machine.get("states") if isinstance(machine.get("states"), list) else []
-    ids = _mermaid_state_ids(states)
-    lines = ["stateDiagram-v2"]
-    for state in states:
-        if isinstance(state, dict) and isinstance(state.get("id"), str):
-            lines.append(f'    state "{state["id"]}" as {ids[state["id"]]}')
-    for state in states:
-        if isinstance(state, dict) and state.get("entry") is True and isinstance(state.get("id"), str):
-            lines.append(f'    [*] --> {ids[state["id"]]}')
-    transitions = machine.get("transitions") if isinstance(machine.get("transitions"), list) else []
-    for transition in transitions:
-        if not isinstance(transition, dict):
-            continue
-        raw_from = transition.get("from")
-        sources = raw_from if isinstance(raw_from, list) else [raw_from]
-        guard = _mermaid_guard_label(transition.get("when"))
-        to = ids.get(transition.get("to")) if isinstance(transition.get("to"), str) else None
-        for source in sources:
-            source_id = ids.get(source) if isinstance(source, str) else None
-            if source_id is None or to is None:
-                continue
-            edge = f"    {source_id} --> {to}"
-            if guard:
-                edge += f": {guard}"
-            lines.append(edge)
-    return lines
-
-
-def _mermaid_id_is_safe(node_id: str) -> bool:
-    """True when a dag node id can be written as a mermaid flowchart id.
-
-    Mermaid reserves keywords (lowercase ``end`` closes a subgraph, and
-    ``graph``/``subgraph``/``style``/``class`` begin statements) and reads
-    punctuation as syntax, so an id may be a perfectly valid dag id and
-    still produce unrenderable text."""
-    if not node_id or node_id.lower() in _MERMAID_RESERVED_WORDS:
-        return False
-    first = node_id[0]
-    if not (first.isalpha() or first == "_"):
-        return False
-    return all(character.isalnum() or character in "_-" for character in node_id)
-
-
-_MERMAID_RESERVED_WORDS = frozenset(
-    {"end", "graph", "flowchart", "subgraph", "style", "class", "classdef", "click", "linkstyle"}
-)
-
-
-def _dag_to_mermaid_lines(dag: dict[str, Any]) -> list[str]:
-    """Dag form: a ``flowchart TB`` over the effective dependency edges.
-
-    Every node is a node line (bare, or labeled with the machine
-    annotation when the node declares a ``foreach``: ``foreach: over
-    <input> (max N)``); every node's effective dependencies
-    (``depends_on`` plus every ``inputs[].from`` source) render as one
-    edge each. An id mermaid cannot read as an id (a keyword such as
-    ``end``, or punctuation) is aliased to a generated id and carries its
-    original spelling as the label.
-    """
-    nodes = dag.get("nodes") if isinstance(dag.get("nodes"), list) else []
-    lines = ["flowchart TB"]
-    aliases: dict[str, str] = {}
-    taken = {node["id"] for node in nodes
-             if isinstance(node, dict) and isinstance(node.get("id"), str)}
-
-    def render_id(node_id: str) -> str:
-        if _mermaid_id_is_safe(node_id):
-            return node_id
-        if node_id not in aliases:
-            counter = len(aliases)
-            alias = f"m{counter}"
-            while alias in taken:
-                counter += 1
-                alias = f"m{counter}"
-            taken.add(alias)
-            aliases[node_id] = alias
-        return aliases[node_id]
-
-    def label_for(node: dict[str, Any], node_id: str) -> str:
-        text = _mermaid_label(node_id)
-        foreach = node.get("foreach")
-        if isinstance(foreach, dict) and _is_nonempty_str(foreach.get("over")):
-            text += (f"<br/>foreach: over {_mermaid_label(foreach['over'])} "
-                     f"(max {foreach.get('max')})")
-        return text
-
-    for node in nodes:
-        if not isinstance(node, dict) or not isinstance(node.get("id"), str):
-            continue
-        node_id = node["id"]
-        rendered = render_id(node_id)
-        if rendered != node_id:
-            lines.append(f'    {rendered}["{label_for(node, node_id)}"]')
-            continue
-        foreach = node.get("foreach")
-        if isinstance(foreach, dict) and _is_nonempty_str(foreach.get("over")):
-            lines.append(
-                f'    {rendered}["{node_id}<br/>foreach: over '
-                f'{_mermaid_label(foreach["over"])} (max {foreach.get("max")})"]'
-            )
-        else:
-            lines.append(f"    {rendered}")
-    declared: set[str] = set()
-    for node in nodes:
-        if not isinstance(node, dict) or not isinstance(node.get("id"), str):
-            continue
-        target = render_id(node["id"])
-        declared.add(target)
-        for dependency in _effective_dag_edges(node):
-            source = render_id(dependency)
-            if source != dependency and source not in declared:
-                declared.add(source)
-                lines.insert(1, f'    {source}["{_mermaid_label(dependency)}"]')
-            lines.append(f"    {source} --> {target}")
-    return lines
-
-
-def spec_to_mermaid(spec: Any) -> str:
-    """Render one factory spec as Mermaid diagram text (pure).
-
-    Machine form (``states``/``transitions``) renders as a
-    ``stateDiagram-v2``: each state a node, each entry state marked
-    ``[*] --> entryId``, and each transition an edge labeled with its
-    guard (``<output>[.<path>] <op>[ <value>]``) when it carries one.
-    Dag form (``nodes``) renders as a ``flowchart TB``: each node a node
-    line, a ``foreach`` node annotated ``foreach: over <input> (max N)``,
-    and the effective dependency set one edge each. The output is plain
-    mermaid text — GitHub, previews, and external tools render it; a
-    terminal renders the in-page ANSI diagram instead. The renderer is
-    pure and defensive: it renders the shape it is given (the library and
-    the run lane only feed it validated specs) without touching the
-    filesystem or validating.
-    """
-    if (
-        not _is_machine_form(spec)
-        and isinstance(spec, dict)
-        and isinstance(spec.get("nodes"), list)
-    ):
-        lines = _dag_to_mermaid_lines(spec)
-    else:
-        lines = _machine_to_mermaid_lines(spec if isinstance(spec, dict) else {})
-    return "\n".join(lines) + "\n"
-
-
-def _machine_env_dir(name: str) -> str | None:
-    # Set-but-empty env values behave as unset (mirrors harness._env_dir).
-    value = (os.environ.get(name) or "").strip()
-    return value or None
-
-
-def repo_machines_dir() -> Path:
-    """The bundled machine library shipped inside the runtime package.
-
-    An explicit ``PRIME_AGENT_MACHINES_DIR`` wins (a team can point the
-    shared level at their own directory); otherwise the library resolves
-    relative to this module — ``src/rlm/machines`` in a checkout, exactly
-    the wheel-package data a kernel venv installs into
-    ``site-packages/rlm/machines`` — so an installed kernel sees the same
-    seeds a checkout does, with no source-tree walk-up that could pick up
-    a stray directory above an installed venv.
-    """
-    override = _machine_env_dir("PRIME_AGENT_MACHINES_DIR")
-    if override:
-        return Path(override).expanduser().resolve()
-    return Path(__file__).resolve().parent / MACHINES_DIR_NAME
-
-
-def user_machines_dir() -> Path:
-    """The personal machines directory (``<agent dir>/machines``)."""
-    raw = (
-        _machine_env_dir("PRIME_AGENT_CODING_AGENT_DIR")
-        or _machine_env_dir("PI_CODING_AGENT_DIR")
-        or str(Path.home() / ".prime" / "agent")
-    )
-    return Path(raw).expanduser().resolve() / MACHINES_DIR_NAME
-
-
-def machine_library_dirs(
-    *, repo_dir: "str | Path | None" = None, user_dir: "str | Path | None" = None
-) -> "list[tuple[str, Path]]":
-    """Library levels in resolution order: repo first, user second.
-
-    Both levels always exist (the repo level is the packaged library;
-    the user level is the personal directory under the agent dir); a
-    missing directory is simply empty, so listing and resolving skip it.
-    """
-    repo = Path(repo_dir).expanduser() if repo_dir is not None else repo_machines_dir()
-    user = Path(user_dir).expanduser() if user_dir is not None else user_machines_dir()
-    return [("repo", repo), ("user", user)]
-
-
-def _read_library_machine(path: Path) -> "tuple[MachineFile | None, str]":
-    """One library file's validity verdict, shared by scan and resolve.
-
-    The four gates both surfaces apply — read, decode, the file format's
-    strict parser, the write-time spec validator — in one helper, so
-    `factory list` and `resolve_machine` can never disagree: a file
-    invalid here is never listed as usable and never claims its name at
-    resolve time. Returns ``(machine, "")`` when the file parses and
-    validates, ``(None, "<path>: <exact errors>")`` when it fails to read,
-    decode, or parse, and ``(machine, "<path>: <exact spec errors>")``
-    when it parses but its spec fails the validator (the machine rides
-    along so resolve can tell which name the file carries).
-    """
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as error:
-        return None, f"{path}: unreadable ({error})"
-    except UnicodeDecodeError as error:
-        return None, f"{path}: not valid UTF-8 ({error})"
-    machine, errors = parse_machine_file(text, source=str(path))
-    if machine is None or errors:
-        return None, f"{path}: {'; '.join(errors)}"
-    spec_errors = validate_factory_spec(machine.spec)
-    if spec_errors:
-        return machine, f"{path}: {'; '.join(spec_errors)}"
-    return machine, ""
-
-
-def _scan_machine_library(
-    *, repo_dir: "str | Path | None" = None, user_dir: "str | Path | None" = None
-) -> "tuple[list[dict[str, Any]], list[str]]":
-    """One pass over both levels: the listed machines and broken-file
-    warnings (``<path>: <errors>``).
-
-    The shared scan behind ``list_machines`` and the CLI's ``factory list``:
-    exact-name folders win before declared-name aliases, with repo before
-    user at each step, matching ``resolve_machine``. The gates are
-    ``_read_library_machine`` — the same verdict
-    ``resolve_machine`` applies, so a machine the listing shows always
-    parses and validates for resolve/run/import, while the files it skips
-    surface as warnings here and never claim their name on the resolve
-    surface either (their exact errors surface there only when no valid
-    machine carries the name).
-    """
-    machines: dict[str, dict[str, Any]] = {}
-    exact_names: set[str] = set()
-    warnings: list[str] = []
-    for source, directory in machine_library_dirs(repo_dir=repo_dir, user_dir=user_dir):
-        if not directory.is_dir():
-            continue
-        try:
-            paths = sorted(directory.glob(f"*/{MACHINE_FILE_NAME}"))
-        except OSError as error:
-            # An undecodable entry in the library dir (round-11 R11-05,
-            # round-9 R9-01's third trigger): the scan names it safely
-            # and moves on — one hostile name never breaks the listing
-            # request's own frame.
-            warnings.append(f"{_shown(str(directory))}: {error}")
-            continue
-        for path in paths:
-            # An undecodable entry name in the library level (round-13
-            # R13-01): the MACHINE.md half of the round-12 guard — a lone
-            # surrogate in a directory name reaches _read_library_machine
-            # and the raw path rides the warning (and the CLI's listing
-            # fails on the unparseable result). Skip the undecodable entry
-            # with a safe warning.
-            if _frame_has_lone_surrogate(str(path)):
-                warnings.append(
-                    f"{_shown(str(path))}: the entry is not decodable and cannot be listed"
-                )
-                continue
-            machine, error = _read_library_machine(path)
-            if error:
-                warnings.append(error)
-                continue
-            exact = path.parent.name == machine.name
-            if machine.name in machines and (machine.name in exact_names or not exact):
-                continue
-            if exact:
-                exact_names.add(machine.name)
-            machines[machine.name] = {
-                "name": machine.name,
-                "description": machine.description,
-                "version": machine.version,
-                "author": machine.author,
-                "source": source,
-                "path": str(path),
-            }
-    return [machines[name] for name in sorted(machines)], warnings
-
-
-def list_machines(
-    *, repo_dir: "str | Path | None" = None, user_dir: "str | Path | None" = None
-) -> "list[dict[str, Any]]":
-    """Library contents with descriptions, deduped like ``resolve_machine``.
-
-    Broken files are skipped silently here (the agent-facing list);
-    ``cli_dispatch``'s ``list`` op surfaces them as warnings so the CLI's
-    ``factory list`` can say why a machine does not show.
-    """
-    return _scan_machine_library(repo_dir=repo_dir, user_dir=user_dir)[0]
 
 
 def _refuse_project_factory(directory: Path) -> None:
@@ -8951,308 +7515,6 @@ def _machine_dir_argument(spec_id: str) -> "Path | None":
     if not (directory / MACHINE_DIR_FILE_NAME).is_file():
         raise ValueError(f"{spec_id!r} is not a machine directory (no {MACHINE_DIR_FILE_NAME} in it)")
     return directory
-
-
-def _resolve_machine_dir(
-    name: str,
-    *,
-    repo_dir: "str | Path | None" = None,
-    user_dir: "str | Path | None" = None,
-) -> "Path | None":
-    """The library machine directory carrying ``name``, if one claims it.
-
-    Levels resolve in order (repo, then user). Within a level a
-    ``<name>/machine.toml`` directory wins over ``<name>/MACHINE.md``; a
-    valid MACHINE.md machine at an earlier level keeps the name, the order
-    ``prime-agent factory list`` shows. The directory's own checks run in
-    the Rust loader, so a broken directory reports its exact errors when
-    run instead of falling through to another level.
-    """
-    if machine_name_errors(name):
-        return None
-    for _source, directory in machine_library_dirs(repo_dir=repo_dir, user_dir=user_dir):
-        candidate = directory / name
-        if (candidate / MACHINE_DIR_FILE_NAME).is_file():
-            return candidate
-        v1 = candidate / MACHINE_FILE_NAME
-        if v1.is_file():
-            machine, error = _read_library_machine(v1)
-            if not error and machine is not None and machine.name == name:
-                return None
-    return None
-
-
-class MachineResolutionError(ValueError):
-    """One library lookup failure, with its kind.
-
-    ``broken`` distinguishes the two outcomes a caller must not blur: the
-    name's only carriers are machine files that failed to parse or
-    validate (the first file's errors say why) versus no machine carrying
-    the name at all.
-    """
-
-    def __init__(self, message: str, *, broken: bool) -> None:
-        super().__init__(message)
-        self.broken = broken
-
-
-def resolve_machine(
-    name: str,
-    *,
-    repo_dir: "str | Path | None" = None,
-    user_dir: "str | Path | None" = None,
-) -> "tuple[MachineFile, Path]":
-    """Resolve one machine by name: repo directory first, user second.
-
-    The fast path reads ``<dir>/<name>/MACHINE.md`` directly, but only
-    serves what passes ``_read_library_machine`` — the SAME validity
-    verdict the listing scan applies — and only when its DECLARED name
-    matches: a directory named ``x`` holding ``name: y`` is not the
-    machine ``x`` (the declared name is the machine's name); such a file
-    resolves only through the scan below, under its declared name like it
-    does in the skill library. A file that fails to read, decode, or
-    parse, or carries a spec the write-time validator rejects, never
-    claims its name on either surface: resolution falls through to the
-    next level exactly like the listing does, so `factory list`,
-    ``rlm.factory.run``, and export can never disagree about a name. A
-    name whose only carriers are invalid files raises
-    ``MachineResolutionError`` with ``broken=True`` and the first file's
-    exact errors (in repo-to-user order) — broken, never missing; a name
-    no machine carries raises it with ``broken=False``.
-    """
-    errors = machine_name_errors(name)
-    if errors:
-        raise ValueError("; ".join(errors))
-    broken: str | None = None
-    for _source, directory in machine_library_dirs(repo_dir=repo_dir, user_dir=user_dir):
-        path = directory / str(name) / MACHINE_FILE_NAME
-        if not path.is_file():
-            continue
-        machine, file_error = _read_library_machine(path)
-        if file_error:
-            # The same verdict the listing scan applied: an invalid file
-            # does not claim the name, so the next level gets its chance.
-            # Keep the broken frame only for a file that carries the name
-            # — one that fails outright (machine is None) or declares
-            # this name — because a file declaring another name never
-            # carried this one.
-            if broken is None and (machine is None or machine.name == name):
-                broken = file_error
-            continue
-        if machine.name == name:
-            return machine, path
-    listed = list_machines(repo_dir=repo_dir, user_dir=user_dir)
-    for entry in listed:
-        if entry["name"] == name:
-            machine, parse_errors = parse_machine_file(
-                Path(entry["path"]).read_text(encoding="utf-8"), source=entry["path"]
-            )
-            if machine is None or parse_errors:
-                raise MachineResolutionError("; ".join(parse_errors), broken=True)
-            return machine, Path(entry["path"])
-    if broken is not None:
-        raise MachineResolutionError(broken, broken=True)
-    listing = ", ".join(entry["name"] for entry in listed)
-    raise MachineResolutionError(
-        f"unknown machine {name!r}: no MACHINE.md for it in the machine library (machines: {listing or 'none'})",
-        broken=False,
-    )
-
-
-def library_graph(
-    name: str,
-    *,
-    repo_dir: "str | Path | None" = None,
-    user_dir: "str | Path | None" = None,
-) -> dict[str, Any]:
-    """One library machine's graph payload.
-
-    Resolves the machine exactly like a run does (``resolve_machine``:
-    exact folder before declared name, repo before user at each step)
-    and returns the machine file's fields with the spec rendered as text:
-    ``{"name", "description", "version", "author", "spec", "mermaid"}``.
-    The spec is the file's payload as written (machine form, or dag sugar
-    — the same object ``parse_machine_file`` read); ``mermaid`` is its
-    ``spec_to_mermaid`` rendering. Raises ``ValueError`` for an invalid
-    machine name and ``MachineResolutionError`` when no valid machine
-    carries the name — the library's own resolution contract, so the graph
-    seam can never disagree with run/export about a name.
-    """
-    machine, _path = resolve_machine(name, repo_dir=repo_dir, user_dir=user_dir)
-    files, state_files = _spec_state_files(machine.spec)
-    return {
-        "name": machine.name,
-        "description": machine.description,
-        "version": machine.version,
-        "author": machine.author,
-        "spec": machine.spec,
-        "files": files,
-        "state_files": state_files,
-        "mermaid": spec_to_mermaid(machine.spec),
-    }
-
-
-def _spec_state_files(spec: Any) -> "tuple[list[dict[str, str]], list[dict[str, Any]]]":
-    """What a reader inspects for each state of a MACHINE.md spec: an
-    inline prompt (``MACHINE.md · <state>``), or a line naming where the
-    work comes from (a harness subagent entry, a python module in the
-    session's directory). The factory page's node view shows them."""
-    rows = spec.get("states") if isinstance(spec, dict) and "states" in spec else None
-    if rows is None and isinstance(spec, dict):
-        rows = spec.get("nodes")
-    files: list[dict[str, str]] = []
-    state_files: list[dict[str, Any]] = []
-    for row in rows or []:
-        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
-            continue
-        state_id = row["id"]
-        subagent, python = row.get("subagent"), row.get("python")
-        if isinstance(python, dict):
-            text = f"Runs {python.get('import')}.{python.get('callable')} from the session's working directory."
-        elif isinstance(subagent, dict):
-            text = str(subagent.get("prompt") or "")
-        elif isinstance(subagent, str):
-            text = f"Runs the harness subagent entry {subagent!r}; its content is the prompt."
-        else:
-            continue
-        path = f"MACHINE.md \u00b7 {state_id}"
-        files.append({"path": path, "text": text})
-        state_files.append({"state": state_id, "paths": [path]})
-    return files, state_files
-
-
-async def library_listing(
-    *, repo_dir: "str | Path | None" = None, user_dir: "str | Path | None" = None
-) -> "tuple[list[dict[str, Any]], list[str]]":
-    """The whole machine library, as the factory page lists it.
-
-    MACHINE.md machines come from the kernel's own scan; machine
-    directories (``machine.toml``) are described by the session's Rust
-    loader (the ``factory.describe`` host request), so the page lists
-    exactly what runs. One row per name, in the order ``run`` resolves it:
-    an earlier level wins over a later one, and within a level a machine
-    directory wins over a MACHINE.md. Each row carries ``kind`` (``file``
-    or ``directory``). A directory that fails to load, or whose declared
-    name is not its directory's name (``run`` resolves by directory), is
-    a warning, never a row.
-    """
-    from . import host_request
-
-    files, warnings = _scan_machine_library(repo_dir=repo_dir, user_dir=user_dir)
-    levels = machine_library_dirs(repo_dir=repo_dir, user_dir=user_dir)
-    rank = {source: index for index, (source, _directory) in enumerate(levels)}
-    chosen: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
-
-    def offer(order: tuple[int, int], row: dict[str, Any]) -> None:
-        held = chosen.get(row["name"])
-        if held is None or order < held[0]:
-            chosen[row["name"]] = (order, row)
-
-    for entry in files:
-        offer((rank.get(entry["source"], len(levels)), 1), {**entry, "kind": "file"})
-    for index, (source, directory) in enumerate(levels):
-        if not directory.is_dir():
-            continue
-        try:
-            manifests = sorted(directory.glob(f"*/{MACHINE_DIR_FILE_NAME}"))
-        except OSError as error:
-            warnings.append(f"{_shown(str(directory))}: {error}")
-            continue
-        for manifest in manifests:
-            machine_dir = manifest.parent
-            # An undecodable directory name (round-12 R12-02, carried from
-            # round-9 R9-01's third trigger): PEP 383 hands it through as
-            # a lone surrogate with NO raise, and str() would carry it
-            # raw into the factory.describe frame — the reply the host's
-            # parser rejects. The undecodable entry skips with a safe
-            # warning instead.
-
-            if _frame_has_lone_surrogate(str(machine_dir)):
-                warnings.append(
-                    f"{_shown(str(directory))}: the entry "
-                    f"{_shown(machine_dir.name)!r} is not decodable and cannot be listed"
-                )
-                continue
-            try:
-                described = await host_request("factory.describe", {"path": str(machine_dir)})
-            except RuntimeError as error:
-                warnings.append(str(error))
-                continue
-            if described["name"] != machine_dir.name:
-                warnings.append(
-                    f"{machine_dir}: declares the name {described['name']!r}; rename the "
-                    "directory or the machine so they match"
-                )
-                continue
-            offer(
-                (index, 0),
-                {
-                    "name": described["name"],
-                    "description": described["description"],
-                    "version": str(described["version"]),
-                    "author": described.get("author") or "",
-                    "source": source,
-                    "path": str(machine_dir),
-                    "kind": "directory",
-                },
-            )
-    return [chosen[name][1] for name in sorted(chosen)], warnings
-
-
-async def library_graph_any(
-    name: str,
-    *,
-    repo_dir: "str | Path | None" = None,
-    user_dir: "str | Path | None" = None,
-) -> dict[str, Any]:
-    """``library_graph`` for either kind of machine: a machine directory
-    (resolved like ``run`` resolves it) is described by the Rust loader as
-    a template, with its declared params; a MACHINE.md machine is
-    ``library_graph``."""
-    from . import host_request
-
-    directory = _resolve_machine_dir(name, repo_dir=repo_dir, user_dir=user_dir)
-    if directory is None:
-        return library_graph(name, repo_dir=repo_dir, user_dir=user_dir)
-    described = await host_request("factory.describe", {"path": str(directory)})
-    return {
-        "name": described["name"],
-        "description": described["description"],
-        "version": str(described["version"]),
-        "author": described.get("author") or "",
-        "spec": described["spec"],
-        "params": described.get("params") or [],
-        "files": described.get("files") or [],
-        "state_files": described.get("state_files") or [],
-        "mermaid": spec_to_mermaid(described["spec"]),
-    }
-def import_machine(path: "str | Path", *, target_dir: "str | Path | None" = None) -> "dict[str, Any]":
-    """The library gate: parse a MACHINE.md, validate its spec, persist it.
-
-    The spec goes through the SAME write-time validator as every factory
-    write (``validate_factory_spec``): an invalid spec never persists, and
-    the ``ValueError`` carries every error sentence, so the surface stays
-    user-correctable. Valid files persist byte-for-byte (their own prose,
-    formatting, and line endings travel with the machine) into the user
-    library.
-    """
-    source_path = Path(path).expanduser()
-    if not source_path.is_file():
-        raise ValueError(f"machine file not found: {source_path}")
-    raw = source_path.read_bytes()
-    text = raw.decode("utf-8")
-    machine, errors = parse_machine_file(text, source=str(source_path))
-    if machine is None or errors:
-        raise ValueError("; ".join(errors))
-    spec_errors = validate_factory_spec(machine.spec)
-    if spec_errors:
-        raise ValueError("; ".join(spec_errors))
-    destination_root = Path(target_dir).expanduser() if target_dir is not None else user_machines_dir()
-    destination = destination_root / machine.name / MACHINE_FILE_NAME
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    created = not destination.exists()
-    destination.write_bytes(raw)
-    return {"name": machine.name, "path": str(destination), "created": created}
 
 
 def _single_line(text: Any) -> str:
@@ -9305,9 +7567,7 @@ def export_factory_spec(
     file always re-imports. The out target is never overwritten silently: an
     existing file refuses unless ``overwrite=True`` says otherwise.
     """
-    errors = validate_factory_spec(spec)
-    errors.extend(machine_name_errors(name))
-    errors.extend(machine_description_errors(description))
+    errors = check_factory_spec(spec, name=name, description=description)
     if errors:
         raise ValueError("; ".join(errors))
     machine = MachineFile(
@@ -9325,50 +7585,10 @@ def export_factory_spec(
     return {"name": name, "path": str(destination), "source": "spec"}
 
 
-def export_library_machine(
-    name: str,
-    out_path: "str | Path",
-    *,
-    repo_dir: "str | Path | None" = None,
-    user_dir: "str | Path | None" = None,
-    overwrite: bool = False,
-) -> "dict[str, Any]":
-    """Export one library machine to MACHINE.md at ``out_path``.
-
-    Resolution is the library contract only (repo directory first, user
-    second); the file copies verbatim so the shared documentation travels
-    with the spec. The out target is never overwritten silently: an
-    existing file refuses unless ``overwrite=True`` says otherwise. The
-    CLI dispatches here because a fresh CLI process has no session state
-    (stored entries and live runs) to resolve from.
-    """
-    machine, path = resolve_machine(name, repo_dir=repo_dir, user_dir=user_dir)
-    destination = Path(out_path).expanduser()
-    if destination.is_dir():
-        raise ValueError(f"export path {destination} is a directory (pass a file path)")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    _write_export_target(
-        destination, path.read_text(encoding="utf-8"), overwrite=overwrite
-    )
-    return {"name": machine.name, "path": str(destination), "source": "library"}
-
-
-def export_machine(
-    target: str,
-    out_path: "str | Path",
-    *,
-    repo_dir: "str | Path | None" = None,
-    user_dir: "str | Path | None" = None,
-    overwrite: bool = False,
-) -> "dict[str, Any]":
-    """Export one machine to MACHINE.md at ``out_path``.
-
-    Resolution mirrors ``run_factory``: a stored factory entry first, a
-    live run's canonical machine second, then the library machine (repo
-    directory first, user second). Library machines copy their file
-    verbatim so the shared documentation travels with the spec; entry and
-    run specs render byte-pretty.
-    """
+def export_machine(target: str, out_path: "str | Path", *, overwrite: bool = False) -> "dict[str, Any]":
+    """Export a stored factory entry's spec, or a live run's canonical
+    machine, to MACHINE.md at ``out_path`` (byte-pretty). Library machines
+    export with ``prime-agent factory export``, which copies the file."""
     executor = default_factory_executor()
     harness = executor._resolve_harness()
     entry = harness.get("factory", target)
@@ -9379,7 +7599,7 @@ def export_machine(
             spec = arguments.get("dag")
         if spec is None:
             raise ValueError(f"factory entry {target!r} carries no machine or dag spec")
-        errors = machine_name_errors(target)
+        errors = check_factory_spec(name=target)
         if errors:
             raise ValueError(
                 "; ".join(errors + [f"the stored entry id {target!r} cannot become a machine name"])
@@ -9390,7 +7610,7 @@ def export_machine(
         )
     run = executor._runs.get(target)
     if run is not None and run.machine:
-        errors = machine_name_errors(run.spec_id)
+        errors = check_factory_spec(name=run.spec_id)
         if errors:
             raise ValueError(
                 "; ".join(errors + [f"the run's spec id {run.spec_id!r} cannot become a machine name"])
@@ -9399,92 +7619,10 @@ def export_machine(
         return export_factory_spec(
             run.machine, out_path, name=run.spec_id, description=description, overwrite=overwrite
         )
-    return export_library_machine(
-        target, out_path, repo_dir=repo_dir, user_dir=user_dir, overwrite=overwrite
+    raise ValueError(
+        f"no stored factory entry or live run {target!r}; export a library machine with "
+        "`prime-agent factory export`"
     )
-
-
-def cli_dispatch(payload: Any) -> "dict[str, Any]":
-    """JSON facade for the ``prime-agent factory`` subcommands.
-
-    The CLI resolves the kernel Python, feeds one JSON payload on stdin,
-    and reads one JSON result from stdout: ``{"ok": true, ...}`` or
-    ``{"ok": false, "errors": [...]}``. Every error surfaces as data, so
-    the exact validator sentences reach the command's output verbatim.
-    The payload carries only what the user typed (an op, a path, a name,
-    an out target); ``read`` answers one MACHINE.md machine's fields and
-    spec for ``prime-agent factory convert``, and ``list`` answers the
-    library levels so the CLI can add machine directories (which the Rust
-    loader checks); this process resolves every library directory itself,
-    so the kernel is the single resolution contract for list, import, and
-    export alike — a fresh CLI process has no session state (stored
-    entries, live runs), so export resolves the library only.
-    """
-    if not isinstance(payload, dict):
-        return {"ok": False, "errors": ["factory cli payload must be a JSON object"]}
-    op = payload.get("op")
-    if op == "list":
-        machines, warnings = _scan_machine_library()
-        # The levels let the CLI list machine directories with the Rust
-        # loader in the same resolution order.
-        levels = [
-            {"source": source, "path": str(directory)}
-            for source, directory in machine_library_dirs()
-        ]
-        # The shared factory modules ship beside the bundled machines in this package.
-        modules_dir = str(Path(__file__).resolve().parent / "modules")
-        return {
-            "ok": True,
-            "machines": machines,
-            "warnings": warnings,
-            "levels": levels,
-            "modules_dir": modules_dir,
-        }
-    if op == "read":
-        path, name = payload.get("path"), payload.get("name")
-        try:
-            if isinstance(path, str) and path:
-                machine, error = _read_library_machine(Path(path).expanduser())
-                if error or machine is None:
-                    raise ValueError(error)
-            elif isinstance(name, str) and name:
-                machine, _path = resolve_machine(name)
-            else:
-                return {"ok": False, "errors": ["factory read requires a `path` or `name` string"]}
-        except (ValueError, OSError) as error:
-            return {"ok": False, "errors": [str(error)]}
-        return {
-            "ok": True,
-            "name": machine.name,
-            "description": machine.description,
-            "version": machine.version,
-            "author": machine.author,
-            "spec": machine.spec,
-        }
-    if op == "import":
-        if not isinstance(payload.get("path"), str) or not payload["path"]:
-            return {"ok": False, "errors": ["factory import requires a `path` string"]}
-        try:
-            result = import_machine(payload["path"])
-        except (ValueError, OSError) as error:
-            return {"ok": False, "errors": [str(error)]}
-        return {"ok": True, **result}
-    if op == "export":
-        if not isinstance(payload.get("name"), str) or not payload["name"]:
-            return {"ok": False, "errors": ["factory export requires a `name` string"]}
-        if not isinstance(payload.get("out"), str) or not payload["out"]:
-            return {"ok": False, "errors": ["factory export requires an `out` string"]}
-        try:
-            result = export_library_machine(payload["name"], payload["out"])
-        except (ValueError, OSError) as error:
-            return {"ok": False, "errors": [str(error)]}
-        return {"ok": True, **result}
-    return {
-        "ok": False,
-        "errors": [
-            f"unknown factory cli op {op!r} (expected 'list', 'read', 'import' or 'export')"
-        ],
-    }
 
 
 FACTORY_HELP: str = r"""# Factory
@@ -9679,8 +7817,8 @@ the cap, fails to capture, and fails the producing state through its
   life — foreach expansions and retry re-spawns included (neither
   `max_parallel` nor `max_transitions` bounds children); reaching it
   pauses the run once, and `resume` continues past it as an explicit
-  operator decision. `run.max_transitions` (default 10 per state, capped
-  at 10,000) pauses the run once at the boundary, mid-settle; `resume`
+  operator decision. `run.max_transitions` (default 10 per state, at
+  most 10,000) pauses the run once at the boundary, mid-settle; `resume`
   continues after the transitions that already fired without re-firing
   them. `run.budget_ms` pauses the run once when exceeded (in-flight
   children keep running). Per state: `max_entries` (default 1), `retries`
@@ -9955,8 +8093,8 @@ route = { on = "verdict.decision", approve = "ship", rework = "plan" }
   `file` port takes a path and the file is copied beside the child's
   session. `await rlm.factory.inputs()` returns the bound inputs and params
   as values. A child that ends its turn still owing a required output gets
-  one message in its own session asking for it; if it still owes one ten
-  minutes later the entry fails with `missing_output`. No fresh child is
+  one message in its own session asking for it; if it still owes one when
+  that turn ends, the entry fails with `missing_output`. No fresh child is
   started for a missing output. A python state's returned dict goes
   through the same check. `text?` marks an optional output, and an input
   that reads one must be optional too.
@@ -9966,26 +8104,23 @@ route = { on = "verdict.decision", approve = "ship", rework = "plan" }
   `next`. Any other condition is a python state that returns an enum.
 - A python state is `kind = "python"` with `run = "nodes/<file>.py:<fn>"`;
   the function receives the declared inputs plus the params.
-- An input `name = "assets/<path>"` reads a file of the directory's
-  `assets/` tree as text. The path stays inside the directory (no `..`,
-  no symlink that leaves it); a missing asset fails before the run starts.
-  The run reads each asset one time, on its first use.
 - `await rlm.factory.run("<name or path>", params={...})` runs one; a
   required param with no default must be given.
 
 ## Discovering machines
 
-- The machine library: machines are `MACHINE.md` files (frontmatter plus
-  one fenced `machine-spec` block), one directory per machine, resolved
-  from two levels — the bundled seeds shipped inside the runtime (visible
-  in every install; `PRIME_AGENT_MACHINES_DIR` redirects the level at a
-  team directory) first, the personal `machines/` library under the agent
-  dir second; the earlier level wins on name conflicts. `prime-agent
-  factory list | import | export` manages them: list shows only what
-  parses and validates (broken files print as warnings), import runs the same
-  write-time validation as a stored spec so an invalid machine never
-  persists, and export copies a library machine verbatim to a fresh path
-  (an existing target is refused, never overwritten). `rlm.factory.run('<name>')`
+- The machine library: one folder per machine, either a machine directory
+  (`machine.toml`) or a `MACHINE.md` file (frontmatter plus one fenced
+  `machine-spec` block), resolved from two levels — the bundled seeds
+  shipped inside the runtime (visible in every install;
+  `PRIME_AGENT_MACHINES_DIR` redirects the level at a team directory)
+  first, the personal `machines/` library under the agent dir second; the
+  earlier level wins on name conflicts, and within a level a machine
+  directory wins. `prime-agent factory list | import | export` manages
+  them: list shows what loads (broken folders print as warnings), import
+  checks the spec like a stored one so an invalid machine never persists,
+  and export copies a library MACHINE.md verbatim to a fresh path (an
+  existing target is refused, never overwritten). `rlm.factory.run('<name>')`
   runs a library machine directly without creating a harness entry; a
   machine that exists but is broken names its errors
   instead of pretending the name is unknown. The bundled seeds are
@@ -9998,9 +8133,9 @@ route = { on = "verdict.decision", approve = "ship", rework = "plan" }
   own group. Open it from any session with the
   activity dock's `⚙ N machines` group or a bare `/factory`, or from the
   agents view with Ctrl+F (through the selected session). Enter on a
-  machine shows its diagram, params, and its mermaid rendered as a
-  diagram (a mermaid fence in a node's Markdown renders the same way;
-  types the page cannot draw collapse to a one-line placeholder); Enter
+  machine shows its diagram, params, and each state's files (a mermaid
+  fence in a node's Markdown renders as a diagram; types the page cannot
+  draw collapse to a one-line placeholder); Enter
   on this session's run opens the run page: one live diagram, where
   the up/down arrows walk the run header and the states that spawned a
   child, Enter or Right opens a state's latest child session, Ctrl+X (the
@@ -10025,9 +8160,8 @@ route = { on = "verdict.decision", approve = "ship", rework = "plan" }
   outputs compact — the rosters and ledger previews stay ~160 characters
   — and let the full answer live in the child's session.
 - Runs survive kernel restarts: the registry snapshots to the session
-  artifact dir (forced on state changes and settle evaluations, throttled
-  otherwise, with a mutation journal for batches and admissions in
-  between), a restarted kernel rehydrates it on the next factory use, and
+  artifact dir (at the control loop's consistent points, with a mutation
+  journal for batches and admissions in between), a restarted kernel rehydrates it on the next factory use, and
   the runs continue (a run that was stopping
   finishes its cancellations; a python call the restart orphaned fails
   through its state's `retries` and `failure_policy`; children, supervisor-

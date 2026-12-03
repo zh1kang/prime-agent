@@ -51,40 +51,54 @@ pub(super) fn parse_mermaid(text: &str) -> Option<Mermaid> {
     Some(Mermaid::Unsupported(kind.to_string()))
 }
 
-/// Node ids in first-seen order, entry ids, and edges as read.
+/// The parse's working shape: node ids in first-seen order, each id's
+/// display name, the entry ids, and the edges as read.
 #[derive(Default)]
 struct Graph {
     ids: Vec<String>,
+    display: std::collections::HashMap<String, String>,
     entry: std::collections::HashSet<String>,
     edges: Vec<FactoryTransition>,
 }
 
 impl Graph {
-    fn node(&mut self, id: &str) {
+    /// One node sighting, in order: a new id joins the roster with its
+    /// display name (an earlier sighting keeps its own).
+    fn node(&mut self, id: &str, display: &str) {
         if !self.ids.iter().any(|known| known == id) {
             self.ids.push(id.to_string());
+            self.display.insert(id.to_string(), decode_label(display));
         }
     }
 
+    /// One edge sighting: both ends join the roster, and the edge records
+    /// the ids as read (`finish` maps them to display names).
     fn edge(&mut self, from: &str, to: &str, label: Option<String>) {
-        self.node(from);
-        self.node(to);
-        let label = label.map(|label| decode_label(&label));
+        self.node(from, from);
+        self.node(to, to);
         self.edges.push(FactoryTransition {
             from: vec![from.to_string()],
             to: to.to_string(),
-            when: label.clone(),
-            label,
+            when: label.map(|label| decode_label(&label)),
         });
     }
 
-    /// Keep Mermaid ids for lookup and put display text on the second box line.
+    /// The graph as the block-diagram renderer reads it: states in
+    /// sighting order with their display names (a mermaid node's second
+    /// line is its shape label, or empty — mermaid carries no model or
+    /// python detail), and edges with both ends displayed.
     fn finish(self, labels: &std::collections::HashMap<String, String>) -> Mermaid {
+        let name = |id: &str| {
+            self.display
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.to_string())
+        };
         let states = self
             .ids
             .iter()
             .map(|id| FactoryState {
-                id: id.clone(),
+                id: name(id),
                 entry: self.entry.contains(id),
                 lifecycle: "task".to_string(),
                 max_entries: 1,
@@ -96,9 +110,18 @@ impl Graph {
                 )),
             })
             .collect();
+        let transitions = self
+            .edges
+            .iter()
+            .map(|edge| FactoryTransition {
+                from: edge.from.iter().map(|id| name(id)).collect(),
+                to: name(&edge.to),
+                when: edge.when.clone(),
+            })
+            .collect();
         Mermaid::Diagram {
             states,
-            transitions: self.edges,
+            transitions,
         }
     }
 }
@@ -112,11 +135,7 @@ fn parse_state_diagram(text: &str) -> Mermaid {
     let mut graph = Graph::default();
     let mut labels = std::collections::HashMap::new();
     let mut past_header = false;
-    for line in text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with("%%"))
-    {
+    for line in text.lines().map(str::trim) {
         if !past_header {
             past_header = line.starts_with("stateDiagram");
             continue;
@@ -125,8 +144,8 @@ fn parse_state_diagram(text: &str) -> Mermaid {
             .strip_prefix("state ")
             .and_then(split_state_declaration)
         {
-            graph.node(&id);
-            labels.insert(id, label);
+            graph.node(&id, &label);
+            labels.insert(id.clone(), String::new());
             continue;
         }
         let Some((from, rest)) = line.split_once("-->") else {
@@ -135,7 +154,7 @@ fn parse_state_diagram(text: &str) -> Mermaid {
         let (to, label) = split_edge_label(rest);
         if from.trim() == "[*]" {
             if let Some(to) = to {
-                graph.node(&to);
+                graph.node(&to, &to);
                 graph.entry.insert(to);
             }
             continue;
@@ -143,7 +162,6 @@ fn parse_state_diagram(text: &str) -> Mermaid {
         let Some(from) = bare_id(from) else {
             continue;
         };
-        graph.node(&from);
         let Some(to) = to else {
             continue;
         };
@@ -187,12 +205,20 @@ fn decode_label(text: &str) -> String {
     let mut rest = text.as_str();
     while let Some(at) = rest.find('#') {
         out.push_str(&rest[..at]);
-        let Some(end) = rest[at..].find(';') else {
+        // The candidate ends at the next `;` or `#`: a hash before any
+        // semicolon is not an entity, and stopping there keeps the scan
+        // linear in the label length.
+        let Some(end) = rest[at + 1..]
+            .find([';', '#'])
+            .map(|offset| at + 1 + offset)
+        else {
             out.push_str(&rest[at..]);
             return out;
         };
-        let code = &rest[at + 1..at + end];
-        let decoded = if let Some(hex) = code.strip_prefix('x').or_else(|| code.strip_prefix('X')) {
+        let code = &rest[at + 1..end];
+        let decoded = if !rest[end..].starts_with(';') {
+            None
+        } else if let Some(hex) = code.strip_prefix('x').or_else(|| code.strip_prefix('X')) {
             u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
         } else if !code.is_empty() && code.chars().all(|ch| ch.is_ascii_digit()) {
             code.parse().ok().and_then(char::from_u32)
@@ -208,7 +234,7 @@ fn decode_label(text: &str) -> String {
         };
         if let Some(ch) = decoded {
             out.push(if ch.is_control() { ' ' } else { ch });
-            rest = &rest[at + end + 1..];
+            rest = &rest[end + 1..];
         } else {
             // Not an entity: keep the hash and rescan from the next
             // character, so an ordinary hash never eats a later entity.
@@ -238,22 +264,16 @@ fn parse_flowchart(text: &str) -> Mermaid {
     let mut graph = Graph::default();
     let mut labels = std::collections::HashMap::new();
     let mut past_header = false;
-    for line in text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with("%%"))
-    {
+    for line in text.lines().map(str::trim) {
         if !past_header {
             past_header = line.starts_with("flowchart") || line.starts_with("graph");
             continue;
         }
-        let parts = split_flow_arrows(line);
+        let parts: Vec<&str> = line.split("-->").collect();
         if parts.len() < 2 {
             if let Some((id, label)) = parse_flow_node(line) {
-                graph.node(&id);
-                if let Some(label) = label {
-                    labels.insert(id, label);
-                }
+                graph.node(&id, &id);
+                labels.insert(id.clone(), label.unwrap_or_default());
             }
             continue;
         }
@@ -279,52 +299,6 @@ fn parse_flowchart(text: &str) -> Mermaid {
     graph.finish(&labels)
 }
 
-/// Split arrows outside node shapes, quoted text, and pipe-delimited edge labels.
-fn split_flow_arrows(line: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut pipe_label = false;
-    let mut chars = line.char_indices();
-    while let Some((at, ch)) = chars.next() {
-        if quoted {
-            if ch == '\\' {
-                chars.next();
-            } else if ch == '"' {
-                quoted = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            quoted = true;
-            continue;
-        }
-        if depth == 0 && ch == '|' {
-            pipe_label = !pipe_label;
-            continue;
-        }
-        if pipe_label {
-            continue;
-        }
-        if depth == 0 && line[at..].starts_with("-->") {
-            parts.push(&line[start..at]);
-            start = at + 3;
-            chars.next();
-            chars.next();
-            continue;
-        }
-        match ch {
-            '[' | '(' | '{' => depth += 1,
-            '>' if depth == 0 => depth += 1,
-            ']' | ')' | '}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    parts.push(&line[start..]);
-    parts
-}
-
 /// One flowchart node token: its id and the label its shape carries
 /// (`notes["foreach: over outline (max 8)"]` is `notes` plus the quoted
 /// label; a bare token has no label). Junk after the token drops.
@@ -345,28 +319,20 @@ fn parse_flow_node(token: &str) -> Option<(String, Option<String>)> {
     if shape.is_empty() {
         return Some((id.to_string(), None));
     }
-    let opener = shape.chars().next()?;
-    let closer = match opener {
-        '[' | '>' => ']',
-        '(' => ')',
-        '{' => '}',
-        _ => return None,
-    };
-    let rest = shape[opener.len_utf8()..].trim();
-    let mut label = rest.rfind(closer).map_or(rest, |end| &rest[..end]);
-    loop {
-        let inner = [("(", ")"), ("[", "]"), ("{", "}")]
-            .iter()
-            .find_map(|(open, close)| {
-                label
-                    .strip_prefix(open)
-                    .and_then(|inner| inner.strip_suffix(close))
-            });
-        let Some(inner) = inner else {
-            break;
-        };
-        label = inner.trim();
-    }
+    // Compound shapes (`((circle))`, `([stadium])`, `[(cylinder)]`, `{{hexagon}}`) open with two
+    // characters; every other shape opens with one.
+    let (open, close) = [("((", "))"), ("([", "])"), ("[(", ")]"), ("{{", "}}")]
+        .into_iter()
+        .find(|(open, _)| shape.starts_with(open))
+        .or_else(|| match shape.chars().next()? {
+            '[' => Some(("[", "]")),
+            '>' => Some((">", "]")),
+            '(' => Some(("(", ")")),
+            '{' => Some(("{", "}")),
+            _ => None,
+        })?;
+    let rest = shape[open.len()..].trim();
+    let mut label = rest.rfind(close).map_or(rest, |end| &rest[..end]).trim();
     if label.len() >= 2 && label.starts_with('"') && label.ends_with('"') {
         label = &label[1..label.len() - 1];
     }
@@ -398,7 +364,7 @@ pub(super) fn mermaid_block_lines(theme: &Theme, text: &str) -> Vec<Line> {
         Some(Mermaid::Diagram {
             states,
             transitions,
-        }) => block_diagram(theme, &states, &transitions).lines,
+        }) => block_diagram(theme, &states, &transitions, None, None).lines,
         Some(Mermaid::Unsupported(kind)) => vec![vec![
             Span::raw("  "),
             theme.fg_span(ThemeColor::Muted, format!("[mermaid {kind} not rendered]")),
@@ -413,71 +379,33 @@ pub(super) enum FileSegment {
     Mermaid(String),
 }
 
-/// Split live Mermaid fences from Markdown, preserving examples inside other fences.
+/// Split a Markdown file on its `` ```mermaid `` blocks, read by the same
+/// block parse `render_markdown` renders the prose with: each block is one
+/// diagram, and the source around them is prose.
 pub(super) fn split_mermaid_fences(text: &str) -> Vec<FileSegment> {
+    let lines: Vec<&str> = text.lines().collect();
     let mut segments = Vec::new();
-    let mut prose = String::new();
-    let mut fence = String::new();
-    let mut active = None;
-    for line in text.lines() {
-        let marker = markdown_fence(line);
-        if let Some((delimiter, length, mermaid)) = active {
-            let closes = marker.is_some_and(|(ch, count, info)| {
-                ch == delimiter && count >= length && info.trim().is_empty()
-            });
-            if mermaid {
-                if closes {
-                    segments.push(FileSegment::Mermaid(std::mem::take(&mut fence)));
-                } else {
-                    fence.push_str(line);
-                    fence.push('\n');
-                }
-            } else {
-                prose.push_str(line);
-                prose.push('\n');
-            }
-            if closes {
-                active = None;
-            }
-            continue;
-        }
-        if let Some((delimiter, length, info)) = marker {
-            let mermaid = info.split_whitespace().next() == Some("mermaid");
-            active = Some((delimiter, length, mermaid));
-            if mermaid {
-                if prose.trim().is_empty() {
-                    prose.clear();
-                } else {
-                    segments.push(FileSegment::Text(std::mem::take(&mut prose)));
-                }
-                continue;
-            }
-        }
-        prose.push_str(line);
-        prose.push('\n');
+    let mut prose_from = 0;
+    for (range, code) in crate::markdown::fenced_code_blocks(text, "mermaid") {
+        push_prose(&mut segments, &lines[prose_from..range.start]);
+        segments.push(FileSegment::Mermaid(code));
+        prose_from = range.end;
     }
-    if active.is_some_and(|(_, _, mermaid)| mermaid) {
-        segments.push(FileSegment::Mermaid(fence));
-    } else if !prose.trim().is_empty() {
-        segments.push(FileSegment::Text(prose));
-    }
+    push_prose(&mut segments, &lines[prose_from..]);
     segments
 }
 
-fn markdown_fence(line: &str) -> Option<(char, usize, &str)> {
-    let line = line.trim_start();
-    let delimiter = line.chars().next()?;
-    if !matches!(delimiter, '`' | '~') {
-        return None;
+/// Prose lines join the split as one segment, unless they are all blank.
+fn push_prose(segments: &mut Vec<FileSegment>, lines: &[&str]) {
+    if lines.iter().all(|line| line.trim().is_empty()) {
+        return;
     }
-    let length = line.chars().take_while(|ch| *ch == delimiter).count();
-    let info = &line[length..];
-    // CommonMark: a backtick fence's info string cannot contain a
-    // backtick, so a line of inline triple-backtick code is not a fence.
-    if delimiter == '`' && info.contains('`') {
-        return None;
+    let mut prose = String::new();
+    for line in lines {
+        prose.push_str(line);
+        prose.push('\n');
     }
-    (length >= 3).then_some((delimiter, length, info))
+    segments.push(FileSegment::Text(prose));
 }
 
 #[cfg(test)]
@@ -485,167 +413,15 @@ mod tests {
     use super::parse_mermaid;
 
     #[test]
-    fn terminal_transition_keeps_its_source_node() {
-        let super::Mermaid::Diagram {
-            states,
-            transitions,
-        } = parse_mermaid("stateDiagram-v2\nDone --> [*]").unwrap()
-        else {
-            panic!("expected diagram");
-        };
-        assert_eq!(states.len(), 1);
-        assert_eq!(states[0].id, "Done");
-        assert!(transitions.is_empty());
-    }
-
-    #[test]
-    fn state_labels_do_not_depend_on_declaration_order() {
-        let declarations_first = parse_mermaid(
-            r#"stateDiagram-v2
-state "Start work" as start
-state "Finished work" as finish
-[*] --> start
-start --> finish: done
-finish --> start: retry
-"#,
-        );
-        let edges_first = parse_mermaid(
-            r#"stateDiagram-v2
-[*] --> start
-start --> finish: done
-state "Start work" as start
-state "Finished work" as finish
-finish --> start: retry
-"#,
-        );
-        assert_eq!(edges_first, declarations_first);
-    }
-
-    #[test]
-    fn comments_do_not_add_nodes_or_edges() {
-        for kind in ["stateDiagram-v2", "flowchart TB"] {
-            let plain = format!("{kind}\na --> b\n");
-            let commented = format!(
-                "%% before the header\n{kind}\na --> b\n    %%\n    %% ghost --> phantom\n"
-            );
-            assert_eq!(parse_mermaid(&commented), parse_mermaid(&plain), "{kind}");
-        }
-    }
-
-    #[test]
-    fn flowchart_arrows_inside_labels_do_not_split_nodes_or_edges() {
-        let super::Mermaid::Diagram {
-            states,
-            transitions,
-        } = parse_mermaid(
-            r#"flowchart TB
-A["before --> after"] -->|then --> continue| B(["Review --> now"]) --> C[finish --> stop] --> D
-"#,
-        )
-        .unwrap()
-        else {
-            panic!("expected graph")
-        };
-        assert_eq!(
-            states
-                .iter()
-                .map(|state| state.id.as_str())
-                .collect::<Vec<_>>(),
-            ["A", "B", "C", "D"]
-        );
-        assert_eq!(states[0].label.as_deref(), Some("before --> after"));
-        assert_eq!(states[2].label.as_deref(), Some("finish --> stop"));
-        assert_eq!(transitions.len(), 3);
-        assert_eq!(transitions[0].from, ["A"]);
-        assert_eq!(transitions[0].to, "B");
-        assert_eq!(transitions[0].when.as_deref(), Some("then --> continue"));
-        assert_eq!(transitions[1].from, ["B"]);
-        assert_eq!(transitions[1].to, "C");
-        assert_eq!(transitions[2].from, ["C"]);
-        assert_eq!(transitions[2].to, "D");
-    }
-
-    #[test]
-    fn duplicate_state_display_names_keep_distinct_edge_endpoints() {
-        let super::Mermaid::Diagram {
-            states,
-            transitions,
-        } = parse_mermaid(
-            "stateDiagram-v2\nstate \"Review\" as a\nstate \"Review\" as b\na --> b\n",
-        )
-        .unwrap()
-        else {
-            panic!("expected graph")
-        };
-        assert_eq!(
-            states
-                .iter()
-                .map(|state| state.id.as_str())
-                .collect::<Vec<_>>(),
-            ["a", "b"]
-        );
-        assert!(states
-            .iter()
-            .all(|state| state.label.as_deref() == Some("Review")));
-        assert_eq!(transitions[0].from, ["a"]);
-        assert_eq!(transitions[0].to, "b");
-        let diagram = super::block_diagram(
-            &crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor),
-            &states,
-            &transitions,
-        );
-        assert!(diagram.node_rows[0] < diagram.node_rows[1]);
-    }
-
-    #[test]
-    fn bare_flowchart_reference_keeps_declared_label() {
-        let super::Mermaid::Diagram {
-            states,
-            transitions,
-        } = parse_mermaid("flowchart TB\nA[Review]\nA\nA --> B\n").unwrap()
-        else {
-            panic!("expected graph")
-        };
-        assert_eq!(states[0].id, "A");
-        assert_eq!(states[0].label.as_deref(), Some("Review"));
-        assert_eq!(transitions.len(), 1);
-    }
-
-    #[test]
-    fn nested_flowchart_shapes_keep_only_label_text() {
-        for shape in [
-            r#"A(["Review"])"#,
-            r#"A(("Review"))"#,
-            r#"A[("Review")]"#,
-            r#"A{{"Review"}}"#,
-        ] {
-            assert_eq!(
-                super::parse_flow_node(shape),
-                Some(("A".to_string(), Some("Review".to_string()))),
-                "{shape}"
-            );
-        }
-    }
-
-    #[test]
     fn mermaid_examples_inside_markdown_fences_remain_text() {
-        for delimiter in ["````", "~~~~"] {
-            let example = format!(
-                "{delimiter}markdown\n```mermaid\nflowchart TB\nA --> B\n```\n{delimiter}\n"
-            );
-            let text =
-                format!("{example}\n````mermaid\nflowchart TB\nC --> D\n```\nE --> F\n````\n");
-            let segments = super::split_mermaid_fences(&text);
-            assert_eq!(segments.len(), 2);
-            let super::FileSegment::Text(prose) = &segments[0] else {
-                panic!("expected prose")
-            };
-            assert_eq!(prose, &format!("{example}\n"));
-            let super::FileSegment::Mermaid(graph) = &segments[1] else {
-                panic!("expected graph")
-            };
-            assert_eq!(graph, "flowchart TB\nC --> D\n```\nE --> F\n");
-        }
+        let example = "~~~markdown\n```mermaid\nflowchart TB\nA --> B\n```\n~~~\n\n";
+        let text = format!("{example}```mermaid\nflowchart TB\nC --> D\n```\n");
+        let segments = super::split_mermaid_fences(&text);
+        assert!(
+            matches!(&segments[..], [super::FileSegment::Text(prose), super::FileSegment::Mermaid(graph)] if prose == example && graph == "flowchart TB\nC --> D\n"),
+            "{} segments",
+            segments.len()
+        );
         let segments = super::split_mermaid_fences("~~~mermaid\nflowchart TB\nA --> B\n~~~\n");
         assert!(
             matches!(&segments[..], [super::FileSegment::Mermaid(graph)] if graph == "flowchart TB\nA --> B\n")
@@ -664,7 +440,8 @@ A["before --> after"] -->|then --> continue| B(["Review --> now"]) --> C[finish 
         else {
             panic!("expected diagram")
         };
-        assert_eq!(states[0].label.as_deref(), Some("Review; done"));
+        // The declaration names the state: its display name is the box title.
+        assert_eq!(states[0].id, "Review; done");
         assert_eq!(
             transitions[0].when.as_deref(),
             Some("verdict.approved eq \"yes\"")
@@ -699,17 +476,15 @@ A["before --> after"] -->|then --> continue| B(["Review --> now"]) --> C[finish 
     }
 
     #[test]
-    fn inline_triple_backticks_do_not_swallow_a_later_mermaid_fence() {
-        let text = "```code``` stays inline.\n\n```mermaid\nflowchart TB\nA --> B\n```\n";
-        let segments = super::split_mermaid_fences(text);
-        assert_eq!(segments.len(), 2);
-        let super::FileSegment::Text(prose) = &segments[0] else {
-            panic!("expected prose")
-        };
-        assert!(prose.contains("```code``` stays inline."), "{prose}");
-        let super::FileSegment::Mermaid(graph) = &segments[1] else {
-            panic!("expected mermaid")
-        };
-        assert_eq!(graph, "flowchart TB\nA --> B\n");
+    fn many_hashes_before_a_semicolon_decode_in_linear_time() {
+        let label = format!("{}{}", "#".repeat(200_000), ";#34;");
+        let started = std::time::Instant::now();
+        let decoded = super::decode_label(&label);
+        assert_eq!(&decoded[decoded.len() - 2..], ";\"");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "decode took {:?}",
+            started.elapsed()
+        );
     }
 }

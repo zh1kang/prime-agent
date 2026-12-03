@@ -1,134 +1,16 @@
 //! The machine-directory half of `prime-agent factory`: `validate`,
-//! `compile`, `convert`, and the directories `list` shows.
+//! `compile`, and `convert`.
 //!
 //! A machine directory (`machine.toml` plus Markdown and Python files) is
 //! loaded by `radiata-factory`, the same loader a session's `factory.compile`
 //! host request uses, so the CLI and a running session accept exactly the
-//! same machines. MACHINE.md files stay with the kernel's parser.
+//! same machines.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
 use radiata_factory::types::Type;
-
-/// Merge valid `machine.toml` directories from `result["levels"]` into a `cli_dispatch`
-/// `list` response in the exact resolution order the runtime uses (earlier level wins;
-/// within a level, a `machine.toml` directory wins over a `MACHINE.md` file).
-pub(crate) fn merge_machine_directories(result: &mut Value) {
-    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        return;
-    }
-    let Some(levels) = result.get("levels").and_then(Value::as_array).cloned() else {
-        return;
-    };
-    let mut rank: BTreeMap<String, usize> = BTreeMap::new();
-    for (idx, level) in levels.iter().enumerate() {
-        if let Some(source) = level.get("source").and_then(Value::as_str) {
-            rank.entry(source.to_string()).or_insert(idx);
-        }
-    }
-    let mut chosen: BTreeMap<String, ((usize, usize), Value)> = BTreeMap::new();
-    let mut offer = |order: (usize, usize), row: Value| {
-        let Some(name) = row.get("name").and_then(Value::as_str).map(str::to_string) else {
-            return;
-        };
-        if chosen.get(&name).is_none_or(|(held, _)| order < *held) {
-            chosen.insert(name, (order, row));
-        }
-    };
-
-    if let Some(existing) = result.get("machines").and_then(Value::as_array) {
-        for entry in existing {
-            let source = entry
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let level_idx = rank.get(source).copied().unwrap_or(levels.len());
-            let mut row = entry.clone();
-            if let Some(obj) = row.as_object_mut() {
-                obj.entry("kind".to_string())
-                    .or_insert_with(|| Value::String("file".to_string()));
-            }
-            offer((level_idx, 1), row);
-        }
-    }
-
-    let mut extra_warnings: Vec<Value> = Vec::new();
-    for (index, level) in levels.iter().enumerate() {
-        let Some(source) = level.get("source").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(dir_str) = level.get("path").and_then(Value::as_str) else {
-            continue;
-        };
-        let dir = Path::new(dir_str);
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let mut subdirs: Vec<std::path::PathBuf> = read_dir
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.join("machine.toml").is_file())
-            .collect();
-        subdirs.sort();
-        for machine_dir in subdirs {
-            let dir_name = machine_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            match radiata_factory::load_machine_dir(&machine_dir) {
-                Ok(machine) => {
-                    if machine.name != dir_name {
-                        extra_warnings.push(Value::String(format!(
-                            "{}: declares the name {:?}; rename the directory or the machine so they match",
-                            machine_dir.display(),
-                            machine.name
-                        )));
-                        continue;
-                    }
-                    offer(
-                        (index, 0),
-                        json!({
-                            "name": machine.name,
-                            "description": machine.description,
-                            "version": machine.version.to_string(),
-                            "author": machine.author.unwrap_or_default(),
-                            "source": source,
-                            "path": machine_dir.join("machine.toml").display().to_string(),
-                            "kind": "directory",
-                        }),
-                    );
-                }
-                Err(problems) => {
-                    for problem in problems {
-                        extra_warnings.push(Value::String(format!(
-                            "{}: {problem}",
-                            machine_dir.display()
-                        )));
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(obj) = result.as_object_mut() {
-        let merged: Vec<Value> = chosen.into_values().map(|(_, row)| row).collect();
-        obj.insert("machines".to_string(), Value::Array(merged));
-        if !extra_warnings.is_empty() {
-            let warnings = obj
-                .entry("warnings".to_string())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(arr) = warnings.as_array_mut() {
-                arr.extend(extra_warnings);
-            }
-        }
-    }
-}
 
 /// `factory validate <dir>`: load and check one machine directory.
 pub(crate) fn run_validate(path: &str, json: bool) -> i32 {
@@ -221,27 +103,21 @@ fn parse_params(
     Ok(given)
 }
 
-/// `factory convert`: write a stored v1 machine (the kernel's `read`
-/// result) as a machine directory at `out`, then load it back.
-pub(crate) fn run_convert(read: &Value, out: &Path, json: bool) -> i32 {
-    let text = |key: &str| {
-        read.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
+/// `factory convert`: write a v1 machine as a machine directory at `out`,
+/// then load it back.
+pub(crate) fn run_convert(machine: &radiata_factory::MachineMd, out: &Path, json: bool) -> i32 {
     let meta = radiata_factory::MachineMeta {
-        name: text("name"),
-        description: text("description"),
-        version: text("version")
+        name: machine.name.clone(),
+        description: machine.description.clone(),
+        version: machine
+            .version
             .parse()
             .ok()
             .filter(|version| *version >= 1)
             .unwrap_or(1),
-        author: Some(text("author")).filter(|author| !author.is_empty()),
+        author: Some(machine.author.clone()).filter(|author| !author.is_empty()),
     };
-    let spec = read.get("spec").cloned().unwrap_or(Value::Null);
-    let files = match radiata_factory::convert_spec(&spec, &meta) {
+    let files = match radiata_factory::convert_spec(&machine.spec, &meta) {
         Ok(files) => files,
         Err(problems) => {
             for problem in &problems {
@@ -311,4 +187,41 @@ fn print_problems(dir: &Path, problems: &[radiata_factory::Diagnostic], json: bo
         }
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_follow_their_declared_types() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("typed");
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        std::fs::write(
+            dir.join("machine.toml"),
+            "format = 1\nname = \"typed\"\nversion = 1\ndescription = \"d\"\n\n[params]\ntask = { type = \"text\" }\nmax_loc = { type = \"int\" }\nmode = { type = \"enum(fast, slow)\" }\n\n[states.go]\nentry = true\nagent = { prompt = \"prompts/go.md\" }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("prompts/go.md"), "Go.\n").unwrap();
+        std::fs::write(root.path().join("task.md"), "Fix 42.\n").unwrap();
+        let machine = radiata_factory::load_machine_dir(&dir).unwrap();
+        let given = parse_params(
+            &machine,
+            &[
+                format!("task=@{}", root.path().join("task.md").display()),
+                "max_loc=400".to_string(),
+                "mode=fast".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(given),
+            json!({"task": "Fix 42.\n", "max_loc": 400, "mode": "fast"})
+        );
+        assert_eq!(
+            parse_params(&machine, &["mode".to_string()]),
+            Err("--param \"mode\" must be name=value".to_string())
+        );
+    }
 }

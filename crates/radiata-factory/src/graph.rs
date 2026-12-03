@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::load::{routed_slot, CONTEXT_FILE, MACHINE_FILE};
-use crate::machine::{Diagnostic, Machine, Reference, State, Work};
+use crate::machine::{Diagnostic, Machine, State, Work};
 use crate::types::Type;
 
 pub(crate) fn check(machine: &Machine) -> Vec<Diagnostic> {
@@ -59,6 +59,12 @@ pub(crate) fn check(machine: &Machine) -> Vec<Diagnostic> {
             if let Some(context) = &machine.context {
                 check_placeholders(machine, state, CONTEXT_FILE, context, &mut problems);
             }
+            // Rubric checks join the prompt, so they follow its placeholder rules.
+            if let Some(rubric) = &agent.rubric {
+                for rule in &rubric.rules {
+                    check_placeholders(machine, state, &rubric.file, &rule.check, &mut problems);
+                }
+            }
         }
     }
     problems
@@ -73,11 +79,7 @@ fn check_inputs(machine: &Machine, state: &State, report: &mut impl FnMut(String
                 format!("{:?} is also a param; rename the input", input.name),
             );
         }
-        let Reference::Port(selector) = &input.from else {
-            // The loader checked the asset path; an asset is always there.
-            continue;
-        };
-        let Some(source) = machine.state(&selector.state) else {
+        let Some(source) = machine.state(&input.state) else {
             report(at, format!("{:?} names no state", input.to_string()));
             continue;
         };
@@ -86,12 +88,12 @@ fn check_inputs(machine: &Machine, state: &State, report: &mut impl FnMut(String
                 at,
                 format!(
                     "{} is resident; nothing can read from a resident",
-                    selector.state
+                    input.state
                 ),
             );
             continue;
         }
-        if source.output(&selector.port).is_none() {
+        if source.output(&input.port).is_none() {
             let ports: Vec<&str> = source
                 .outputs
                 .iter()
@@ -101,8 +103,8 @@ fn check_inputs(machine: &Machine, state: &State, report: &mut impl FnMut(String
                 at.clone(),
                 format!(
                     "{} has no output {:?} (it has: {})",
-                    selector.state,
-                    selector.port,
+                    input.state,
+                    input.port,
                     if ports.is_empty() {
                         "none".to_string()
                     } else {
@@ -111,7 +113,7 @@ fn check_inputs(machine: &Machine, state: &State, report: &mut impl FnMut(String
                 ),
             );
         }
-        if selector.state == state.id && !input.optional {
+        if input.state == state.id && !input.optional {
             report(
                 at.clone(),
                 "a state cannot require its own output: mark the self-input optional with ?"
@@ -150,13 +152,10 @@ fn check_shape(machine: &Machine, state: &State, report: &mut impl FnMut(String,
                 format!("{:?} is not an input of this state", foreach.over),
             ),
             Some(input) => {
-                let ty = match &input.from {
-                    Reference::Port(selector) => machine
-                        .state(&selector.state)
-                        .and_then(|source| source.output(&selector.port))
-                        .map(|output| &output.slot.ty),
-                    Reference::Asset(_) => Some(&Type::Text),
-                };
+                let ty = machine
+                    .state(&input.state)
+                    .and_then(|source| source.output(&input.port))
+                    .map(|output| &output.slot.ty);
                 if !matches!(ty, Some(Type::List(_) | Type::Json) | None) {
                     report(
                         format!("{at}.foreach.over"),

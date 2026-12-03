@@ -433,8 +433,6 @@ def module_states(module, alias, wire):
                     source = wired(source, wire, declared)
                     if source is None:
                         continue
-                elif source.startswith("assets/"):
-                    source = path(source)
                 else:
                     head, _, rest = source.partition(".")
                     source = f"{rename.get(head, head)}.{rest}" if rest else source

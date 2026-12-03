@@ -42,7 +42,7 @@ pub const PRESETS: &[PresetSpec] = &[
         cost_efficient: true,
         priority: "favor_cost",
         switchyard: false,
-        efficient_model: "antigravity/gemini-3.8-flash",
+        efficient_model: "antigravity/gemini-4-carbon",
         capable_model: "antigravity/gemini-4-neon",
         sensitivity: "balanced",
     },
@@ -52,8 +52,8 @@ pub const PRESETS: &[PresetSpec] = &[
         cost_efficient: true,
         priority: "quota_aware",
         switchyard: true,
-        efficient_model: "antigravity/gemini-3.8-flash",
-        capable_model: "antigravity/gemini-4-neon",
+        efficient_model: "antigravity/gemini-4-carbon",
+        capable_model: "anthropic/claude-opus-5-5",
         sensitivity: "balanced",
     },
     PresetSpec {
@@ -62,7 +62,7 @@ pub const PRESETS: &[PresetSpec] = &[
         cost_efficient: true,
         priority: "favor_cost",
         switchyard: false,
-        efficient_model: "antigravity/gemini-3.8-flash",
+        efficient_model: "antigravity/gemini-4-carbon",
         capable_model: "antigravity/gemini-4-neon",
         sensitivity: "balanced",
     },
@@ -72,7 +72,7 @@ pub const PRESETS: &[PresetSpec] = &[
         cost_efficient: false,
         priority: "throughput_only",
         switchyard: false,
-        efficient_model: "antigravity/gemini-3.8-flash",
+        efficient_model: "antigravity/gemini-4-carbon",
         capable_model: "antigravity/gemini-4-neon",
         sensitivity: "balanced",
     },
@@ -82,7 +82,7 @@ pub const PRESETS: &[PresetSpec] = &[
         cost_efficient: true,
         priority: "cost_only",
         switchyard: false,
-        efficient_model: "openai-codex/gpt-5.4-mini",
+        efficient_model: "openai-codex/gpt-6-luna",
         capable_model: "antigravity/gemini-4-neon",
         sensitivity: "frugal",
     },
@@ -92,7 +92,7 @@ pub const PRESETS: &[PresetSpec] = &[
         cost_efficient: true,
         priority: "favor_cost",
         switchyard: false,
-        efficient_model: "antigravity/gemini-3.8-flash",
+        efficient_model: "antigravity/gemini-4-carbon",
         capable_model: "anthropic/claude-opus-5-5",
         sensitivity: "quality",
     },
@@ -155,20 +155,6 @@ const CATALOG: &[CatalogEntry] = &[
         thinking: "high",
     },
     CatalogEntry {
-        model: "antigravity/claude-opus-5-5",
-        tier: "frontier",
-        pool: "antigravity-claude-gpt",
-        cost: 25.0,
-        thinking: "high",
-    },
-    CatalogEntry {
-        model: "cursor/claude-opus-5-5",
-        tier: "frontier",
-        pool: "cursor-third-party",
-        cost: 25.0,
-        thinking: "high",
-    },
-    CatalogEntry {
         model: "anthropic/claude-sonnet-5-5",
         tier: "strong",
         pool: "claude",
@@ -176,10 +162,10 @@ const CATALOG: &[CatalogEntry] = &[
         thinking: "high",
     },
     CatalogEntry {
-        model: "openai-codex/gpt-5.3-codex",
+        model: "openai-codex/gpt-6.1-sol",
         tier: "strong",
         pool: "codex",
-        cost: 15.0,
+        cost: 16.0,
         thinking: "high",
     },
     CatalogEntry {
@@ -190,30 +176,9 @@ const CATALOG: &[CatalogEntry] = &[
         thinking: "high",
     },
     CatalogEntry {
-        model: "antigravity/claude-sonnet-5-5",
-        tier: "strong",
-        pool: "antigravity-claude-gpt",
-        cost: 15.0,
-        thinking: "high",
-    },
-    CatalogEntry {
-        model: "cursor/grok-4.7",
-        tier: "strong",
-        pool: "cursor-third-party",
-        cost: 12.0,
-        thinking: "high",
-    },
-    CatalogEntry {
         model: "anthropic/claude-sonnet-5-5",
         tier: "balanced",
         pool: "claude",
-        cost: 15.0,
-        thinking: "medium",
-    },
-    CatalogEntry {
-        model: "openai-codex/gpt-5.3-codex",
-        tier: "balanced",
-        pool: "codex",
         cost: 15.0,
         thinking: "medium",
     },
@@ -225,70 +190,45 @@ const CATALOG: &[CatalogEntry] = &[
         thinking: "medium",
     },
     CatalogEntry {
-        model: "antigravity/gemini-4-argon",
+        model: "antigravity/gemini-4-carbon",
         tier: "balanced",
         pool: "antigravity-gemini",
         cost: 10.0,
         thinking: "medium",
     },
     CatalogEntry {
-        model: "antigravity/gpt-oss-120b",
-        tier: "balanced",
-        pool: "antigravity-claude-gpt",
-        cost: 8.0,
-        thinking: "medium",
-    },
-    CatalogEntry {
-        model: "cursor/composer-2.5",
-        tier: "balanced",
-        pool: "cursor",
-        cost: 6.0,
-        thinking: "medium",
-    },
-    CatalogEntry {
-        model: "anthropic/claude-haiku-4-5",
+        model: "anthropic/claude-haiku-5-5",
         tier: "fast",
         pool: "claude",
         cost: 5.0,
         thinking: "low",
     },
     CatalogEntry {
-        model: "openai-codex/gpt-5.4-mini",
+        model: "openai-codex/gpt-6-luna",
         tier: "fast",
         pool: "codex",
-        cost: 2.0,
+        cost: 8.0,
         thinking: "low",
     },
     CatalogEntry {
-        model: "antigravity/gemini-3.8-flash",
+        model: "antigravity/gemini-4-carbon",
         tier: "fast",
         pool: "antigravity-gemini",
-        cost: 3.0,
-        thinking: "low",
-    },
-    CatalogEntry {
-        model: "cursor/composer-2.5-fast",
-        tier: "fast",
-        pool: "cursor",
-        cost: 6.0,
+        cost: 10.0,
         thinking: "low",
     },
 ];
 
 const EFFICIENT_CHOICES: &[&str] = &[
-    "antigravity/gemini-3.8-flash",
-    "openai-codex/gpt-5.4-mini",
-    "anthropic/claude-haiku-4-5",
-    "cursor/composer-2.5",
-    "cursor/composer-2.5-fast",
+    "antigravity/gemini-4-carbon",
+    "openai-codex/gpt-6-luna",
+    "anthropic/claude-haiku-5-5",
 ];
 
 const CAPABLE_CHOICES: &[&str] = &[
     "antigravity/gemini-4-neon",
     "anthropic/claude-opus-5-5",
     "openai-codex/gpt-6.1-sol",
-    "antigravity/claude-opus-5-5",
-    "cursor/grok-4.7",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -944,28 +884,14 @@ impl RouterView {
         } else {
             90.0
         };
-        let snap = self.pools.iter().find(|p| p.pool == pool);
-        let cursor_total = pool
-            .starts_with("cursor")
-            .then(|| self.pools.iter().find(|p| p.pool == "cursor-total"))
-            .flatten();
-        if let Some(total) = cursor_total {
-            if total.circuit_open || total.used_percent >= limit {
-                return (false, 100.0, total.failure_ewma, total.latency_ms);
-            }
-        }
-        let extra_pressure = cursor_total.map_or(0.0, |t| t.used_percent);
-        match snap {
-            Some(p) => {
-                let pressure = p.used_percent.max(extra_pressure);
-                (
-                    !p.circuit_open && pressure < limit,
-                    pressure,
-                    p.failure_ewma,
-                    p.latency_ms,
-                )
-            }
-            None => (extra_pressure < limit, extra_pressure, 0.0, 0.0),
+        match self.pools.iter().find(|p| p.pool == pool) {
+            Some(p) => (
+                !p.circuit_open && p.used_percent < limit,
+                p.used_percent,
+                p.failure_ewma,
+                p.latency_ms,
+            ),
+            None => (true, 0.0, 0.0, 0.0),
         }
     }
 
@@ -1221,23 +1147,6 @@ fn build_pool_snapshots(
                         map.insert("antigravity-claude-gpt".to_string(), cg);
                     }
                 }
-                "cursor" => {
-                    for w in &p.windows {
-                        let lower = w.label.to_ascii_lowercase();
-                        let pool = if lower.contains("third") {
-                            "cursor-third-party"
-                        } else if lower.contains("total") {
-                            "cursor-total"
-                        } else if lower.contains("cursor") || lower.contains("composer") {
-                            "cursor"
-                        } else {
-                            "cursor-total"
-                        };
-                        map.entry(pool.to_string())
-                            .and_modify(|v| *v = v.max(w.used_percent))
-                            .or_insert(w.used_percent);
-                    }
-                }
                 _ => {}
             }
         }
@@ -1247,9 +1156,6 @@ fn build_pool_snapshots(
         "codex",
         "antigravity-gemini",
         "antigravity-claude-gpt",
-        "cursor-total",
-        "cursor",
-        "cursor-third-party",
     ];
     order
         .iter()
@@ -1386,8 +1292,8 @@ mod tests {
     fn catalog_lists_the_python_router_rows() {
         let has =
             |model: &str, tier: &str| CATALOG.iter().any(|c| c.model == model && c.tier == tier);
-        assert!(has("openai-codex/gpt-5.3-codex", "balanced"));
-        assert!(has("cursor/grok-4.7", "strong"));
+        assert!(has("openai-codex/gpt-6-luna", "balanced"));
+        assert!(has("antigravity/gemini-4-neon", "strong"));
         assert!(CATALOG.iter().all(|c| !c.model.contains("gpt-5.5")));
         assert!(CAPABLE_CHOICES.iter().all(|m| !m.contains("gpt-5.5")));
         assert_eq!(PRESETS[0].slug, "coding-agents");

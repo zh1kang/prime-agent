@@ -12,7 +12,7 @@ rework = { description = "The state after a rework verdict." }
 # Three model families so the reviewers don't share blind spots.
 [roles]
 reviewer-correctness = { model = "anthropic/claude-opus-5-5", thinking = "high" }
-reviewer-bugs = { model = "openai-codex/gpt-5.3-codex", thinking = "medium" }
+reviewer-bugs = { model = "openai-codex/gpt-6.1-sol", thinking = "medium" }
 reviewer-robustness = { model = "antigravity/gemini-4-neon", thinking = "medium" }
 
 [states.correctness]

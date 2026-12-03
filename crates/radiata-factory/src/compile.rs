@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::emit::Contract;
 use crate::load::{routed_slot, MACHINE_FILE};
-use crate::machine::{Agent, Diagnostic, Machine, Reference, State, Work};
+use crate::machine::{Agent, Diagnostic, Machine, State, Work};
 use crate::types::{self, check_value, record_names, Type};
 
 /// Compile `machine` with the params given at start.
@@ -28,6 +28,25 @@ use crate::types::{self, check_value, record_names, Type};
 pub fn compile(machine: &Machine, given: &Map<String, Value>) -> Result<Value, Vec<Diagnostic>> {
     let mut problems = Vec::new();
     let params = bind_params(machine, given, &mut problems);
+    assemble(machine, Some(params), problems)
+}
+
+/// Compile `machine` as a template, with no params bound: the spec a
+/// reader inspects (the factory page's diagram), whose prompts keep their
+/// param placeholders. It is never run: the executor needs every required
+/// param.
+///
+/// # Errors
+/// Returns a python file whose absolute path cannot be resolved.
+pub fn compile_template(machine: &Machine) -> Result<Value, Vec<Diagnostic>> {
+    assemble(machine, None, Vec::new())
+}
+
+fn assemble(
+    machine: &Machine,
+    params: Option<Map<String, Value>>,
+    mut problems: Vec<Diagnostic>,
+) -> Result<Value, Vec<Diagnostic>> {
     let mut states = Vec::new();
     for state in &machine.states {
         match compile_state(machine, state) {
@@ -40,7 +59,7 @@ pub fn compile(machine: &Machine, given: &Map<String, Value>) -> Result<Value, V
     }
     let mut spec = Map::new();
     spec.insert("run".to_string(), compile_run(machine));
-    if !params.is_empty() {
+    if let Some(params) = params.filter(|params| !params.is_empty()) {
         spec.insert("params".to_string(), Value::Object(params));
     }
     spec.insert("states".to_string(), Value::Array(states));
@@ -199,15 +218,11 @@ fn compile_state(machine: &Machine, state: &State) -> Result<Value, Diagnostic> 
             .inputs
             .iter()
             .map(|input| {
-                let kind = match &input.from {
-                    Reference::Port(selector) => machine
-                        .state(&selector.state)
-                        .and_then(|source| source.output(&selector.port))
-                        .map_or("json", |output| port_kind(&output.slot.ty)),
-                    Reference::Asset(_) => "text",
-                };
-                let mut binding =
-                    json!({"name": input.name, "type": kind, "from": input.from.to_string()});
+                let kind = machine
+                    .state(&input.state)
+                    .and_then(|source| source.output(&input.port))
+                    .map_or("json", |output| port_kind(&output.slot.ty));
+                let mut binding = json!({"name": input.name, "type": kind, "from": format!("{}.{}", input.state, input.port)});
                 if input.optional {
                     binding["optional"] = json!(true);
                 }

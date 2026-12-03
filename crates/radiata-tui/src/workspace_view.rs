@@ -1851,7 +1851,6 @@ impl WorkspaceView {
                             spec,
                             &crate::factory_view::DiagramRenderOptions {
                                 selected_state,
-                                live_nodes: None,
                                 max_width: Some(width.saturating_sub(2)),
                                 inherit_model: Some(host_model),
                             },

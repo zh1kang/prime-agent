@@ -331,7 +331,7 @@ fn an_announced_shutdown_reconnects_when_the_daemon_comes_back() {
         "the reattach reached the successor by durable id: {requests:?}"
     );
     assert!(
-        !all.contains("The Prime Agent daemon shut down while this window was attached"),
+        !all.contains("The radiata daemon shut down while this window was attached"),
         "the expiry row must not appear when the daemon came back:\n{all}"
     );
 }

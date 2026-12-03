@@ -18,7 +18,7 @@ sock = f"/tmp/pa-co-{os.getpid()}.sock"
 env = dict(os.environ, PA_CAPTAIN_HOME=str(hub), PRIME_AGENT_CODING_AGENT_DIR=str(hub), PA_CAPTAIN_NATIVE_HOME=str(native),
            PRIME_AGENT_DAEMON_SOCKET=str(temp / "socket"), PA_CAPTAIN_NATIVE_SOCKET=sock, DO_NOT_TRACK="1",
            PRIME_AGENT_FAUX_SCRIPT=json.dumps({"responses": ["Captain received the report."] * 20}))
-for key in ("PRIME_AGENT_KERNEL_PYTHON", "PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION"):
+for key in ("PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION"):
     env.pop(key, None)
 subprocess.check_call(["git", "-C", str(a), "init", "-q"])
 subprocess.check_call(["git", "-C", str(a), "-c", "user.name=Fixture", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "base"])

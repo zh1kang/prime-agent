@@ -21,13 +21,22 @@ from rlm.model_router import (
     available_providers,
     classify_task,
     format_captain_router_brief,
+    is_recognized_model,
     load_quota_snapshot,
     parse_quota_snapshot,
     pool_pressure,
     reset_router,
     route_model,
 )
-from test_factory import _ExecutorTestCase, async_test
+from test_factory import _VALIDATOR_PATCH, _ExecutorTestCase, async_test
+
+
+def setUpModule() -> None:
+    _VALIDATOR_PATCH.start()
+
+
+def tearDownModule() -> None:
+    _VALIDATOR_PATCH.stop()
 
 NOW = 1_763_860_000.0  # 2026-11-23T04:00:00Z
 RESET_SOON = "2026-11-23T08:00:00Z"
@@ -42,7 +51,8 @@ EXACT_PAUSE = (
     "your subscription to increase your limits. Resets in 4h52m9s."
 )
 
-# codexbar's real shape: null windows, split Cursor labels, Claude session/weekly, Codex weekly.
+# codexbar's real shape: null windows, Claude session/weekly, Codex weekly, and providers the
+# router does not route (Cursor, zai).
 CODEXBAR_FIXTURE = """[
   {"provider":"codex","source":"oauth","rateWindowLabels":{"secondary":"Weekly"},
    "usage":{"primary":null,
@@ -88,15 +98,14 @@ class ParseQuotaTest(unittest.TestCase):
         self.assertEqual(snapshot.error, None)
         self.assertAlmostEqual(pool_pressure(snapshot, "codex"), 100.0)
         self.assertAlmostEqual(pool_pressure(snapshot, "claude"), 96.0)
-        self.assertAlmostEqual(snapshot.pools["cursor-total"].used_percent, 17.3)
-        self.assertAlmostEqual(snapshot.pools["cursor"].used_percent, 1.5)
-        self.assertAlmostEqual(pool_pressure(snapshot, "cursor"), 17.3)
-        self.assertAlmostEqual(pool_pressure(snapshot, "cursor-third-party"), 100.0)
+        self.assertEqual(set(snapshot.pools), {"codex", "claude", "antigravity-gemini", "antigravity-claude-gpt"})
+        self.assertAlmostEqual(pool_pressure(snapshot, "cursor"), 0.0)
         # Unlabeled Antigravity windows apply to both of its pools.
         self.assertAlmostEqual(pool_pressure(snapshot, "antigravity-gemini"), 52.84)
         self.assertAlmostEqual(pool_pressure(snapshot, "antigravity-claude-gpt"), 52.84)
         self.assertNotIn("zai", snapshot.pools)
         self.assertIn("codex", snapshot.providers)
+        self.assertIn("cursor", snapshot.providers)
 
     def test_antigravity_extra_windows_split_gemini_from_claude_gpt(self) -> None:
         snapshot = parse_quota_snapshot([SPLIT_ANTIGRAVITY], now=NOW)
@@ -218,7 +227,7 @@ class ClassifyTaskTest(unittest.TestCase):
 
 class RouteDecisionTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.available = _providers("claude", "codex", "antigravity", "cursor")
+        self.available = _providers("claude", "codex", "antigravity")
 
     def _snapshot(self, pools: dict[str, float]) -> QuotaSnapshot:
         rows = []
@@ -228,18 +237,12 @@ class RouteDecisionTest(unittest.TestCase):
                 "codex": "codex",
                 "antigravity-gemini": "antigravity",
                 "antigravity-claude-gpt": "antigravity",
-                "cursor": "cursor",
-                "cursor-total": "cursor",
-                "cursor-third-party": "cursor",
             }[pool]
             label = {
                 "claude": "Weekly",
                 "codex": "Weekly",
                 "antigravity-gemini": "Gemini weekly",
                 "antigravity-claude-gpt": "Claude/GPT weekly",
-                "cursor": "Cursor",
-                "cursor-total": "Total",
-                "cursor-third-party": "Third Party",
             }[pool]
             rows.append(
                 {
@@ -274,14 +277,14 @@ class RouteDecisionTest(unittest.TestCase):
             prompt="fix the typo in the readme",
             state_id="docs",
             pinned_model="anthropic/claude-opus-5-5",
-            snapshot=self._snapshot({"claude": 92, "codex": 5, "antigravity-gemini": 4, "cursor": 3}),
+            snapshot=self._snapshot({"claude": 92, "codex": 5, "antigravity-gemini": 4}),
             available=self.available,
             now=NOW,
         )
         self.assertTrue(decision.rerouted)
         self.assertNotEqual(decision.model, "anthropic/claude-opus-5-5")
         self.assertEqual(decision.tier, "fast")
-        self.assertEqual(decision.model, "openai-codex/gpt-5.4-mini")
+        self.assertEqual(decision.model, "openai-codex/gpt-6-luna")
         self.assertIn("claude", decision.reset_hint)
 
     def test_hard_threshold_reroutes_frontier_work(self) -> None:
@@ -329,13 +332,13 @@ class RouteDecisionTest(unittest.TestCase):
             prompt="fix the typo in the readme",
             state_id="docs",
             attempt=2,
-            pinned_model="antigravity/gemini-3.8-flash",
-            snapshot=self._snapshot({"antigravity-gemini": 10, "codex": 1, "claude": 1}),
+            pinned_model="anthropic/claude-haiku-5-5",
+            snapshot=self._snapshot({"claude": 10, "codex": 1, "antigravity-gemini": 1}),
             available=self.available,
             now=NOW,
         )
         self.assertEqual(decision.tier, "balanced")
-        self.assertEqual(decision.model, "antigravity/gemini-4-argon")
+        self.assertEqual(decision.model, "anthropic/claude-sonnet-5-5")
 
     def test_open_circuit_skips_the_pool_until_cooldown(self) -> None:
         home = TemporaryDirectory()
@@ -384,20 +387,14 @@ RATE_WAIT = model_router.RATE_LIMIT_COOLDOWN_SECONDS
 
 
 class PinnedTierAndQuotaAwareTest(unittest.TestCase):
-    def test_a_model_with_no_thinking_levels_is_routed_with_thinking_off(self) -> None:
-        # A spawn refuses a thinking level its model does not list; Cursor's
-        # composer models list none.
-        levels = {c.model: c.thinking for c in model_router.CATALOG if c.model.startswith("cursor/composer-")}
-        self.assertEqual(levels, {"cursor/composer-2.5": "off", "cursor/composer-2.5-fast": "off"})
-
     def setUp(self) -> None:
-        self.available = _providers("claude", "codex", "antigravity", "cursor")
+        self.available = _providers("claude", "codex", "antigravity")
 
     def _snapshot(self, pools: dict[str, float]) -> QuotaSnapshot:
         return RouteDecisionTest._snapshot(self, pools)  # type: ignore[arg-type]
 
     def test_exhausted_frontier_pin_keeps_its_tier_on_balanced_work(self) -> None:
-        snapshot = self._snapshot({"codex": 99, "claude": 10, "antigravity-gemini": 10, "cursor": 5})
+        snapshot = self._snapshot({"codex": 99, "claude": 10, "antigravity-gemini": 10})
         admission = route_model(
             prompt="Add the parser.",
             state_id="implement",
@@ -411,7 +408,7 @@ class PinnedTierAndQuotaAwareTest(unittest.TestCase):
         self.assertEqual(admission.model, "antigravity/gemini-4-neon")
         self.assertEqual(admission.thinking, "high")
 
-        healthy = self._snapshot({"codex": 10, "claude": 10, "antigravity-gemini": 10, "cursor": 5})
+        healthy = self._snapshot({"codex": 10, "claude": 10, "antigravity-gemini": 10})
         after_failure = route_model(
             prompt="Add the parser.",
             state_id="implement",
@@ -422,7 +419,7 @@ class PinnedTierAndQuotaAwareTest(unittest.TestCase):
             now=NOW,
         )
         self.assertEqual(after_failure.tier, "frontier")
-        self.assertNotEqual(after_failure.model, "cursor/composer-2.5")
+        self.assertNotEqual(after_failure.model, "openai-codex/gpt-6-luna")
         self.assertEqual(after_failure.model, "antigravity/gemini-4-neon")
 
     def test_soft_steering_may_still_move_a_pin_to_a_cheaper_tier(self) -> None:
@@ -430,7 +427,7 @@ class PinnedTierAndQuotaAwareTest(unittest.TestCase):
             prompt="Add the parser.",
             state_id="implement",
             pinned_model="openai-codex/gpt-6.1-sol",
-            snapshot=self._snapshot({"codex": 93, "claude": 10, "antigravity-gemini": 10, "cursor": 5}),
+            snapshot=self._snapshot({"codex": 93, "claude": 10, "antigravity-gemini": 10}),
             available=self.available,
             now=NOW,
         )
@@ -440,9 +437,43 @@ class PinnedTierAndQuotaAwareTest(unittest.TestCase):
     def test_catalog_never_includes_gpt_5_5(self) -> None:
         self.assertTrue(all("gpt-5.5" not in c.model for c in model_router.CATALOG))
 
+    def test_catalog_routes_only_to_claude_codex_and_antigravity(self) -> None:
+        self.assertEqual({c.provider for c in model_router.CATALOG}, {"claude", "codex", "antigravity"})
+        self.assertEqual({c.pool for c in model_router.CATALOG}, {"claude", "codex", "antigravity-gemini"})
+        prefixes = {c.model.split("/")[0] for c in model_router.CATALOG}
+        self.assertEqual(prefixes, {"anthropic", "openai-codex", "antigravity"})
+        for tier in model_router.TIERS:
+            self.assertEqual(
+                {c.provider for c in model_router.CATALOG if c.tier == tier},
+                {"claude", "codex", "antigravity"},
+                tier,
+            )
+
+    def test_a_cursor_model_is_not_a_router_model(self) -> None:
+        for model in ("cursor/composer-2.5", "cursor-cli/claude-opus-5-5"):
+            self.assertFalse(is_recognized_model(model), model)
+            self.assertIsNone(model_router.pool_is_hard_exhausted(model, snapshot=QuotaSnapshot.empty(now=NOW), health={}))
+        with TemporaryDirectory() as tmp:
+            env = {"PA_ROUTER_HOME": tmp, "PA_MODEL_ROUTER": "1", "PA_ROUTER_PROVIDERS": "claude,codex,antigravity"}
+            with patch.dict(os.environ, env, clear=False):
+                reset_router()
+                self.addCleanup(reset_router)
+                decision = model_router.admission_decision(
+                    prompt="fix the typo in the readme",
+                    state_id="docs",
+                    role=None,
+                    specialist=None,
+                    attempt=2,
+                    pinned_model="cursor/composer-2.5",
+                    pinned_thinking=None,
+                )
+                self.assertIsNone(decision)
+                model_router.note_provider_success("cursor/composer-2.5", 50, now=NOW)
+                self.assertEqual(model_router.get_router().health, {})
+
     def test_quota_aware_prefers_headroom_before_cost(self) -> None:
         snapshot = self._snapshot(
-            {"codex": 60, "claude": 5, "antigravity-gemini": 70, "antigravity-claude-gpt": 70, "cursor": 80}
+            {"codex": 60, "claude": 5, "antigravity-gemini": 70, "antigravity-claude-gpt": 70}
         )
         decision = route_model(
             prompt="Add the parser.",
@@ -461,7 +492,7 @@ class PinnedTierAndQuotaAwareTest(unittest.TestCase):
             now=NOW,
             routing_profile=model_router.RoutingProfile(provider_priority="favor_cost"),
         )
-        self.assertEqual(cheapest.model, "cursor/composer-2.5")
+        self.assertEqual(cheapest.model, "openai-codex/gpt-6-luna")
 
 
 class ProviderHealthTest(unittest.TestCase):
@@ -542,9 +573,9 @@ class ProviderHealthTest(unittest.TestCase):
             # Both loaded an empty file; each writes a different pool afterwards.
             factory_side.record_failure("claude", "quota exceeded", now=NOW, reset_at=NOW + 3600)
             captain_side.record_failure("codex", "429 rate limit reached", now=NOW)
-            factory_side.record_success("cursor", 250, now=NOW)
+            factory_side.record_success("antigravity-gemini", 250, now=NOW)
             stored = json.loads((home / "router-health.json").read_text(encoding="utf-8"))
-            self.assertEqual(set(stored["pools"]), {"claude", "codex", "cursor"})
+            self.assertEqual(set(stored["pools"]), {"claude", "codex", "antigravity-gemini"})
             self.assertEqual(stored["pools"]["claude"]["open_until"], NOW + 3600)
             self.assertEqual(stored["pools"]["codex"]["last_kind"], "rate_limit")
             self.assertTrue((home / "router-health.lock").exists())
@@ -644,7 +675,7 @@ class BriefTest(unittest.TestCase):
         snapshot = parse_quota_snapshot(CODEXBAR_FIXTURE, now=NOW)
         text = format_captain_router_brief(
             snapshot=snapshot,
-            available=_providers("claude", "codex", "antigravity", "cursor"),
+            available=_providers("claude", "codex", "antigravity"),
             health={},
             now=NOW,
             spend_usd=12.5,
@@ -655,17 +686,18 @@ class BriefTest(unittest.TestCase):
         self.assertIn("soft", text)
         self.assertIn("codex 100% used", text)
         self.assertIn("HARD", text)
-        self.assertIn("cursor-third-party 100% used", text)
+        self.assertIn("antigravity-gemini 53% used", text)
+        self.assertNotIn("cursor", text)
         self.assertIn("frontier: antigravity/gemini-4-neon high", text)
-        self.assertIn("fast: antigravity/gemini-3.8-flash low", text)
+        self.assertIn("fast: antigravity/gemini-4-carbon low", text)
         self.assertIn("Project spend: $12.50 (in 1000, out 250).", text)
         self.assertIn("Reserve frontier", text)
 
 
 class AvailabilityTest(unittest.TestCase):
     def test_provider_override_replaces_detection(self) -> None:
-        with patch.dict(os.environ, {"PA_ROUTER_PROVIDERS": "codex, cursor"}, clear=False):
-            self.assertEqual(available_providers(), {"codex", "cursor"})
+        with patch.dict(os.environ, {"PA_ROUTER_PROVIDERS": "codex, antigravity"}, clear=False):
+            self.assertEqual(available_providers(), {"codex", "antigravity"})
         with patch.dict(os.environ, {"PA_ROUTER_PROVIDERS": ""}, clear=False):
             self.assertEqual(available_providers(), set())
 
@@ -1010,18 +1042,25 @@ class RouterFactoryTest(_ExecutorTestCase):
 
     @async_test
     async def test_unrecognized_models_pause_exactly_as_before(self) -> None:
+        await self._assert_pauses_without_a_reroute("pi/test-model")
+
+    @async_test
+    async def test_a_cursor_pin_pauses_like_any_unrecognized_model(self) -> None:
+        await self._assert_pauses_without_a_reroute("cursor/composer-2.5")
+
+    async def _assert_pauses_without_a_reroute(self, model: str) -> None:
         home = TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self._isolate(
             {
                 "PA_ROUTER_HOME": home.name,
                 "PA_MODEL_ROUTER": "1",
-                "PA_ROUTER_PROVIDERS": "antigravity,codex,claude,cursor",
+                "PA_ROUTER_PROVIDERS": "antigravity,codex,claude",
                 "PA_ROUTER_QUOTA_JSON": self._quota(gemini=0, claude_gpt=0, codex=0),
                 "PA_CODEXBAR_BIN": "none",
             }
         )
-        self._machine("pi/test-model", prompt="Design.")
+        self._machine(model, prompt="Design.")
         self.host.outcomes["design"] = {"status": "done", "answer": QUOTA_ANSWER}
         started = await self.start()
         await self.executor._runs[started["run_id"]].task
@@ -1030,16 +1069,17 @@ class RouterFactoryTest(_ExecutorTestCase):
         self.assertEqual(status["pause_reason"], EXACT_PAUSE)
         self.assertEqual(
             [call["kwargs"].get("model") for call in self.host.spawn_calls("design")],
-            ["pi/test-model"],
+            [model],
         )
+        self.assertNotIn("model_rerouted", [event["kind"] for event in status["events"]])
 
 
 class RampRouterV2Tests(unittest.TestCase):
     def test_switchyard_pair_enforces_2x_output_cost_gate(self) -> None:
         self.assertIsNone(
             model_router.validate_switchyard_pair(
-                "antigravity/gemini-3.8-flash",
-                "antigravity/gemini-4-neon",
+                "antigravity/gemini-4-carbon",
+                "anthropic/claude-opus-5-5",
             )
         )
         same_err = model_router.validate_switchyard_pair(
@@ -1048,7 +1088,7 @@ class RampRouterV2Tests(unittest.TestCase):
         )
         self.assertIsNotNone(same_err)
         narrow_err = model_router.validate_switchyard_pair(
-            "antigravity/gemini-4-argon",
+            "antigravity/gemini-4-carbon",
             "antigravity/gemini-4-neon",
         )
         self.assertIsNotNone(narrow_err)
@@ -1060,21 +1100,21 @@ class RampRouterV2Tests(unittest.TestCase):
         fast_pick = model_router.route_model(
             prompt="Fix typo and format changelog",
             snapshot=snap,
-            available={"antigravity", "claude", "codex", "cursor"},
+            available={"antigravity", "claude", "codex"},
             now=1000.0,
             routing_profile=preset,
         )
-        self.assertEqual(fast_pick.model, "antigravity/gemini-3.8-flash")
+        self.assertEqual(fast_pick.model, "antigravity/gemini-4-carbon")
         self.assertIn("switchyard", fast_pick.reason)
 
         frontier_pick = model_router.route_model(
             prompt="Security audit and architecture threat model",
             snapshot=snap,
-            available={"antigravity", "claude", "codex", "cursor"},
+            available={"antigravity", "claude", "codex"},
             now=1000.0,
             routing_profile=preset,
         )
-        self.assertEqual(frontier_pick.model, "antigravity/gemini-4-neon")
+        self.assertEqual(frontier_pick.model, "anthropic/claude-opus-5-5")
         self.assertIn("capable", frontier_pick.reason)
 
     def test_throughput_only_priority_prefers_lower_latency_pool(self) -> None:
@@ -1093,7 +1133,7 @@ class RampRouterV2Tests(unittest.TestCase):
             now=1000.0,
             routing_profile=model_router.ROUTING_PRESETS["low-latency"],
         )
-        self.assertEqual(decision.model, "antigravity/gemini-3.8-flash")
+        self.assertEqual(decision.model, "antigravity/gemini-4-carbon")
 
     def test_load_routing_profile_reads_ramp_schema_json(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -1106,7 +1146,7 @@ class RampRouterV2Tests(unittest.TestCase):
                         "provider_routing_preference": "favor_cost",
                         "switchyard_routing_enabled": True,
                         "switchyard_settings": {
-                            "efficient_model": "openai-codex/gpt-5.4-mini",
+                            "efficient_model": "anthropic/claude-haiku-5-5",
                             "capable_model": "antigravity/gemini-4-neon",
                             "sensitivity_config_name": "frugal",
                         },
@@ -1118,7 +1158,7 @@ class RampRouterV2Tests(unittest.TestCase):
             self.assertEqual(profile.label, "My Ramp Profile")
             self.assertEqual(profile.provider_priority, "favor_cost")
             self.assertTrue(profile.switchyard.enabled)
-            self.assertEqual(profile.switchyard.efficient_model, "openai-codex/gpt-5.4-mini")
+            self.assertEqual(profile.switchyard.efficient_model, "anthropic/claude-haiku-5-5")
             self.assertEqual(profile.switchyard.sensitivity, "frugal")
 
     def test_detect_ramp_router_gateway_finds_env_or_receipt(self) -> None:

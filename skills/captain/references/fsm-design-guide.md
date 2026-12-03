@@ -25,7 +25,6 @@ three delegate calls twice, write a machine.
   prompts/*.md                   # agent prompts; prompts/_context.md is prepended to every agent state
   nodes/*.py                     # Python states
   rubrics/*.toml                 # optional: [[rule]] id, check, default
-  assets/<path>                  # optional: files an input reads as text ("assets/spec.md")
   modules/<alias>/               # copied by factory-add-module; never edit by hand
   modules.lock                   # module versions, written by factory-add-module
   captain.toml                   # ignored for project factories (they always count as writers)
@@ -64,7 +63,7 @@ required text param.
 ```toml
 [roles]
 fast   = { model = "antigravity/gemini-4-neon", thinking = "low" }
-coder  = { model = "openai-codex/gpt-5.3-codex", thinking = "high" }
+coder  = { model = "openai-codex/gpt-6.1-sol", thinking = "high" }
 judge  = { model = "anthropic/claude-opus-5-5", thinking = "max" }
 
 [types.verdict]                    # a record type, used as an output type by name
@@ -90,7 +89,7 @@ output (`"text?"`); an input reading an optional output must be optional too.
 | `entry = true` | an entry state (at least one). All its inputs must be optional (`?`) |
 | `agent = { prompt, role?, model?, thinking?, name?, rubric? }` | an agent state |
 | `kind = "python"` + `run = "nodes/<file>.py:<fn>"` | a Python state (no `agent`) |
-| `inputs = { port = "<state>.<output>" }` | bind upstream outputs; suffix `?` for optional (`"review.verdict?"`); `"assets/<path>"` reads a file |
+| `inputs = { port = "<state>.<output>" }` | bind upstream outputs; suffix `?` for optional (`"review.verdict?"`) |
 | `outputs = { port = "<type>" }` | typed outputs the state must produce |
 | `next = "s"` or `next = ["a", "b"]` | unconditional successor; a list fans out in parallel |
 | `route = { on = "<output>[.<field>]", <value> = "<state>", ... }` | switch on one enum or bool output; every value needs an arm (bool arms: `true`, `false`) |
@@ -208,9 +207,9 @@ budget_usd = 25.0
 
 [roles]
 planner = { model = "anthropic/claude-opus-5-5", thinking = "high" }
-coder = { model = "openai-codex/gpt-5.3-codex", thinking = "high" }
+coder = { model = "openai-codex/gpt-6.1-sol", thinking = "high" }
 rev-a = { model = "anthropic/claude-opus-5-5", thinking = "high" }
-rev-b = { model = "openai-codex/gpt-5.3-codex", thinking = "high" }
+rev-b = { model = "openai-codex/gpt-6.1-sol", thinking = "high" }
 rev-c = { model = "antigravity/gemini-4-neon", thinking = "high" }
 
 [states.plan]
@@ -304,7 +303,7 @@ budget_tokens = 2000000
 [roles]
 fast = { model = "antigravity/gemini-4-neon", thinking = "low" }
 deep = { model = "anthropic/claude-opus-5-5", thinking = "max" }
-coder = { model = "openai-codex/gpt-5.3-codex", thinking = "high" }
+coder = { model = "openai-codex/gpt-6.1-sol", thinking = "high" }
 
 [types.triage]
 tier = "enum(fast, deep, multi)"
@@ -369,7 +368,7 @@ question = { type = "text" }
 
 [roles]
 opus = { model = "anthropic/claude-opus-5-5", thinking = "high" }
-codex = { model = "openai-codex/gpt-5.3-codex", thinking = "high" }
+codex = { model = "openai-codex/gpt-6.1-sol", thinking = "high" }
 neon = { model = "antigravity/gemini-4-neon", thinking = "high" }
 
 [types.vote]
@@ -435,10 +434,10 @@ experiment_command = { type = "text", default = "python -m experiments.run" }
 budget = "3h"
 
 [roles]
-coder = { model = "openai-codex/gpt-5.3-codex", thinking = "high" }
+coder = { model = "openai-codex/gpt-6.1-sol", thinking = "high" }
 numerics = { model = "anthropic/claude-opus-5-5", thinking = "high" }
-leakage = { model = "openai-codex/gpt-5.3-codex", thinking = "high" }
-robust = { model = "antigravity/gemini-4-argon", thinking = "high" }
+leakage = { model = "openai-codex/gpt-6.1-sol", thinking = "high" }
+robust = { model = "antigravity/gemini-4-carbon", thinking = "high" }
 
 [states.implement]
 entry = true
@@ -515,7 +514,7 @@ scope = { type = "text", default = "the current branch's changes" }
 [roles]
 security = { model = "anthropic/claude-opus-5-5", thinking = "high" }
 perf = { model = "antigravity/gemini-4-neon", thinking = "medium" }
-correct = { model = "openai-codex/gpt-5.3-codex", thinking = "high" }
+correct = { model = "openai-codex/gpt-6.1-sol", thinking = "high" }
 
 [states.start]
 entry = true
@@ -563,8 +562,8 @@ max_parallel = 6
 
 [roles]
 planner = { model = "anthropic/claude-opus-5-5", thinking = "high" }
-writer = { model = "openai-codex/gpt-5.3-codex", thinking = "medium" }
-reviewer = { model = "antigravity/gemini-4-argon", thinking = "high" }
+writer = { model = "openai-codex/gpt-6.1-sol", thinking = "medium" }
+reviewer = { model = "antigravity/gemini-4-carbon", thinking = "high" }
 
 [states.plan-shards]
 entry = true

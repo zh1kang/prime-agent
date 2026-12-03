@@ -185,7 +185,11 @@ fn family_price(key: &str) -> Option<ModelCost> {
     let claude = key.starts_with("claude");
     let table = if starts(&["gemini-4-neon", "gemini-pro-orchestrator-neon"]) {
         (2.5, 15.0, 0.25, 0.0)
-    } else if starts(&["gemini-4-argon", "gemini-pro-orchestrator-g1-pro"]) {
+    } else if starts(&[
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-pro-orchestrator-g1-pro",
+    ]) {
         (1.25, 10.0, 0.125, 0.0)
     } else if starts(&["gemini-4-hydrogen"]) {
         (0.5, 3.0, 0.05, 0.0)

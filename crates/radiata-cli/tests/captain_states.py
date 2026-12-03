@@ -46,7 +46,7 @@ env = dict(os.environ, PA_CAPTAIN_HOME=str(hub), PRIME_AGENT_CODING_AGENT_DIR=st
            PRIME_AGENT_DAEMON_SOCKET=str(temp / "socket"), PA_CAPTAIN_NATIVE_SOCKET=SOCK,
            DO_NOT_TRACK="1", PATH=str(mock) + ":" + os.environ["PATH"],
            PRIME_AGENT_FAUX_SCRIPT=json.dumps({"responses": ["Captain received the report."] * 12}))
-for key in ("PRIME_AGENT_KERNEL_PYTHON", "PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION"):
+for key in ("PA_CAPTAIN_ACTOR", "PA_CAPTAIN_SESSION"):
     env.pop(key, None)
 
 

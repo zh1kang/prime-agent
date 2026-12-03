@@ -139,6 +139,14 @@ pub(crate) fn shell_rows(agent_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// The rows of the shells assigned to `session_id` (see [`shell_rows`]).
+pub(crate) fn session_shell_rows(agent_dir: &Path, session_id: &str) -> Vec<Value> {
+    shell_rows(agent_dir)
+        .into_iter()
+        .filter(|row| row.get("sessionId").and_then(Value::as_str) == Some(session_id))
+        .collect()
+}
+
 /// Whether a persistent shell assigned to `session_id` still runs.
 pub(crate) fn session_has_live_shell(agent_dir: &Path, session_id: &str) -> bool {
     registered_shells(agent_dir)
@@ -161,12 +169,9 @@ pub(crate) fn finished_persistent_shells(
     agent_dir: &Path,
     session_id: &str,
 ) -> Vec<FinishedPersistentShell> {
-    shell_rows(agent_dir)
+    session_shell_rows(agent_dir, session_id)
         .into_iter()
         .filter_map(|row| {
-            if row.get("sessionId").and_then(Value::as_str) != Some(session_id) {
-                return None;
-            }
             if row.get("status").and_then(Value::as_str) != Some("finished") {
                 return None;
             }
@@ -314,13 +319,13 @@ pub(crate) async fn respond(
 }
 
 #[cfg(all(test, unix))]
-mod test_support {
+pub(crate) mod test_support {
     use std::path::Path;
     use std::process::{Child, Command};
 
     /// A setsid'd `sleep` registered in `agent_dir`'s persistent-shell home,
     /// assigned to `session_id`, under `start_id` (`None`: its real start identity).
-    pub(super) fn registered_sleeper(
+    pub(crate) fn registered_sleeper(
         agent_dir: &Path,
         session_id: &str,
         start_id: Option<&str>,

@@ -206,7 +206,7 @@ impl SessionUi {
         let session_for_update = active_session_id.clone();
         let tx = self.bash_updates.clone();
         tokio::spawn(async move {
-            if let Ok(data) = client
+            let data = match client
                 .request_ok(DaemonCommand::ListKernelBash {
                     id: None,
                     active_session_id,
@@ -214,12 +214,20 @@ impl SessionUi {
                 })
                 .await
             {
-                let _ = tx.send(BashActivityUpdate::List {
-                    session: session_for_update,
-                    epoch,
-                    data,
-                });
-            }
+                Ok(data) => data,
+                // The kernel owns its registry in memory: a session whose kernel is gone
+                // runs none of the listed shells any more.
+                Err(error) if crate::daemon_client::is_kernel_not_running(&error) => {
+                    serde_json::json!({"activities": []})
+                }
+                // Any other failure proves nothing: the last list stays.
+                Err(_) => return,
+            };
+            let _ = tx.send(BashActivityUpdate::List {
+                session: session_for_update,
+                epoch,
+                data,
+            });
         });
     }
 

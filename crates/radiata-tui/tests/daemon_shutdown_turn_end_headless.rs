@@ -353,7 +353,7 @@ fn a_turn_settling_with_the_shutdown_does_not_stall_the_recovery() {
         "the reattach reached the successor by durable id: {requests:?}"
     );
     assert!(
-        !all.contains("The Prime Agent daemon shut down while this window was attached"),
+        !all.contains("The radiata daemon shut down while this window was attached"),
         "the expiry row must not appear when the daemon came back:\n{all}"
     );
 }

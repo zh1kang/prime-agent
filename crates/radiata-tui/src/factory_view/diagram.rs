@@ -80,8 +80,6 @@ pub struct FactoryTransition {
     pub from: Vec<String>,
     pub to: String,
     pub when: Option<String>,
-    /// Display text, separate from the full guard used to match fired edges.
-    pub label: Option<String>,
 }
 
 impl FactoryTransition {
@@ -106,18 +104,6 @@ impl FactoryTransition {
                 .and_then(format_guard)
                 .map(|guard| scrubbed(&guard))
                 .filter(|guard| !guard.is_empty()),
-            label: value.get("when").and_then(|when| {
-                let guard = format_guard(when)?;
-                let label = if when.get("op").and_then(Value::as_str).unwrap_or("eq") == "eq" {
-                    when.get("value").and_then(|value| match value {
-                        Value::String(text) => Some(text.clone()),
-                        _ => serde_json::to_string(value).ok(),
-                    })
-                } else {
-                    None
-                };
-                Some(scrubbed(&label.unwrap_or(guard)))
-            }),
         })
     }
 
@@ -192,12 +178,11 @@ impl FactoryEdge {
 pub struct FactoryInstance {
     pub status: String,
     pub child: Option<String>,
-    /// The model the router picked, on a step that names the router.
-    pub routed_model: Option<String>,
+    /// The entry the instance belongs to and its index in it (a foreach
+    /// fans one entry out to many instances).
+    pub entry: u64,
+    pub index: u64,
 }
-
-/// The role model a factory step names to let the model router pick its model at spawn time.
-pub(crate) const ROUTER_MODEL: &str = "router";
 
 /// One live node's runtime state (the `status()` node shape, compact
 /// lane). `running`/`queued` are the kernel's per-stage agent counts —
@@ -252,10 +237,14 @@ impl FactoryNodeState {
                                     .and_then(Value::as_str)
                                     .filter(|child| !child.is_empty())
                                     .map(str::to_string),
-                                routed_model: get_either(instance, "routed_model", "routedModel")
-                                    .and_then(Value::as_str)
-                                    .map(scrubbed)
-                                    .filter(|model| !model.is_empty()),
+                                entry: instance
+                                    .get("entry")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or_default(),
+                                index: instance
+                                    .get("index")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or_default(),
                             })
                         })
                         .collect()
@@ -281,14 +270,6 @@ impl FactoryNodeState {
                 .collect::<Vec<_>>()
                 .join(",")
         )
-    }
-
-    /// The model the router picked for the latest instance that has one.
-    pub fn routed_model(&self) -> Option<&str> {
-        self.instances
-            .iter()
-            .rev()
-            .find_map(|instance| instance.routed_model.as_deref())
     }
 
     /// The state's latest spawned child: the last instance row (report
@@ -448,38 +429,6 @@ pub fn run_state_color(state: Option<&str>) -> ThemeColor {
         _ => ThemeColor::Muted,
     }
 }
-/// The connector marker for one transition row: the last edge under a
-/// source uses the elbow (`└`), joins use the crossbar (`╪`), and a back
-/// edge (re-entry, a target earlier in the machine's declared order)
-/// carries the return marker (`↩`).
-#[must_use]
-pub fn edge_marker(
-    transition: &FactoryTransition,
-    order: &[&str],
-    position: impl Fn(&str) -> Option<usize>,
-) -> (&'static str, ThemeColor) {
-    let back_edge = position(&transition.to)
-        .zip(transition.from.first().map(String::as_str))
-        .is_some_and(|(target, source)| {
-            position(source).is_some_and(|source_position| target < source_position)
-        });
-    let color = if back_edge {
-        ThemeColor::Muted
-    } else {
-        ThemeColor::BorderMuted
-    };
-    let marker = if transition.from.len() > 1 {
-        "├╪"
-    } else if back_edge {
-        "├↩"
-    } else if order.last().is_some_and(|last| *last == transition.from[0]) {
-        "└"
-    } else {
-        "├"
-    };
-    (marker, color)
-}
-
 /// The compact guard rendering: `verdict.approved eq false`.
 #[must_use]
 pub fn format_guard(when: &Value) -> Option<String> {

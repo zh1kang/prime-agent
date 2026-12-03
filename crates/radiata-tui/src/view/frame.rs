@@ -17,6 +17,9 @@ impl AgentView {
     /// Compose the fullscreen frame: top bar, transcript window, dock —
     /// exactly `height` rows.
     pub fn render_frame(&mut self, width: usize, height: usize) -> Vec<Line> {
+        if self.terminal_rows != height as u16 {
+            self.set_terminal_rows(height as u16);
+        }
         // The fullscreen compose forces image components to their textual fallback: re-emitting
         // an image placement each repaint would corrupt the display.
         let frame = crate::image_component::with_fullscreen_image_fallback(|| {
@@ -59,6 +62,18 @@ impl AgentView {
                 self.apply_frame_selection(&mut frame, 0, width);
                 return frame;
             }
+            // The machines and run pages claim the main area under the top bar (the agents-view
+            // precedent: full-height layout, no empty transcript band above the page).
+            Some(Overlay::Library(page)) => {
+                page.set_viewport_rows(height.saturating_sub(1));
+                let rows = page.render(&self.theme, width, kb);
+                return self.full_height_page(rows, width, height);
+            }
+            Some(Overlay::Factory { run, .. }) => {
+                run.set_viewport_rows(height.saturating_sub(1));
+                let rows = run.render(&self.theme, width, kb);
+                return self.full_height_page(rows, width, height);
+            }
             Some(Overlay::ModelPicker(picker)) if self.modal_backdrop.is_some() => {
                 // A machine-editor or Captain pick floats over its page instead of the chat.
                 let page_rows = if full_page {
@@ -85,8 +100,7 @@ impl AgentView {
                 self.click.record_picker(PickerClickSurface {
                     dock_row: pane_row + card_top + 1,
                     chrome_rows: MODEL_PICKER_CHROME_ROWS
-                        + usize::from(picker.header().is_some())
-                        + usize::from(picker.has_scoped_models()),
+                        + usize::from(picker.header().is_some()),
                     items: picker.filtered_window(),
                     kind: PickerKind::Model,
                 });
@@ -117,20 +131,6 @@ impl AgentView {
             }
             Some(Overlay::Mcp(mcp_view)) => {
                 dock.extend(mcp_view.render(&self.theme, width, kb));
-                Some(dock)
-            }
-            Some(Overlay::Factory(factory_view)) => {
-                dock.extend(factory_view.render(&self.theme, width, kb));
-                Some(dock)
-            }
-            Some(Overlay::Library(library_view)) => {
-                // Front cropping may remove the prompt context, but must leave the library
-                // window intact above the speed footer.
-                let library_rows = height
-                    .saturating_sub(FULLSCREEN_MIN_TRANSCRIPT_ROWS)
-                    .saturating_sub(usize::from(self.chrome.speed_text.is_some()))
-                    .min(info_viewport_rows);
-                dock.extend(library_view.render(&self.theme, width, kb, library_rows));
                 Some(dock)
             }
             Some(Overlay::Captain(panel)) => {
@@ -308,7 +308,10 @@ impl AgentView {
         // revalidated against THIS frame's click surface.
         if let Some((row, col)) = self.hover_pos {
             match self.click_target_at(row, col) {
-                Some(click::ClickAction::ToggleCardExpansion(_)) => {
+                Some(
+                    click::ClickAction::ToggleCardExpansion(_)
+                    | click::ClickAction::ToggleEditDiffs(_),
+                ) => {
                     if let Some(line) = frame.get_mut(row) {
                         apply_hover_affordance(line, &self.theme);
                     }
@@ -371,6 +374,26 @@ impl AgentView {
             let covered = toasts.len().min(window_height);
             self.click.mask_rows(top_rows, top_rows + covered);
         }
+        frame
+    }
+
+    /// A full-height page's frame: the top bar, then the page's rows, padded to `height`.
+    fn full_height_page(&mut self, rows: Vec<Line>, width: usize, height: usize) -> Vec<Line> {
+        let mut frame = Vec::with_capacity(height);
+        frame.push(pad_row(
+            render_top_bar(&self.chrome, &self.theme, width),
+            width,
+        ));
+        frame.extend(
+            rows.into_iter()
+                .take(height.saturating_sub(1))
+                .map(|line| pad_row(line, width)),
+        );
+        while frame.len() < height {
+            frame.push(vec![Span::raw(" ".repeat(width))]);
+        }
+        self.frame_rows = frame.len();
+        self.apply_frame_selection(&mut frame, 1, width);
         frame
     }
 

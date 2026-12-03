@@ -219,7 +219,7 @@ async fn the_action_snapshot_flags_parked_child_status_notices() {
 async fn a_follow_up_notice_parks_with_typed_provenance() {
     let (worker, _) = snapshot_after_create().await;
     let content = "[child-exited: no-reply child:lane]\n\nLast assistant text: done".to_string();
-    let nonce = crate::child_status_notices::mint(&worker.config.agent_dir).expect("mint notice");
+    let nonce = crate::child_status_notices::mint();
     let notice = worker
         .dispatch(
             "follow_up",
@@ -628,6 +628,8 @@ async fn queued_inbox_notices_mark_their_own_rider() {
         "[inbox 14:03 UTC] 1 new message (bash-done); total waiting: 1. Read them with rlm.inbox.read().",
         radiata_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
+        true,
+        false,
         1_730_000_000_000,
     );
     {
@@ -696,6 +698,8 @@ async fn an_idle_inbox_notice_rides_only_the_inbox_rider() {
         "[inbox 14:03 UTC] 1 new message (bash-done); total waiting: 1. Read them with rlm.inbox.read().",
         radiata_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
+        true,
+        false,
         1_730_000_000_000,
     );
     {

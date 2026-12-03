@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 
 use radiata_core::kernel::shared::{HostRequestHandlers, HostRequestPayload};
 use radiata_core::session_engine::agent_messaging::register_agent_message_host_handlers;
-use radiata_core::session_engine::rlm_host::{RlmSpawnRequest, RlmSubagentHost};
+use radiata_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
 use radiata_daemon::agent_messaging::LinkAgentMessageController;
 use radiata_daemon::rlm_children::{ParentIdentity, SupervisorChildSessions};
 use radiata_daemon::supervisor_link::SupervisorLink;
@@ -295,6 +295,7 @@ async fn a_settled_child_passivates_stays_listable_and_revives_by_agent_message(
         session_file: Some(parent_session_file),
         thinking: None,
         child_script: Some(child_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let handle = children
         .spawn(RlmSpawnRequest {
@@ -303,6 +304,7 @@ async fn a_settled_child_passivates_stays_listable_and_revives_by_agent_message(
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -614,6 +616,7 @@ async fn a_parent_rename_after_a_revival_and_second_passivation_reaches_the_chil
         session_file: Some(parent_session_file),
         thinking: None,
         child_script: Some(child_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let handle = children
         .spawn(RlmSpawnRequest {
@@ -622,6 +625,7 @@ async fn a_parent_rename_after_a_revival_and_second_passivation_reaches_the_chil
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })

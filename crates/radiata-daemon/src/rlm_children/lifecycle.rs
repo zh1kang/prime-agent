@@ -1,6 +1,7 @@
 //! The child-lifecycle concern: session creation (create/launch), the
 //! prompt/kill/close routing, settle watching with its notices, and the
 //! spawn-admission outbox types (`CreatedSessionIds`, `CreatedChild`).
+use radiata_core::session_engine::rlm_host::RlmSpawnKind;
 use radiata_core::session_engine::semantic_edges::ChildCancelledReason;
 
 use super::run_state::{RunEvent, RunVerdict};
@@ -8,7 +9,7 @@ use super::{
     anyhow, cap_text, compact_rlm_text, create_rlm_child_failure_message,
     create_rlm_child_terminal_notice, json, now_ms, Arc, ChildCloseReason, ChildObservationSource,
     ChildRecord, Context, CustomMessage, DaemonCommand, DaemonSessionLifecycle, Duration, Map,
-    Mutex, ParentIdentity, Path, PromptInput, Result, RlmChildTerminalNotice,
+    Mutex, ParentIdentity, Path, PromptInput, RefineChildOutcome, Result, RlmChildTerminalNotice,
     SupervisorChildSessionsInner, Value, ANSWER_TEXT_MAX_CHARS, CREATE_TIMEOUT_MS,
     IDLE_WAIT_GRACE_MS, KILL_TIMEOUT_MS, NOTICE_DELIVERY_TIMEOUT_MS, PROMPT_TIMEOUT_MS,
     RUNTIME_METADATA_PROMPT_MAX, STATE_TIMEOUT_MS, WATCH_MAX_UNREACHABLE_POLLS,
@@ -75,6 +76,7 @@ impl SupervisorChildSessionsInner {
         depth: u32,
         model: &str,
         thinking: Option<&str>,
+        kind: RlmSpawnKind,
         cwd: &str,
         session_dir: &Path,
         // The parent's in-flight turn request the child anchors to (TS
@@ -91,6 +93,13 @@ impl SupervisorChildSessionsInner {
             "rlmDepth": depth,
             "rlmMaxDepth": identity.rlm_max_depth,
         });
+        // The create key: descriptor.rs derives the worker's launch env
+        // from it, and the admission projects it onto the ledger edge. A
+        // refinement child runs the agent engine: its kind rides the
+        // runtime metadata alone.
+        if kind == RlmSpawnKind::Decision {
+            config["decisionChild"] = json!(true);
+        }
         if let Some((provider, id)) = model.split_once('/') {
             config["provider"] = json!(provider);
             config["model"] = json!(id);
@@ -182,6 +191,7 @@ impl SupervisorChildSessionsInner {
                 depth,
                 model,
                 thinking,
+                RlmSpawnKind::Subagent,
                 cwd,
                 session_dir,
                 /*spawned_by_request_id*/ None,
@@ -504,7 +514,12 @@ impl SupervisorChildSessionsInner {
         // a crash) does not undo the idle read.
         if recheck_idle {
             tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)).await;
+            let _direct = direct_observation.lock().await;
             if matches!(self.child_busy(&active_session_id).await, Ok(true)) {
+                // The busy re-check supersedes the idle read's task flag.
+                if factory {
+                    record.lock().await.factory_task_busy = Some(true);
+                }
                 return true;
             }
         }
@@ -562,9 +577,6 @@ impl SupervisorChildSessionsInner {
             if record.lock().await.retirement.closed_by_parent() {
                 return;
             }
-            // Slice-top usage flush: rows of turns that completed since the
-            // last slice land here (crash loss is bounded to one slice).
-            self.emit_child_usage(record).await;
             let active_session_id = record.lock().await.active_session_id.clone();
             // One bounded idle-wait slice: a timeout while the child still
             // runs re-slices; a returned slice means the queue drained.
@@ -599,9 +611,6 @@ impl SupervisorChildSessionsInner {
                 if busy {
                     continue;
                 }
-                // The run's final rows are attributed before the terminal
-                // notice rides the parent's follow-up route.
-                self.emit_final_child_usage(record).await;
                 // TS records the return before delivering the notice: the
                 // pending edge must be on the parent's ledger before the
                 // notice's follow-up turn mints its own request.
@@ -609,10 +618,15 @@ impl SupervisorChildSessionsInner {
                 self.emit_child_update(record).await;
                 // Only a successful run completes the display (TS
                 // `completeRlmSubagentRuntime`); a cancelled or failed run
-                // stays `running`, which a restart relists as `error`.
+                // stays `running`, which a restart relists as `error`. A
+                // decision child never completes here: its spawn task is a
+                // readiness handshake, not its run — the child is meant to
+                // serve after the settle, and a completed display would
+                // stop the update roster from reviving it.
                 let completed = {
                     let record = record.lock().await;
-                    matches!(record.run.verdict(), Some(RunVerdict::Done))
+                    (matches!(record.run.verdict(), Some(RunVerdict::Done))
+                        && !record.decision_child)
                         .then(|| (record.session_dir.clone(), record.rlm_child_id.clone()))
                 };
                 if let Some((session_dir, child_id)) = completed {
@@ -639,6 +653,9 @@ impl SupervisorChildSessionsInner {
                 // refused abort can roll a cancelled run back to running
                 // inside this tail: the live run keeps its watcher.
                 if self.fire_settle_hook(record).await {
+                    // The one-shot refinement child retires at its settle —
+                    // the registry observed it, so it owns the teardown.
+                    self.retire_refine_child_record(record).await;
                     return;
                 }
                 continue;
@@ -651,9 +668,6 @@ impl SupervisorChildSessionsInner {
             } else {
                 unreachable_polls += 1;
                 if unreachable_polls >= WATCH_MAX_UNREACHABLE_POLLS {
-                    // A dead child keeps whatever rows its file already
-                    // holds; capture them before the terminal notice.
-                    self.emit_final_child_usage(record).await;
                     if self
                         .settle_failed(record, "Child worker unreachable".to_string())
                         .await
@@ -770,7 +784,9 @@ impl SupervisorChildSessionsInner {
     async fn deliver_settle_notice(&self, record: &Arc<Mutex<ChildRecord>>) {
         let message = {
             let mut record = record.lock().await;
-            if record.notice_delivered || record.replied_since_task {
+            // A refinement child's end reaches its parent engine even when
+            // it messaged the parent: its final message is the proposal.
+            if record.notice_delivered || (record.replied_since_task && !record.refine_child) {
                 return;
             }
             record.notice_delivered = true;
@@ -863,6 +879,7 @@ impl SupervisorChildSessionsInner {
         self.record_child_return(record).await;
         self.deliver_terminal_notice(record, message).await;
         self.fire_settle_hook(record).await;
+        self.retire_refine_child_record(record).await;
         true
     }
 
@@ -876,13 +893,16 @@ impl SupervisorChildSessionsInner {
     /// reserved-kind row exclusively with a live mint, and answers
     /// anything a caller sends — with or without a guessed nonce —
     /// loudly instead. A factory child's notice is dropped: the factory
-    /// reads the settle through collect and posts its own milestones.
+    /// reads the settle through collect and posts its own milestones. A
+    /// refinement child's terminal outcome goes to the engine's refine
+    /// terminal hook instead: the child's end is its refinement's outcome,
+    /// never a conversation turn.
     pub(super) async fn deliver_terminal_notice(
         &self,
         record: &Arc<Mutex<ChildRecord>>,
         message: CustomMessage,
     ) {
-        if record.lock().await.factory {
+        if record.lock().await.factory || self.deliver_refine_outcome(record).await {
             return;
         }
         let Some(content) = custom_message_text(&message) else {
@@ -891,28 +911,7 @@ impl SupervisorChildSessionsInner {
         };
         let wire = serde_json::to_value(radiata_types::session::AgentMessage::Custom(message))
             .unwrap_or(Value::Null);
-        let nonce = match crate::child_status_notices::mint(&self.agent_dir) {
-            Ok(nonce) => nonce,
-            Err(error) => {
-                eprintln!("radiata-daemon: RLM child notice capability failed; retrying: {error}");
-                let retry = async {
-                    loop {
-                        tokio::time::sleep(Duration::from_millis(WATCH_POLL_INTERVAL_MS)).await;
-                        if let Ok(nonce) = crate::child_status_notices::mint(&self.agent_dir) {
-                            return nonce;
-                        }
-                    }
-                };
-                let Ok(nonce) =
-                    tokio::time::timeout(Duration::from_millis(NOTICE_DELIVERY_TIMEOUT_MS), retry)
-                        .await
-                else {
-                    eprintln!("radiata-daemon: RLM child notice capability retry budget expired");
-                    return;
-                };
-                nonce
-            }
-        };
+        let nonce = crate::child_status_notices::mint();
         let command = DaemonCommand::FollowUp {
             id: None,
             active_session_id: self.parent_active_session_id.clone(),
@@ -938,6 +937,45 @@ impl SupervisorChildSessionsInner {
                 "radiata-daemon: RLM child terminal notice was not delivered to the parent session: {error:#}"
             );
         }
+    }
+
+    /// Hand a refinement child's terminal outcome to the engine's refine
+    /// terminal hook: a finished run's final message is its proposal, read
+    /// whole (the record's answer text is capped for the roster and
+    /// collect), and any other end fails the refinement with the run's
+    /// reason. `false` for any other child.
+    pub(super) async fn deliver_refine_outcome(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
+        let (active_session_id, session_file, finished, error) = {
+            let record = record.lock().await;
+            if !record.refine_child {
+                return false;
+            }
+            (
+                record.active_session_id.clone(),
+                record.session_file.clone(),
+                matches!(record.run.verdict(), Some(RunVerdict::Done)),
+                record.run.error().map(str::to_string),
+            )
+        };
+        let outcome = if finished {
+            self.last_assistant_text(&active_session_id, session_file)
+                .await
+                .map_or(
+                    RefineChildOutcome::Failed(None),
+                    RefineChildOutcome::Answered,
+                )
+        } else {
+            RefineChildOutcome::Failed(error)
+        };
+        let hook = self
+            .refine_terminal_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(&active_session_id, outcome);
+        }
+        true
     }
 }
 
@@ -1047,7 +1085,11 @@ pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
 }
 
 /// The busy flags of one child `get_state` summary (streaming, its own
-/// descendants, or queued work in flight).
+/// descendants, queued work in flight, or owed background completions — a
+/// detached kernel cell and a queued completion both mean the child has
+/// work that will still land, so an ordinary child must not settle while the
+/// count is non-zero; the child's `waitForRlmQuiescence` wait holds on the
+/// same count).
 fn child_busy_flags(state: &Value) -> bool {
     let flag = |name: &str| state.get(name).and_then(Value::as_bool).unwrap_or(false);
     flag("isStreaming")
@@ -1058,15 +1100,43 @@ fn child_busy_flags(state: &Value) -> bool {
             .and_then(Value::as_u64)
             .unwrap_or(0)
             > 0
+        || state
+            .get("pendingBackgroundCompletions")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0
+}
+
+#[cfg(test)]
+mod background_busy_tests {
+    use super::*;
+
+    /// A detached cell (or a queued completion) keeps an ordinary child
+    /// unsettled: the count is the only evidence that work will still land,
+    /// and a child that settles without it reports done/no-reply while its
+    /// cell still runs.
+    #[test]
+    fn a_child_with_owed_background_completions_is_not_idle() {
+        assert!(child_busy_flags(
+            &json!({ "pendingBackgroundCompletions": 1 })
+        ));
+        assert!(!child_busy_flags(
+            &json!({ "pendingBackgroundCompletions": 0 })
+        ));
+        // A summary that predates the field keeps the old rules only.
+        assert!(!child_busy_flags(&json!({})));
+    }
 }
 
 /// Factory task observers require the opt-in field; absence cannot prove the
-/// background lanes quiescent and therefore keeps that child unsettled.
+/// background lanes quiescent and therefore keeps that child unsettled. A
+/// settled child that runs a follow-up turn (a `[bash-done]` notice, a
+/// repair message) is task work too: its run never reopens.
 fn factory_task_busy(state: &Value) -> Option<bool> {
     state
         .get("outstandingBackgroundJobs")
         .and_then(Value::as_u64)
-        .map(|count| count > 0)
+        .map(|count| count > 0 || child_busy_flags(state))
 }
 
 #[cfg(test)]

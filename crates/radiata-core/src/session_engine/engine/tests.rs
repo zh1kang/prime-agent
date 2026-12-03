@@ -103,6 +103,8 @@ async fn engine_runs_tool_loop_and_persists() {
         inner_stream(model, context, options)
     });
     let engine = create_session(SessionEngineConfig {
+        cell_wake: None,
+        on_background_cell: None,
         on_late_sent_agent_message: None,
         semantic_edges: None,
         cron_store: None,
@@ -127,12 +129,13 @@ async fn engine_runs_tool_loop_and_persists() {
         additional_prompt_paths: vec![],
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
-        rlm_usage_store: None,
+        usage_store: None,
 
         inbox: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,
+        refine_child: false,
         factory_contract: None,
         daemonless: true,
         telemetry: None,
@@ -148,10 +151,9 @@ async fn engine_runs_tool_loop_and_persists() {
 
     // The system prompt is the layered assembly: static core layer
     // first, dynamic tail after.
-    assert!(engine.system_prompt.starts_with("# prime-agent harness"));
-    assert!(engine
-        .system_prompt
-        .contains("Recursive agent depth: 0 (root)"));
+    let system_prompt = engine.system_prompt().await;
+    assert!(system_prompt.starts_with("# prime-agent harness"));
+    assert!(system_prompt.contains("Recursive agent depth: 0 (root)"));
 
     let outcome = engine
         .prompt("run the echo tool", PromptOptions::default())
@@ -215,6 +217,8 @@ async fn spawned_child_prompt_stamps_its_depth() {
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
     let engine = create_session(SessionEngineConfig {
+        cell_wake: None,
+        on_background_cell: None,
         on_late_sent_agent_message: None,
         semantic_edges: None,
         cron_store: None,
@@ -239,12 +243,13 @@ async fn spawned_child_prompt_stamps_its_depth() {
         additional_prompt_paths: vec![],
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
-        rlm_usage_store: None,
+        usage_store: None,
 
         inbox: None,
         progress_note_emit: None,
         rlm_depth: Some(2),
         factory_child: false,
+        refine_child: false,
         factory_contract: None,
         daemonless: true,
         telemetry: None,
@@ -258,10 +263,9 @@ async fn spawned_child_prompt_stamps_its_depth() {
     .await
     .unwrap();
 
-    assert!(engine
-        .system_prompt
-        .contains("Recursive agent depth: 2 (not root)"));
-    assert!(!engine.system_prompt.contains("depth: 0 (root)"));
+    let system_prompt = engine.system_prompt().await;
+    assert!(system_prompt.contains("Recursive agent depth: 2 (not root)"));
+    assert!(!system_prompt.contains("depth: 0 (root)"));
 }
 
 /// The login chain's prompt-gating end to end: a settings-declared OAuth
@@ -290,6 +294,8 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
         stream_fn: radiata_agent::stream::StreamFn,
     ) -> SessionEngineConfig {
         SessionEngineConfig {
+            cell_wake: None,
+            on_background_cell: None,
             on_late_sent_agent_message: None,
             semantic_edges: None,
             cron_store: None,
@@ -314,12 +320,13 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
             additional_prompt_paths: vec![],
             extra_builtin_skill_overrides: vec![],
             rlm_subagent_host: None,
-            rlm_usage_store: None,
+            usage_store: None,
 
             inbox: None,
             progress_note_emit: None,
             rlm_depth: None,
             factory_child: false,
+            refine_child: false,
             factory_contract: None,
             daemonless: true,
             telemetry: None,
@@ -358,7 +365,10 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
     let engine = create_session(config(&cwd, &agent_dir, provider.stream_fn()))
         .await
         .unwrap();
-    assert!(!engine.system_prompt.contains("# Generic MCP Connections"));
+    assert!(!engine
+        .system_prompt()
+        .await
+        .contains("# Generic MCP Connections"));
 
     // The persisted credential begin_login leaves behind (the TS
     // McpCredentials shape, endpoint-bound).
@@ -387,14 +397,18 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
     let engine = create_session(config(&cwd, &agent_dir, provider.stream_fn()))
         .await
         .unwrap();
-    assert!(!engine.system_prompt.contains("# Generic MCP Connections"));
+    assert!(!engine
+        .system_prompt()
+        .await
+        .contains("# Generic MCP Connections"));
 
     write_credential("https://fixture.example/mcp");
     let engine = create_session(config(&cwd, &agent_dir, provider.stream_fn()))
         .await
         .unwrap();
-    assert!(engine.system_prompt.contains("# Generic MCP Connections"));
-    assert!(engine.system_prompt.contains("`fixture-oauth`"));
+    let system_prompt = engine.system_prompt().await;
+    assert!(system_prompt.contains("# Generic MCP Connections"));
+    assert!(system_prompt.contains("`fixture-oauth`"));
 }
 
 #[tokio::test]
@@ -423,6 +437,8 @@ async fn create_session_registers_the_kernel_backed_tools_without_cron_wiring() 
     let agent_model = crate::session_engine::provider_adapter::json_round_trip(&model).unwrap();
     let stream_fn = crate::session_engine::provider_adapter::real_stream_fn(None, model.clone());
     let engine = create_session(SessionEngineConfig {
+        cell_wake: None,
+        on_background_cell: None,
         cron_store: None,
         cwd: dir.path().to_path_buf(),
         agent_dir: dir.path().to_path_buf(),
@@ -482,6 +498,8 @@ async fn create_session_appends_missing_resume_settings_rows() {
         ))
         .unwrap();
     let engine = create_session(SessionEngineConfig {
+        cell_wake: None,
+        on_background_cell: None,
         on_late_sent_agent_message: None,
         semantic_edges: None,
         cron_store: None,
@@ -506,12 +524,13 @@ async fn create_session_appends_missing_resume_settings_rows() {
         additional_prompt_paths: vec![],
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
-        rlm_usage_store: None,
+        usage_store: None,
 
         inbox: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,
+        refine_child: false,
         factory_contract: None,
         daemonless: true,
         telemetry: None,
@@ -596,6 +615,8 @@ async fn engine_over(
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
     let engine = create_session(SessionEngineConfig {
+        cell_wake: None,
+        on_background_cell: None,
         cron_store,
         cwd: cwd.clone(),
         agent_dir: tmp.path().join("agent"),
@@ -610,9 +631,10 @@ async fn engine_over(
     (engine, tmp)
 }
 
-fn prompt_lists_skill(engine: &SessionEngine, name: &str) -> bool {
+async fn prompt_lists_skill(engine: &SessionEngine, name: &str) -> bool {
     engine
-        .system_prompt
+        .system_prompt()
+        .await
         .contains(&format!("<name>{name}</name>"))
 }
 
@@ -664,10 +686,10 @@ async fn model_visible_skills_follow_the_embedding_wiring() {
     for (label, wired, cron, daemonless, visible) in cases {
         let (engine, _tmp) = engine_over(Some(handlers(wired)), cron, daemonless).await;
         // The bundled fixtures loaded at all.
-        assert!(prompt_lists_skill(&engine, "compact"), "{label}");
+        assert!(prompt_lists_skill(&engine, "compact").await, "{label}");
         for skill in all {
             assert_eq!(
-                prompt_lists_skill(&engine, skill),
+                prompt_lists_skill(&engine, skill).await,
                 visible.contains(&skill),
                 "{label}: {skill}"
             );
@@ -765,6 +787,8 @@ async fn engine_build_restores_late_sent_agent_message_receipts() {
     };
     let provider = Arc::new(ScriptedProvider::new(model.clone()));
     let engine = create_session(SessionEngineConfig {
+        cell_wake: None,
+        on_background_cell: None,
         cwd: cwd.clone(),
         agent_dir: tmp.path().join("agent"),
         model: Some(model),
@@ -867,6 +891,8 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
         }),
     };
     let engine = create_session(SessionEngineConfig {
+        cell_wake: None,
+        on_background_cell: None,
         on_late_sent_agent_message: None,
         semantic_edges: None,
         cron_store: None,
@@ -891,12 +917,13 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
         additional_prompt_paths: vec![],
         extra_builtin_skill_overrides: vec![],
         rlm_subagent_host: None,
-        rlm_usage_store: None,
+        usage_store: None,
 
         inbox: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,
+        refine_child: false,
         factory_contract: None,
         daemonless: true,
         telemetry: None,
@@ -1033,13 +1060,13 @@ async fn a_fresh_session_reports_skill_problems_on_its_first_turn() {
 }
 
 /// A kernel probe whose liveness read requests the caller's abort. The
-/// read runs after the compaction row commits, inside the poll that makes
-/// the compaction result.
-struct AbortInFinalPoll {
+/// read runs after the compaction row commits; the prune that follows
+/// yields, so the compaction is still awaiting when the abort is visible.
+struct AbortAfterCommit {
     controller: radiata_agent::abort::AbortController,
 }
 
-impl crate::session_engine::ipython_state::CompactionKernelProbe for AbortInFinalPoll {
+impl crate::session_engine::ipython_state::CompactionKernelProbe for AbortAfterCommit {
     fn has_running_kernel(&self) -> bool {
         self.controller.abort();
         true
@@ -1048,7 +1075,10 @@ impl crate::session_engine::ipython_state::CompactionKernelProbe for AbortInFina
     fn prune_oversized_variables(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<String>>> + Send + '_>> {
-        Box::pin(async { None })
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            None
+        })
     }
 
     fn list_namespace_names(
@@ -1074,12 +1104,12 @@ fn compaction_reply(text: &str) -> radiata_types::session::AgentMessage {
     ))
 }
 
-/// A model-requested compaction that commits, then sees the abort in the
-/// poll that returns its result, keeps that result. The result and the
-/// compaction row must both stand; reporting cancelled here skips the
-/// success event and the retry for work that is already durable.
+/// A model-requested compaction that commits, then sees the abort while it
+/// still awaits its kernel notice, finishes. The result, the compaction row,
+/// and the notice must all stand; reporting cancelled here skips the success
+/// event and the retry for work that is already durable.
 #[tokio::test]
-async fn a_committed_compaction_keeps_its_result_when_the_abort_lands_in_the_final_poll() {
+async fn a_committed_compaction_finishes_when_the_abort_lands_after_the_commit() {
     let dir = tempfile::TempDir::new().unwrap();
     let cwd = dir.path().join("project");
     let agent_dir = dir.path().join("agent");
@@ -1138,7 +1168,7 @@ async fn a_committed_compaction_keeps_its_result_when_the_abort_lands_in_the_fin
     let controller = radiata_agent::abort::AbortController::new();
     engine
         .session
-        .set_kernel_state_probe(Some(Arc::new(AbortInFinalPoll {
+        .set_kernel_state_probe(Some(Arc::new(AbortAfterCommit {
             controller: controller.clone(),
         })));
     engine.turn_boundary.schedule_compaction(None).await;
@@ -1148,10 +1178,13 @@ async fn a_committed_compaction_keeps_its_result_when_the_abort_lands_in_the_fin
         .await
         .expect("the pending compaction is taken")
         .expect("the committed compaction keeps its result");
-    assert!(matches!(
-        outcome,
-        crate::session_engine::compact_session::CompactOutcome::Ran(_)
-    ));
+    let crate::session_engine::compact_session::CompactOutcome::Ran(run) = outcome else {
+        panic!("the committed compaction reports Ran");
+    };
+    assert!(
+        run.ipython_state.is_some(),
+        "the kernel notice lands after the abort"
+    );
     assert!(
         controller.is_aborted(),
         "the probe requested the abort after the commit"
@@ -1164,5 +1197,103 @@ async fn a_committed_compaction_keeps_its_result_when_the_abort_lands_in_the_fin
             .iter()
             .any(|entry| matches!(entry, crate::session_engine::FileEntry::Compaction { .. })),
         "the compaction row is committed"
+    );
+}
+
+/// A model switch rebuilds the system prompt for the new model: the next
+/// request carries the new model's image line and prompt extras, and the
+/// message history stays as it was.
+#[tokio::test]
+async fn a_model_switch_rebuilds_the_system_prompt_for_the_next_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    let agent_dir = tmp.path().join("agent");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("model-prompts.toml"),
+        "[[rule]]\nmatch = [\"vision\"]\nfiles = [\"vision.md\"]\n",
+    )
+    .unwrap();
+    std::fs::write(agent_dir.join("vision.md"), "VISION_MODEL_EXTRAS").unwrap();
+    let registry_model = |id: &str, input| radiata_types::ai::Model {
+        id: id.to_string(),
+        name: id.to_string(),
+        api: "test".to_string(),
+        provider: "test".to_string(),
+        base_url: "http://localhost".to_string(),
+        reasoning: false,
+        thinking_level_map: None,
+        input,
+        cost: radiata_types::ai::ModelCost {
+            input: 0.0.into(),
+            output: 0.0.into(),
+            cache_read: 0.0.into(),
+            cache_write: 0.0.into(),
+        },
+        context_window: 100_000,
+        max_tokens: 100,
+        max_tokens_explicit: false,
+        featured: None,
+        serving: None,
+        headers: None,
+        compat: None,
+    };
+    let text_model = registry_model("text", vec![radiata_types::ai::ModelInput::Text]);
+    let vision_model = registry_model(
+        "vision",
+        vec![
+            radiata_types::ai::ModelInput::Text,
+            radiata_types::ai::ModelInput::Image,
+        ],
+    );
+    let agent_model =
+        crate::session_engine::provider_adapter::json_round_trip(&text_model).unwrap();
+    let provider = Arc::new(ScriptedProvider::new(agent_model));
+    provider.push_text_turn("first reply");
+    provider.push_text_turn("second reply");
+    let engine = create_session(SessionEngineConfig {
+        cwd,
+        agent_dir,
+        model: crate::session_engine::provider_adapter::json_round_trip(&text_model),
+        model_info: Some(text_model),
+        stream_fn: Some(provider.stream_fn()),
+        daemonless: true,
+        prewarm_ipython_kernel: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let agent = engine.session.agent();
+    engine
+        .prompt("first", PromptOptions::default())
+        .await
+        .unwrap();
+    agent.wait_for_idle().await;
+    let history = agent.state().await.messages;
+
+    engine
+        .session
+        .set_model(&vision_model, "test", "vision")
+        .await
+        .unwrap();
+    engine.update_model_facts(&vision_model).await;
+    assert_eq!(agent.state().await.messages, history);
+    engine
+        .prompt("second", PromptOptions::default())
+        .await
+        .unwrap();
+    agent.wait_for_idle().await;
+
+    let calls = provider.calls();
+    let first = calls[0].system_prompt.as_deref().unwrap();
+    let second = calls[1].system_prompt.as_deref().unwrap();
+    assert!(first.contains("this model cannot see images"));
+    assert!(!first.contains("VISION_MODEL_EXTRAS"));
+    assert!(second.contains("this model can see images"));
+    assert!(second.contains("VISION_MODEL_EXTRAS"));
+    assert_eq!(
+        calls[1].messages[..calls[0].messages.len()],
+        calls[0].messages[..]
     );
 }

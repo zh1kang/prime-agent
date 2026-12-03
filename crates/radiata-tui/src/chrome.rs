@@ -160,14 +160,17 @@ impl DockSelection {
 /// arrow-traversable whether or not it has rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ActivityGroup {
+    /// This session's subagents; in a project with a Captain, the crew
+    /// (its threads, then this session's subagents), which opens the Captain
+    /// panel.
     #[default]
     Subagents,
     Heartbeats,
     Bash,
-    /// The factory page: live factory runs. Its group renders exactly
+    /// The machines page: live factory runs. Its group renders exactly
     /// while the daemon advertises the `factory_activity` lane (the
     /// opt-in gate; an advertised empty one reads its zero count) and
-    /// opens the factory page over the lane — the same navigation family
+    /// opens the machines page over the lane — the same navigation family
     /// as the subagents, heartbeats, and shells pages.
     Factory,
     /// The project Captain: renders only when the current project has a
@@ -175,12 +178,6 @@ pub enum ActivityGroup {
     /// subprocess per tick), and opens the Captain panel (F6) for this
     /// project.
     Captain,
-    /// The machine library page: every library machine listed, one drill-in
-    /// per machine. Its group rides the factory group's exact gate (the
-    /// same `factory_activity` advertisement — the library is the
-    /// factory's own surface, so the opt-in contract covers both) and
-    /// opens the library page over the same lane.
-    Library,
     /// The active goal: its group is mounted while a goal is being
     /// pursued and opens the read-only goal panel (the objective and
     /// its facts); a goal that ended unmounts the row with it.
@@ -207,6 +204,24 @@ pub struct CaptainDockActiveItem {
     pub step: Option<String>,
 }
 
+/// One crew thread of the project in the dock's crew group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaptainDockCrewMember {
+    pub label: String,
+    /// The backend's state word; `running` covers a member with a queued or running job.
+    pub state: String,
+    pub state_text: String,
+}
+
+/// One Captain schedule of the project in the dock's heartbeats group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaptainDockSchedule {
+    pub label: String,
+    /// ISO time of the next fire; `None` while paused.
+    pub next_run_at: Option<String>,
+    pub paused: bool,
+}
+
 /// Summary of the current project's Captain for the bottom activity dock,
 /// read from `<hub>/captains/status/<project-id>.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -215,11 +230,73 @@ pub struct CaptainDockState {
     pub name: String,
     /// active, stopping, paused, or deleting.
     pub state: String,
-    pub working: usize,
+    /// The lead's own state: running, needs_you, or ready.
+    pub lead_state: String,
     pub needs_you: usize,
     pub factory_running: usize,
     pub factory_paused: usize,
+    /// The lead, the factory runs, and the factories waiting for review: the
+    /// `⚓ captain` sub-rows. Crew threads list under the crew group instead.
     pub active: Vec<CaptainDockActiveItem>,
+    /// Every crew thread of the project, the ones that need attention first.
+    pub crew: Vec<CaptainDockCrewMember>,
+    pub schedules: Vec<CaptainDockSchedule>,
+}
+
+impl CaptainDockState {
+    /// The crew threads working right now.
+    #[must_use]
+    pub fn crew_working(&self) -> usize {
+        self.crew
+            .iter()
+            .filter(|member| member.state == "running")
+            .count()
+    }
+
+    /// Whether the lead runs a turn right now.
+    fn lead_working(&self) -> bool {
+        self.lead_state == "running"
+    }
+
+    /// The Captain group's summary clusters, each with its color: the stopped state
+    /// alone, else the lead's turn, the factory runs, the human gates, and the unread
+    /// count the name carries.
+    fn summary(&self) -> Vec<(String, ThemeColor)> {
+        if matches!(self.state.as_str(), "paused" | "stopping" | "deleting") {
+            return vec![(self.state.clone(), ThemeColor::Warning)];
+        }
+        let mut parts = Vec::new();
+        if self.lead_working() {
+            parts.push(("working".to_string(), ThemeColor::Success));
+        }
+        if self.factory_running > 0 {
+            parts.push((
+                format!(
+                    "{} factory run{}",
+                    self.factory_running,
+                    if self.factory_running == 1 { "" } else { "s" }
+                ),
+                ThemeColor::Success,
+            ));
+        }
+        if self.needs_you > 0 {
+            parts.push((format!("{} needs you", self.needs_you), ThemeColor::Warning));
+        }
+        if let Some((_, unread)) = self.name.rsplit_once(" \u{2022}") {
+            if !unread.is_empty() {
+                parts.push((format!("\u{2022}{unread}"), ThemeColor::Accent));
+            }
+        }
+        parts
+    }
+
+    /// The lead's turn plus the factory runs: zero while the Captain is stopped.
+    fn active_total(&self) -> usize {
+        match self.state.as_str() {
+            "active" | "" => usize::from(self.lead_working()) + self.factory_running,
+            _ => 0,
+        }
+    }
 }
 
 /// The bottom activity dock: it renders in every session, all-zero
@@ -240,12 +317,13 @@ pub struct ActivityDock {
     /// The inactive descendants (the expanded subagents row's breakdown).
     pub subagents_inactive: usize,
     /// The current session's heartbeats (nested sessions' jobs never
-    /// surface here).
+    /// surface here) plus the project Captain's schedules.
     pub heartbeats: usize,
-    /// The current session's active heartbeats, soonest next fire first,
-    /// each `<countdown> <label>` (the expanded row).
+    /// The active ones of those, soonest next fire first, each
+    /// `<countdown> <label>` (the expanded row); a Captain schedule's label
+    /// carries the `⚓` mark.
     pub heartbeats_active: Vec<String>,
-    /// How many of the scoped heartbeats are paused.
+    /// How many of those are paused.
     pub heartbeats_paused: usize,
     /// The bash processes actively running right now, one item each (the
     /// current session's kernel registry only): finished runs stay rows
@@ -253,27 +331,27 @@ pub struct ActivityDock {
     pub shells: Vec<String>,
     /// How many of the running shells are persistent.
     pub shells_persistent: usize,
-    /// The current session's stored factory specs (the expanded factory
-    /// row's breakdown; the collapsed segment counts live runs only).
-    pub factory_specs: usize,
     /// The live factory runs, paused first, each `<name> <state>` (a live
     /// state — running, stopping, or paused — or a terminal run whose
     /// children are still in flight; the current session's kernel registry
     /// only): fully terminal runs never inflate the group, exactly like
     /// the shells group's running-only scoping.
     pub factory_runs: Vec<String>,
-    /// The same live runs counted running vs paused (the collapsed count
-    /// and its paused cluster).
-    pub factory_counts: crate::factory_view::FactoryRunCounts,
+    /// The live runs' RUNNING count alone — the bar's one number. The
+    /// paused count never rides the dock (the machines page keeps the
+    /// paused rows), so the bar cannot show it by construction.
+    pub factory_running: usize,
     /// Whether the factory group renders at all: the daemon's
     /// `factory_activity` advertisement (the factory's opt-in gate —
     /// `factory.enabled`, off by default). A daemon without the lane
-    /// mounts no factory group anywhere: no row (the run page's or the
-    /// machine library's), no traversal, no click, no page.
+    /// mounts no factory group anywhere: no row, no traversal, no
+    /// click, no page.
     pub factory_group: bool,
     /// The current project's Captain summary: `None` when the current
     /// project has no Captain, in which case `ActivityGroup::Captain`
-    /// does not render.
+    /// does not render and the first group reads `subagents`. With a
+    /// Captain the first group is the crew: its threads, then this
+    /// session's own subagents.
     pub captain: Option<CaptainDockState>,
     /// The active goal's dock label — `Pursuing goal (12m 05s)`-style,
     /// the elapsed-time form (the operator's 2026-09-24 directive: the
@@ -303,10 +381,6 @@ impl ActivityDock {
             ActivityGroup::Heartbeats,
             ActivityGroup::Bash,
         ];
-        // The library page rides the factory group's exact gate: the same
-        // lane advertisement mounts both factory surfaces (the run page and
-        // the machine library page), so the opt-in contract covers the
-        // pair — no lane, no rows, no pages.
         if self.factory_group {
             groups.push(ActivityGroup::Factory);
         }
@@ -315,9 +389,6 @@ impl ActivityDock {
         }
         if self.goal_label.is_some() {
             groups.push(ActivityGroup::Goal);
-        }
-        if self.factory_group {
-            groups.push(ActivityGroup::Library);
         }
         groups
     }
@@ -350,6 +421,24 @@ impl ActivityDock {
             }
             _ => DockSelection::Group(self.selected),
         }
+    }
+
+    /// This session's subagents running right now, direct children and
+    /// nested descendants together.
+    #[must_use]
+    pub fn subagents_running(&self) -> usize {
+        self.subagents_running_direct + self.subagents_running_nested
+    }
+
+    /// The first group's one number: the running subagents, plus the crew
+    /// threads working now when the project has a Captain.
+    #[must_use]
+    pub fn first_group_working(&self) -> usize {
+        self.subagents_running()
+            + self
+                .captain
+                .as_ref()
+                .map_or(0, CaptainDockState::crew_working)
     }
 
     /// How many `⚓ captain` sub-rows are selectable (the rendered ones; the
@@ -401,8 +490,7 @@ impl ActivityDock {
         let Some(captain) = &self.captain else {
             return self;
         };
-        self.factory_counts.running += captain.factory_running;
-        self.factory_counts.paused += captain.factory_paused;
+        self.factory_running += captain.factory_running;
         let mut runs: Vec<&CaptainDockActiveItem> = captain
             .active
             .iter()
@@ -968,7 +1056,8 @@ fn land_marker(out: &mut Vec<crate::Span>, width: usize) {
 /// is above zero (subagents, heartbeats, shells, factory, the active
 /// goal) and stays neutral at zero. The subagents segment is one
 /// consolidated item — `◆ x subagents` (the operator's 2026-09-25
-/// consolidation: the separate running cluster was redundant).
+/// consolidation: the separate running cluster was redundant), or
+/// `◆ x crew` in a project with a Captain.
 #[must_use]
 pub fn render_activity_dock(dock: &ActivityDock, theme: &Theme, width: usize) -> Vec<Line> {
     render_activity_dock_segments(dock, theme, width).0
@@ -1007,24 +1096,29 @@ pub fn render_activity_dock_segments(
                 cols: 0..width,
             });
             lines.push(render_expanded_dock_row(dock, group, theme, width));
-            if group == ActivityGroup::Captain {
-                if let Some(captain) = &dock.captain {
-                    let selected = dock.selection().captain_item();
-                    for sub_row in render_expanded_captain_rows(captain, theme, width, selected) {
-                        segments.push(ActivityDockSegment {
-                            group: ActivityGroup::Captain,
-                            row: lines.len(),
-                            cols: 0..width,
-                        });
-                        lines.push(sub_row);
-                    }
+            let sub_rows = match (group, &dock.captain) {
+                (ActivityGroup::Subagents, Some(captain)) => {
+                    render_expanded_crew_rows(dock, captain, theme, width)
                 }
+                (ActivityGroup::Captain, Some(captain)) => {
+                    let selected = dock.selection().captain_item();
+                    render_expanded_captain_rows(captain, theme, width, selected)
+                }
+                _ => Vec::new(),
+            };
+            for sub_row in sub_rows {
+                segments.push(ActivityDockSegment {
+                    group,
+                    row: lines.len(),
+                    cols: 0..width,
+                });
+                lines.push(sub_row);
             }
         }
         return (lines, segments);
     }
     // The status-dot vocabulary (`● running / ◐ idle / ○ inactive`): the half
-    // circle marks waiting work; only the heartbeat and factory pauses keep a dot.
+    // circle marks waiting work; the heartbeat pauses keep the dot.
     let cluster = |text: &str, color: ThemeColor| {
         vec![
             theme.fg_span(ThemeColor::Dim, " · ".to_string()),
@@ -1032,10 +1126,11 @@ pub fn render_activity_dock_segments(
         ]
     };
     // The live-only number: actively-running subagents right now, direct
-    // children and nested descendants together — ONE number.
-    let running = dock.subagents_running_direct + dock.subagents_running_nested;
+    // children and nested descendants together — ONE number. With a Captain
+    // the crew threads working now join it.
+    let running = dock.first_group_working();
     let shells = dock.shells.len();
-    let factory = dock.factory_counts;
+    let factory_running = dock.factory_running;
     let mut line = vec![Span::raw(" ")];
     let mut segments: Vec<ActivityDockSegment> = Vec::new();
     for (index, group) in dock.groups().into_iter().enumerate() {
@@ -1047,13 +1142,15 @@ pub fn render_activity_dock_segments(
         let start = line.iter().map(|s| str_width(&s.content)).sum();
         match group {
             ActivityGroup::Subagents => {
-                line.push(theme.fg_span(
-                    activity_color(running),
+                let label = if dock.captain.is_some() {
+                    format!("◆ {running} crew")
+                } else {
                     format!(
                         "◆ {running} subagent{}",
                         if running == 1 { "" } else { "s" }
-                    ),
-                ));
+                    )
+                };
+                line.push(theme.fg_span(activity_color(running), label));
             }
             ActivityGroup::Heartbeats => {
                 line.push(theme.fg_span(
@@ -1084,81 +1181,30 @@ pub fn render_activity_dock_segments(
                     ));
                 }
             }
-            // The factory indicator counts the running runs, and the paused
-            // ones in their own amber cluster (the heartbeats' grammar): done
-            // and failed runs stay as panels inside the factory page.
+            // The machines indicator shows ONE number — the running
+            // count, pluralized (the operator's dock-count directive):
+            // the bar never carries a paused count, and the paused,
+            // done, and failed runs stay as state-colored rows and
+            // panels inside the run page.
             ActivityGroup::Factory => {
                 line.push(theme.fg_span(
-                    activity_color(factory.running),
-                    format!("⚙ {} factory", factory.running),
+                    activity_color(factory_running),
+                    format!(
+                        "⚙ {factory_running} machine{}",
+                        if factory_running == 1 { "" } else { "s" }
+                    ),
                 ));
-                if factory.paused > 0 {
-                    line.extend(cluster(
-                        &format!("◐ {} paused", factory.paused),
-                        ThemeColor::Warning,
-                    ));
-                }
             }
             ActivityGroup::Captain => {
                 if let Some(captain) = &dock.captain {
-                    let stopped = match captain.state.as_str() {
-                        "paused" => Some("paused"),
-                        "stopping" => Some("stopping"),
-                        "deleting" => Some("deleting"),
-                        _ => None,
-                    };
-                    if let Some(state_label) = stopped {
-                        line.push(theme.fg_span(ThemeColor::Muted, "⚓ captain".to_string()));
-                        line.extend(cluster(state_label, ThemeColor::Warning));
-                    } else {
-                        let active_total = captain.working + captain.factory_running;
-                        line.push(
-                            theme.fg_span(activity_color(active_total), "⚓ captain".to_string()),
-                        );
-                        if captain.working > 0 {
-                            line.extend(cluster(
-                                &format!("{} working", captain.working),
-                                ThemeColor::Success,
-                            ));
-                        }
-                        if captain.factory_running > 0 {
-                            line.extend(cluster(
-                                &format!(
-                                    "{} factory run{}",
-                                    captain.factory_running,
-                                    if captain.factory_running == 1 {
-                                        ""
-                                    } else {
-                                        "s"
-                                    }
-                                ),
-                                ThemeColor::Success,
-                            ));
-                        }
-                        if captain.needs_you > 0 {
-                            line.extend(cluster(
-                                &format!("{} needs you", captain.needs_you),
-                                ThemeColor::Warning,
-                            ));
-                        }
-                        if let Some((_, unread)) = captain.name.rsplit_once(" \u{2022}") {
-                            if !unread.is_empty() {
-                                line.extend(cluster(
-                                    &format!("\u{2022}{unread}"),
-                                    ThemeColor::Accent,
-                                ));
-                            }
-                        }
+                    line.push(theme.fg_span(
+                        activity_color(captain.active_total()),
+                        "⚓ captain".to_string(),
+                    ));
+                    for (text, color) in captain.summary() {
+                        line.extend(cluster(&text, color));
                     }
                 }
-            }
-            // The machine library page's row carries no count: the
-            // library is a static list (it changes only through
-            // `prime-agent factory import | export`), so there is no
-            // live number to poll for it — the row reads like the goal
-            // group's label-only row, and the page lists the machines.
-            ActivityGroup::Library => {
-                line.push(theme.fg_span(ThemeColor::Muted, "▤ machines".to_string()));
             }
             ActivityGroup::Goal => line.push(goal_span(dock, theme)),
         }
@@ -1228,23 +1274,46 @@ fn render_expanded_dock_row(
     width: usize,
 ) -> Line {
     let row = match group {
-        ActivityGroup::Subagents => {
-            let running = dock.subagents_running_direct + dock.subagents_running_nested;
-            let breakdown =
-                (running + dock.subagents_idle + dock.subagents_inactive > 0).then(|| {
-                    format!(
-                        "{running} running · {} idle · {} inactive",
-                        dock.subagents_idle, dock.subagents_inactive
-                    )
+        ActivityGroup::Subagents => match &dock.captain {
+            // The crew's states in list order, one count each; the members
+            // and this session's subagents are the sub-rows.
+            Some(captain) => {
+                let mut counts: Vec<(&str, usize)> = Vec::new();
+                for member in &captain.crew {
+                    match counts
+                        .iter_mut()
+                        .find(|(text, _)| *text == member.state_text)
+                    {
+                        Some((_, count)) => *count += 1,
+                        None => counts.push((&member.state_text, 1)),
+                    }
+                }
+                let breakdown = (!counts.is_empty()).then(|| {
+                    counts
+                        .iter()
+                        .map(|(text, count)| format!("{count} {}", dock_text(text)))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
                 });
-            expanded_group_row(
-                theme,
-                width,
-                ("◆", "subagents"),
-                running,
-                breakdown.as_slice(),
-            )
-        }
+                expanded_group_row(
+                    theme,
+                    width,
+                    ("◆", "crew"),
+                    dock.first_group_working(),
+                    breakdown.as_slice(),
+                )
+            }
+            None => {
+                let breakdown = subagent_breakdown(dock);
+                expanded_group_row(
+                    theme,
+                    width,
+                    ("◆", "subagents"),
+                    dock.subagents_running(),
+                    breakdown.as_slice(),
+                )
+            }
+        },
         ActivityGroup::Heartbeats => expanded_group_row(
             theme,
             width,
@@ -1264,70 +1333,40 @@ fn render_expanded_dock_row(
             let items: Vec<String> = breakdown.into_iter().chain(dock.shells.clone()).collect();
             expanded_group_row(theme, width, ("▸", "shells"), dock.shells.len(), &items)
         }
-        // The stored specs and live runs lead, then each live run.
+        // The breakdown item shows ONE number — the running count,
+        // pluralized — and only while runs run (a fully quiet group
+        // stays the dim name alone). The bar never numbers specs, so the
+        // item composes directly instead of reusing
+        // `FactoryCounts::label()` (whose specs and paused segments
+        // belong to the agents view's activity line, not the bar), and
+        // each live run stays a state-labeled item after the count.
         ActivityGroup::Factory => {
-            let counts = crate::factory_view::FactoryCounts {
-                specs: dock.factory_specs,
-                runs: dock.factory_counts,
-            };
-            let items: Vec<String> = counts
-                .label()
+            let running = dock.factory_running;
+            let count_item = (running > 0)
+                .then(|| format!("{running} machine{}", if running == 1 { "" } else { "s" }));
+            let items: Vec<String> = count_item
                 .into_iter()
                 .chain(dock.factory_runs.clone())
                 .collect();
+            expanded_group_row(theme, width, ("⚙", "machines"), running, &items)
+        }
+        ActivityGroup::Captain => {
+            let captain = dock.captain.as_ref();
+            let parts: Vec<String> = captain
+                .map(CaptainDockState::summary)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect();
+            let summary = (!parts.is_empty()).then(|| parts.join(" · "));
             expanded_group_row(
                 theme,
                 width,
-                ("⚙", "factory"),
-                dock.factory_counts.running,
-                &items,
+                ("⚓", "captain"),
+                captain.map_or(0, CaptainDockState::active_total),
+                summary.as_slice(),
             )
         }
-        ActivityGroup::Captain => match &dock.captain {
-            Some(captain) => {
-                let mut parts: Vec<String> = Vec::new();
-                match captain.state.as_str() {
-                    "paused" => parts.push("paused".to_string()),
-                    "stopping" => parts.push("stopping".to_string()),
-                    "deleting" => parts.push("deleting".to_string()),
-                    _ => {
-                        if captain.working > 0 {
-                            parts.push(format!("{} working", captain.working));
-                        }
-                        if captain.factory_running > 0 {
-                            parts.push(format!(
-                                "{} factory run{}",
-                                captain.factory_running,
-                                if captain.factory_running == 1 {
-                                    ""
-                                } else {
-                                    "s"
-                                }
-                            ));
-                        }
-                        if captain.needs_you > 0 {
-                            parts.push(format!("{} needs you", captain.needs_you));
-                        }
-                        if let Some((_, unread)) = captain.name.rsplit_once(" \u{2022}") {
-                            if !unread.is_empty() {
-                                parts.push(format!("\u{2022}{unread}"));
-                            }
-                        }
-                    }
-                }
-                let summary = (!parts.is_empty()).then(|| parts.join(" · "));
-                let count = if captain.state == "active" || captain.state.is_empty() {
-                    captain.working + captain.factory_running
-                } else {
-                    0
-                };
-                expanded_group_row(theme, width, ("⚓", "captain"), count, summary.as_slice())
-            }
-            None => expanded_group_row(theme, width, ("⚓", "captain"), 0, &[]),
-        },
-        // The library row is label-only: no count to read, no items to
-        // list (the page carries the machines).
-        ActivityGroup::Library => expanded_group_row(theme, width, ("▤", "machines"), 0, &[]),
         ActivityGroup::Goal => vec![Span::raw(" "), goal_span(dock, theme)],
     };
     let mut row = truncate_spans_to_width(&row, width);
@@ -1347,9 +1386,87 @@ fn highlight_row(row: &mut Line, theme: &Theme, width: usize) {
     }
 }
 
-/// Expanded Captain sub-rows: one indented row per active crew member or run
-/// (capped so the dock stays compact on 24-row terminals).
+/// This session's subagents by state, or `None` when it has none.
+fn subagent_breakdown(dock: &ActivityDock) -> Option<String> {
+    let running = dock.subagents_running();
+    (running + dock.subagents_idle + dock.subagents_inactive > 0).then(|| {
+        format!(
+            "{running} running · {} idle · {} inactive",
+            dock.subagents_idle, dock.subagents_inactive
+        )
+    })
+}
+
+/// Expanded Captain and crew sub-rows: one indented row per item (capped so
+/// the dock stays compact on 24-row terminals).
 const EXPANDED_CAPTAIN_MAX_ROWS: usize = 6;
+
+/// The status dot of a crew thread, a run, or a factory: a half circle for
+/// work that waits (on the user, a review, or a queue), a cross for a
+/// failure, a full circle for work in progress, an empty one otherwise.
+fn dock_status_dot(state: &str) -> (&'static str, ThemeColor) {
+    match state {
+        "needs_you" | "paused" | "draft" | "changed" | "drift" | "waiting" | "queued" => {
+            ("◐", ThemeColor::Warning)
+        }
+        "failed" => ("✗", ThemeColor::Error),
+        "running" => ("●", ThemeColor::Success),
+        _ => ("○", ThemeColor::Muted),
+    }
+}
+
+/// One indented `<dot> <label> · <state>` sub-row.
+fn status_sub_row(theme: &Theme, state: &str, label: &str, state_text: &str) -> Line {
+    let (glyph, color) = dock_status_dot(state);
+    vec![
+        Span::raw("   ".to_string()),
+        theme.fg_span(color, glyph.to_string()),
+        Span::raw(" ".to_string()),
+        theme.fg_span(ThemeColor::Text, dock_text(label)),
+        theme.fg_span(ThemeColor::Dim, " · ".to_string()),
+        theme.fg_span(color, dock_text(state_text)),
+    ]
+}
+
+/// The `+N more` marker under a capped list of sub-rows.
+fn more_sub_row(theme: &Theme, width: usize, more: usize) -> Line {
+    let line = vec![
+        Span::raw("   ".to_string()),
+        theme.fg_span(ThemeColor::Dim, format!("+{more} more")),
+    ];
+    truncate_spans_to_width(&line, width)
+}
+
+/// Expanded crew sub-rows: one row per crew thread, then one row for this
+/// session's own subagents when it has any.
+fn render_expanded_crew_rows(
+    dock: &ActivityDock,
+    captain: &CaptainDockState,
+    theme: &Theme,
+    width: usize,
+) -> Vec<Line> {
+    let shown = captain.crew.len().min(EXPANDED_CAPTAIN_MAX_ROWS);
+    let mut rows: Vec<Line> = captain.crew[..shown]
+        .iter()
+        .map(|member| {
+            let line = status_sub_row(theme, &member.state, &member.label, &member.state_text);
+            truncate_spans_to_width(&line, width)
+        })
+        .collect();
+    if captain.crew.len() > shown {
+        rows.push(more_sub_row(theme, width, captain.crew.len() - shown));
+    }
+    if let Some(breakdown) = subagent_breakdown(dock) {
+        let state = if dock.subagents_running() > 0 {
+            "running"
+        } else {
+            "ready"
+        };
+        let line = status_sub_row(theme, state, "subagents", &breakdown);
+        rows.push(truncate_spans_to_width(&line, width));
+    }
+    rows
+}
 
 /// Status-file text for one dock row: control characters, newlines included, become spaces.
 fn dock_text(value: &str) -> String {
@@ -1365,20 +1482,7 @@ fn render_expanded_captain_rows(
     let mut rows = Vec::new();
     let shown = captain.active.len().min(EXPANDED_CAPTAIN_MAX_ROWS);
     for (index, item) in captain.active[..shown].iter().enumerate() {
-        let (glyph, color) = match item.state.as_str() {
-            "needs_you" | "paused" | "draft" | "changed" | "drift" => ("◐", ThemeColor::Warning),
-            "failed" => ("✗", ThemeColor::Error),
-            "running" => ("●", ThemeColor::Success),
-            _ => ("○", ThemeColor::Muted),
-        };
-        let mut line = vec![
-            Span::raw("   ".to_string()),
-            theme.fg_span(color, glyph.to_string()),
-            Span::raw(" ".to_string()),
-            theme.fg_span(ThemeColor::Text, dock_text(&item.label)),
-            theme.fg_span(ThemeColor::Dim, " · ".to_string()),
-            theme.fg_span(color, dock_text(&item.state_text)),
-        ];
+        let mut line = status_sub_row(theme, &item.state, &item.label, &item.state_text);
         if let Some(step) = item
             .step
             .as_deref()
@@ -1393,12 +1497,7 @@ fn render_expanded_captain_rows(
         rows.push(row);
     }
     if captain.active.len() > shown {
-        let more = captain.active.len() - shown;
-        let line = vec![
-            Span::raw("   ".to_string()),
-            theme.fg_span(ThemeColor::Dim, format!("+{more} more")),
-        ];
-        rows.push(truncate_spans_to_width(&line, width));
+        rows.push(more_sub_row(theme, width, captain.active.len() - shown));
     }
     rows
 }

@@ -1,7 +1,6 @@
-//! The factory page's session surface: the page open (the activity
-//! dock's factory group's destination), the view's key loop, the
-//! refresh cadence, and the daemon `factory_activity` lane the page's
-//! actions ride.
+//! The run page's session surface: the page open (the machines page's
+//! run rows), the view's key loop, the refresh cadence, and the daemon
+//! `factory_activity` lane the page's actions ride.
 
 use std::time::Duration;
 
@@ -13,8 +12,8 @@ use radiata_types::daemon::DaemonCommand;
 use super::{AgentView, Overlay};
 
 use crate::factory_view::{
-    factory_reply_lists_runs, live_run_count, parse_factory_runs, CaptainRunOrigin, FactoryView,
-    FactoryViewAction, FACTORY_WATCH_TICK_MS,
+    factory_reply_lists_runs, live_run_count, parse_factory_runs, CaptainRunOrigin, FactoryRow,
+    FactoryView, FactoryViewAction, FACTORY_WATCH_TICK_MS,
 };
 use crate::interactive::{SelectionOrigin, SessionPanel, SessionSelection};
 use crate::session_ui::{picker_viewport_rows, UI_REQUEST_TIMEOUT_MS};
@@ -41,11 +40,22 @@ pub(crate) enum FactoryUpdate {
         message: String,
         tone: crate::agents_view::StatusTone,
     },
+    /// One `node` action reply (the node view's document): the run and
+    /// state it answers, the request epoch that rejects older selector
+    /// replies, and the reply payload or its request error.
     Node {
-        session: String,
         run_id: String,
         state_id: String,
         request_epoch: u64,
+        result: Result<Value, String>,
+    },
+    /// The node view's template-files fetch (the machine's `library`
+    /// payload): the run and state whose node view is open, and the
+    /// payload (or its independent files-fetch error).
+    NodeFiles {
+        session: String,
+        run_id: String,
+        state_id: String,
         result: Result<Value, String>,
     },
 }
@@ -166,7 +176,7 @@ impl super::SessionUi {
         }
     }
 
-    /// `/fsm`: open the live factory page, turning the factory lane on first
+    /// `/fsm`: open the live run page, turning the factory lane on first
     /// when `factory.enabled` is off (no `/factory on` plus restart needed).
     pub(crate) fn open_fsm_page(&mut self, view: &mut AgentView) {
         let was_supported = self.factory_activity_supported();
@@ -178,10 +188,10 @@ impl super::SessionUi {
             Ok(_) => {}
             Err(error) => self.error_row(&format!("{error:#}"), view),
         }
-        self.open_factory_page(view);
+        self.open_factory_run_page(view);
     }
 
-    /// Open the factory page from the Captain panel: the panel parks, and the
+    /// Open the run page from the Captain panel: the panel parks, and the
     /// page's close returns to it. `run` names the Captain run it opened on.
     pub(crate) fn open_factory_page_from_captain(
         &mut self,
@@ -191,19 +201,17 @@ impl super::SessionUi {
         if let Some(Overlay::Captain(panel)) = view.overlay.take() {
             self.captain_parked = Some(panel);
         }
-        self.open_factory_page(view);
-        if let Some(Overlay::Factory(page)) = view.overlay.as_mut() {
+        self.open_factory_run_page(view);
+        if let Some(page) = view.run_page_mut() {
             page.set_captain_origin(run);
         }
     }
 
-    /// Close the factory page to where it came from: the parked Captain
-    /// panel, the agents view that requested it, the dock, or the editor.
+    /// Close the run page to where it came from: the machines page under
+    /// it, the parked Captain panel, the agents view that requested it, the
+    /// dock, or the editor.
     fn close_factory_page(&mut self, view: &mut AgentView) {
-        let returns_to_captain = matches!(
-            view.overlay.as_ref(),
-            Some(Overlay::Factory(page)) if page.returns_to_captain()
-        );
+        let returns_to_captain = view.run_page().is_some_and(FactoryView::returns_to_captain);
         self.factory_selected_run = None;
         self.factory_view_session = None;
         self.factory_target_session_id = None;
@@ -214,6 +222,17 @@ impl super::SessionUi {
                 self.dirty = true;
                 return;
             }
+        }
+        // The run page opened from the machines page closes back to it.
+        if matches!(view.overlay, Some(Overlay::Factory { page: Some(_), .. })) {
+            if let Some(Overlay::Factory {
+                page: Some(page), ..
+            }) = view.overlay.take()
+            {
+                view.overlay = Some(Overlay::Library(*page));
+            }
+            self.dirty = true;
+            return;
         }
         if self.close_panel_to_agents_view() {
             view.overlay = None;
@@ -232,14 +251,14 @@ impl super::SessionUi {
         run_id: String,
         note: String,
     ) -> Result<()> {
-        let captain_member = match view.overlay.as_ref() {
-            Some(Overlay::Factory(page)) => page.captain_run().and_then(|run| {
+        let captain_member = view
+            .run_page()
+            .and_then(FactoryView::captain_run)
+            .and_then(|run| {
                 run.member
                     .clone()
                     .map(|member| (run.project.clone(), member))
-            }),
-            _ => None,
-        };
+            });
         if let Some((project, member)) = captain_member {
             let text = if note.is_empty() {
                 "resume".to_string()
@@ -269,23 +288,20 @@ impl super::SessionUi {
             .await
     }
 
-    /// Open the factory page: the activity dock's factory group's
-    /// destination (the subagents/heartbeats/shells pages' navigation
-    /// family — the dock's Enter and the click both dispatch here). The
-    /// keypress never waits on the daemon (the heartbeats/bash page
-    /// pattern): the poll cycle's cached graph mounts at once and the
-    /// refresh cadence keeps it current; a daemon without the lane
-    /// reports exactly that instead of mounting nothing silently.
-    pub(crate) fn open_factory_page(&mut self, view: &mut AgentView) {
+    /// Open the run page directly (`/fsm`, the Captain panel): unlike
+    /// [`Self::open_factory_runs`] it mounts without the factory lane too,
+    /// and from a Captain chat whose own session has no local runs it
+    /// routes to the active Captain project's live or paused run.
+    pub(crate) fn open_factory_run_page(&mut self, view: &mut AgentView) {
         Self::mark_opened_directly(view);
         if !self.factory_activity_supported() {
-            let mut page = FactoryView::new(Vec::new(), picker_viewport_rows(view.terminal_rows()));
-            page.set_error(Some(
+            let mut run = FactoryView::new(Vec::new(), picker_viewport_rows(view.terminal_rows()));
+            run.set_error(Some(
                 "Live runs require /factory on and a client restart. Press e to edit machines."
                     .into(),
             ));
             self.factory_view_session = Some(self.session_id.clone());
-            view.overlay = Some(Overlay::Factory(page));
+            view.overlay = Some(Overlay::Factory { run, page: None });
             self.dirty = true;
             return;
         }
@@ -329,33 +345,72 @@ impl super::SessionUi {
         // The mounted view belongs to this durable session: a later
         // rebind fold keeps it only across the SAME session's reattach.
         self.factory_view_session = Some(self.session_id.clone());
-        self.library_view_session = None;
         let initial_graph = if self.factory_target_session_id.is_some() {
             serde_json::json!({"runs": []})
         } else {
             self.factory_graph.clone()
         };
-        let mut page =
+        let mut run =
             FactoryView::from_reply(&initial_graph, picker_viewport_rows(view.terminal_rows()));
         if auto_origin.is_some() {
-            page.set_captain_origin(auto_origin);
+            run.set_captain_origin(auto_origin);
         }
         if let Some(run_id) = auto_select_run {
-            page.select(crate::factory_view::FactoryRow {
-                run_id,
-                state_id: None,
-            });
+            run.select(FactoryRow::header(&run_id));
         }
         if let Some(notice) = starting_notice {
-            page.set_error(Some(notice));
+            run.set_error(Some(notice));
         }
-        view.overlay = Some(Overlay::Factory(page));
+        view.overlay = Some(Overlay::Factory { run, page: None });
         self.sync_factory_selection(view);
         self.dirty = true;
         self.spawn_factory_refresh();
     }
 
-    /// Open a state's node document through the factory activity lane.
+    /// Open the run page (the machines page's run rows, and a return from
+    /// a state's child session), on `row` when given. The keypress never
+    /// waits on the daemon (the heartbeats/bash page pattern): the poll
+    /// cycle's cached graph mounts at once and the refresh cadence keeps
+    /// it current; a daemon without the lane reports exactly that instead
+    /// of mounting nothing silently.
+    pub(crate) fn open_factory_runs(&mut self, view: &mut AgentView, row: Option<FactoryRow>) {
+        if !self.factory_activity_supported() {
+            self.note(
+                "The run page needs a daemon that advertises the factory lane",
+                view,
+            );
+            return;
+        }
+        // The mounted view belongs to this durable session: a later
+        // rebind fold keeps it only across the SAME session's reattach.
+        self.factory_view_session = Some(self.session_id.clone());
+        // The mount holds the fold's malformed-reply contract: a cached
+        // malformed lane mounts with its error line, never as a silent
+        // fake empty state waiting for the first fold.
+        // The run page sits over the machines page it opens from, so its close returns there.
+        let run = FactoryView::from_reply(
+            &self.factory_graph,
+            picker_viewport_rows(view.terminal_rows()),
+        );
+        let page = match view.overlay.take() {
+            Some(Overlay::Library(page)) => Some(Box::new(page)),
+            Some(Overlay::Factory { page, .. }) => page,
+            _ => None,
+        };
+        view.overlay = Some(Overlay::Factory { run, page });
+        if let (Some(row), Some(run)) = (row, view.run_page_mut()) {
+            run.select(row);
+        }
+        self.sync_factory_selection(view);
+        self.dirty = true;
+        self.spawn_factory_refresh();
+    }
+
+    /// Open the node view on one state: mount the (loading) view and
+    /// fetch the node document (the realized prompt, the inputs, the
+    /// answer, the instance list) through the `node` action. The
+    /// selectors pick one instance when the walk moves (`entry` +
+    /// `instance`, both or neither).
     pub(crate) fn open_factory_node(
         &mut self,
         view: &mut AgentView,
@@ -363,12 +418,8 @@ impl super::SessionUi {
         state_id: &str,
         selector: Option<(u64, u64)>,
     ) {
-        if !self.factory_activity_supported()
-            || !self
-                .client
-                .supports_server_capability("factory_node_activity")
-        {
-            let text = "The node view needs a daemon that supports node inspection";
+        if !self.factory_activity_supported() {
+            let text = "The node view needs a daemon that advertises the factory lane";
             self.note(text, view);
             // The factory page covers the transcript, so the status row alone
             // would be invisible: the toast overlay sits above the page.
@@ -377,26 +428,58 @@ impl super::SessionUi {
         }
         self.factory_node_epoch += 1;
         let request_epoch = self.factory_node_epoch;
-        let Some(Overlay::Factory(factory_view)) = view.overlay.as_mut() else {
-            return;
-        };
-        let new_mount = !factory_view
-            .node
-            .as_ref()
-            .is_some_and(|node| node.run_id == run_id && node.state_id == state_id);
-        if new_mount {
-            factory_view.node = Some(crate::factory_view::node::NodeView::loading(
-                run_id, state_id,
-            ));
+        let mut fetch_files = false;
+        let mut spec_id = None;
+        // Whether the focused run is listed with no spec id: only then is
+        // there no machine to read files from (a run the cache does not
+        // list yet keeps the fetch for a later refresh).
+        let mut listed_without_spec = false;
+        if let Some(factory_view) = view.run_page_mut() {
+            let new_mount = !factory_view
+                .node
+                .as_ref()
+                .is_some_and(|node| node.run_id == run_id && node.state_id == state_id);
+            if new_mount {
+                factory_view.node = Some(crate::factory_view::node::NodeView::loading(
+                    run_id, state_id,
+                ));
+            }
+            fetch_files = factory_view
+                .node
+                .as_ref()
+                .is_some_and(|node| node.wants_files(&self.active_session_id));
+            if fetch_files {
+                // The machine's spec id rides the focused run: the node's
+                // template files fetch (the library payload) needs it.
+                let focused = factory_view.focused_run();
+                listed_without_spec = focused.is_some_and(|run| run.spec_id.is_empty());
+                spec_id = focused
+                    .map(|run| run.spec_id.clone())
+                    .filter(|spec| !spec.is_empty());
+            }
         }
-        if let Some(node) = factory_view.node.as_mut() {
+        if let Some(node) = view
+            .run_page_mut()
+            .and_then(|factory_view| factory_view.node.as_mut())
+        {
             node.set_request_epoch(request_epoch, selector);
+            if fetch_files && spec_id.is_some() {
+                node.mark_files_requested(&self.active_session_id);
+            } else if fetch_files && listed_without_spec {
+                // A run with no spec id has no machine to read files from:
+                // the files document reports none instead of loading forever.
+                node.set_files(crate::factory_view::node::NodeFiles::default());
+            }
         }
         let client = self.client.clone();
         let active_session_id = self.factory_activity_session_id();
         let run_id = run_id.to_string();
         let state_id = state_id.to_string();
         let tx = self.factory_updates.clone();
+        // The files fetch's own copies (the node fetch's spawn below
+        // moves the originals).
+        let files_run_id = run_id.clone();
+        let files_state_id = state_id.clone();
         tokio::spawn(async move {
             let mut rest = Map::default();
             if let Some((entry, instance)) = selector {
@@ -407,7 +490,7 @@ impl super::SessionUi {
                 Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
                 client.request_ok(DaemonCommand::FactoryActivity {
                     id: None,
-                    active_session_id: active_session_id.clone(),
+                    active_session_id,
                     action: "node".to_string(),
                     run_id: Some(run_id.clone()),
                     spec_id: Some(state_id.clone()),
@@ -422,13 +505,49 @@ impl super::SessionUi {
                 Err(_) => Err("the node request timed out".to_string()),
             };
             let _ = tx.send(FactoryUpdate::Node {
-                session: active_session_id,
                 run_id,
                 state_id,
                 request_epoch,
                 result,
             });
         });
+        // The node's template files (the machine's library payload) are
+        // fetched until a snapshot lands; this also retries a request lost
+        // when a same-session reattach replaced its active worker.
+        if let Some(spec_id) = spec_id.filter(|_| fetch_files) {
+            let client = self.client.clone();
+            let session = self.active_session_id.clone();
+            let run_id = files_run_id;
+            let state_id = files_state_id;
+            let tx = self.factory_updates.clone();
+            tokio::spawn(async move {
+                let request = DaemonCommand::FactoryActivity {
+                    id: None,
+                    active_session_id: session.clone(),
+                    action: "library".to_string(),
+                    run_id: None,
+                    spec_id: Some(spec_id),
+                    timeout_ms: None,
+                    rest: Map::default(),
+                };
+                // The read may boot the session's kernel, which can outlast
+                // the UI request bound; it runs off the key loop, so it takes
+                // the long-running class like the machines page's drill-in.
+                let result = client
+                    .request_ok_with_timeout(
+                        request,
+                        crate::daemon_client::LONG_RUNNING_REQUEST_TIMEOUT_MS,
+                    )
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+                let _ = tx.send(FactoryUpdate::NodeFiles {
+                    session,
+                    run_id,
+                    state_id,
+                    result,
+                });
+            });
+        }
         self.dirty = true;
     }
 
@@ -445,8 +564,8 @@ impl super::SessionUi {
             return Ok(());
         };
         let action = match view.overlay.as_mut() {
-            Some(Overlay::Factory(factory_view)) => {
-                Some(factory_view.handle_key(&id, view.editor.keybindings()))
+            Some(Overlay::Factory { run, .. }) => {
+                Some(run.handle_key(&id, view.editor.keybindings()))
             }
             _ => None,
         };
@@ -456,7 +575,7 @@ impl super::SessionUi {
             Some(FactoryViewAction::New) => {
                 if self.factory_activity_supported() {
                     self.open_factory_launch(view);
-                } else if let Some(Overlay::Factory(page)) = view.overlay.as_mut() {
+                } else if let Some(page) = view.run_page_mut() {
                     page.set_error(Some(
                         "Enable Factory in /settings > Agents, then restart radiata to launch a run."
                             .into(),
@@ -505,24 +624,18 @@ impl super::SessionUi {
             self.pending_selection_rlm_depth = rlm_depth;
             self.pending_selection_origin = Some(SelectionOrigin {
                 panel: SessionPanel::FactoryRuns {
-                    row: match &view.overlay {
-                        Some(Overlay::Factory(factory_view)) => {
-                            factory_view.selected_row().cloned()
-                        }
-                        _ => None,
-                    },
-                    node: match &view.overlay {
-                        Some(Overlay::Factory(factory_view)) => factory_view
-                            .node
-                            .as_ref()
-                            .map(crate::factory_view::node::NodeView::target),
-                        _ => None,
-                    },
+                    row: view.run_page().and_then(FactoryView::selected_row).cloned(),
+                    // A jump from the node view returns to the node view,
+                    // on the instance it jumped from.
+                    node: view
+                        .run_page()
+                        .and_then(|factory_view| factory_view.node.as_ref())
+                        .map(super::super::factory_view::node::NodeView::target),
                 },
                 closes_to_agents_view: self.panel_returns_to_agents_view,
             });
             self.exit_requested = true;
-        } else if let Some(Overlay::Factory(factory_view)) = view.overlay.as_mut() {
+        } else if let Some(factory_view) = view.run_page_mut() {
             factory_view.set_error(Some(format!(
                 "cannot open {child_id}: no live runtime or saved session yet"
             )));
@@ -613,7 +726,7 @@ impl super::SessionUi {
                 self.toast(&format!("Factory run {run_id} is now {state}"), view);
             }
             Err(error) => {
-                if let Some(Overlay::Factory(factory_view)) = view.overlay.as_mut() {
+                if let Some(factory_view) = view.run_page_mut() {
                     factory_view.set_error(Some(format!("{error:#}")));
                 } else {
                     self.error_row(&format!("{error:#}"), view);
@@ -745,13 +858,6 @@ impl super::SessionUi {
                         data,
                     });
                 }
-                Ok(Err(error)) if crate::daemon_client::is_kernel_not_running(&error) => {
-                    let _ = tx.send(FactoryUpdate::Snapshot {
-                        session: active_session_id,
-                        epoch,
-                        data: serde_json::json!({"runs":[]}),
-                    });
-                }
                 Ok(Err(error)) => {
                     let _ = tx.send(FactoryUpdate::Error {
                         session: active_session_id,
@@ -802,23 +908,45 @@ impl super::SessionUi {
     /// state (the emptiness the view shows is real).
     pub(crate) fn apply_factory_update(&mut self, update: FactoryUpdate, view: &mut AgentView) {
         let update = match update {
+            // The epoch alone names a node request: it is unique per session UI, and a
+            // cross-session switch unmounts the page. A reply addressed to the active id a
+            // same-session reattach replaced still settles its request, so the run refresh
+            // keeps refetching the node.
             FactoryUpdate::Node {
-                session,
                 run_id,
                 state_id,
                 request_epoch,
                 result,
             } => {
-                let node = match view.overlay.as_mut() {
-                    Some(Overlay::Factory(factory_view)) => factory_view
-                        .node
-                        .as_mut()
-                        .filter(|node| node.run_id == run_id && node.state_id == state_id),
-                    _ => None,
-                };
-                let expected = self.factory_activity_session_id();
-                let landed = fold_node_delivery(node, &expected, &session, request_epoch, result);
-                self.dirty |= landed;
+                let node = view
+                    .run_page_mut()
+                    .and_then(|factory_view| factory_view.node.as_mut())
+                    .filter(|node| node.run_id == run_id && node.state_id == state_id);
+                self.dirty |=
+                    node.is_some_and(|node| node.apply_request_result(request_epoch, result));
+                return;
+            }
+            FactoryUpdate::NodeFiles {
+                session,
+                run_id,
+                state_id,
+                result,
+            } => {
+                if session == self.active_session_id {
+                    let node = view
+                        .run_page_mut()
+                        .and_then(|factory_view| factory_view.node.as_mut())
+                        .filter(|node| node.run_id == run_id && node.state_id == state_id);
+                    if let Some(node) = node {
+                        match result {
+                            Ok(data) => {
+                                node.set_files(crate::factory_view::node::NodeFiles::parse(&data));
+                            }
+                            Err(message) => node.set_files_error(&message),
+                        }
+                    }
+                    self.dirty = true;
+                }
                 return;
             }
             other => other,
@@ -834,6 +962,11 @@ impl super::SessionUi {
                 epoch,
                 message,
             } => (session, epoch, Err(message)),
+            FactoryUpdate::Node { .. } | FactoryUpdate::NodeFiles { .. } => {
+                // Handled above (the node documents' early return); the
+                // arm exists so this match stays exhaustive.
+                return;
+            }
             FactoryUpdate::ChildStop {
                 session,
                 message,
@@ -844,7 +977,7 @@ impl super::SessionUi {
                         crate::agents_view::StatusTone::Muted => self.toast(&message, view),
                         crate::agents_view::StatusTone::Warning
                         | crate::agents_view::StatusTone::Error => {
-                            if let Some(Overlay::Factory(factory_view)) = view.overlay.as_mut() {
+                            if let Some(factory_view) = view.run_page_mut() {
                                 factory_view.set_error(Some(message));
                             } else {
                                 self.toast(&message, view);
@@ -856,62 +989,64 @@ impl super::SessionUi {
                 }
                 return;
             }
-            FactoryUpdate::Node { .. } => return,
         };
         // Only refresh deliveries release the refresh slot; child-stop
         // results are independent of any snapshot currently in flight.
         self.factory_refresh_in_flight = false;
         let queued = std::mem::take(&mut self.factory_refresh_queued);
-        let expected_session = self.factory_activity_session_id();
-        if session != expected_session || epoch != self.factory_list_epoch {
+        if session != self.factory_activity_session_id() || epoch != self.factory_list_epoch {
             if queued {
                 self.spawn_factory_refresh();
             }
             return;
         }
-        let external_target = self.factory_target_session_id.is_some();
         match payload {
-            Ok(data) => {
-                let parsed = if external_target {
-                    crate::factory_view::factory_reply_lists_runs(&data)
-                        .then(|| parse_factory_runs(&data))
-                } else {
-                    Self::fold_factory_reply(&mut self.factory_graph, data)
-                };
-                match parsed {
-                    Some(runs) => {
-                        if let Some(Overlay::Factory(factory_view)) = view.overlay.as_mut() {
-                            factory_view.set_error(None);
-                            factory_view.apply_runs(runs);
-                        }
-                        let target = match view.overlay.as_ref() {
-                            Some(Overlay::Factory(factory_view)) => factory_view
-                                .node
-                                .as_ref()
-                                .filter(|node| !node.request_in_flight())
-                                .map(crate::factory_view::node::NodeView::target),
-                            _ => None,
-                        };
-                        if let Some(target) = target {
-                            self.open_factory_node(
-                                view,
-                                &target.run_id,
-                                &target.state_id,
-                                target.instance,
-                            );
-                        }
+            // A Captain run's host session is not this session: its graph feeds
+            // the open page alone and never replaces the dock's own cache.
+            Ok(data) => match if self.factory_target_session_id.is_some() {
+                factory_reply_lists_runs(&data).then(|| parse_factory_runs(&data))
+            } else {
+                Self::fold_factory_reply(&mut self.factory_graph, data)
+            } {
+                Some(runs) => {
+                    // The scoped graph feeds the local run detail and
+                    // the dock; the machines page reads the same cache
+                    // only through its own seams (the mount seed's
+                    // merge, the overview fold's uncarried-row fill, and
+                    // the version-skew fallback's rows), never through this
+                    // fold — this seam never repaints the page (a late
+                    // scoped graph must not erase the all-session rows
+                    // with the attached session's own list).
+                    if let Some(factory_view) = view.run_page_mut() {
+                        factory_view.set_error(None);
+                        factory_view.apply_runs(runs);
                     }
-                    None => {
-                        if let Some(Overlay::Factory(factory_view)) = view.overlay.as_mut() {
-                            factory_view.set_error(Some(
-                                crate::factory_view::MALFORMED_REPLY_ERROR.to_string(),
-                            ));
-                        }
+                    // A mounted node view refreshes with the run: its
+                    // instance list and document follow the live state.
+                    let target = view
+                        .run_page()
+                        .and_then(|factory_view| factory_view.node.as_ref())
+                        .filter(|node| !node.request_in_flight())
+                        .map(crate::factory_view::node::NodeView::target);
+                    if let Some(target) = target {
+                        self.open_factory_node(
+                            view,
+                            &target.run_id,
+                            &target.state_id,
+                            target.instance,
+                        );
                     }
                 }
-            }
+                None => {
+                    if let Some(factory_view) = view.run_page_mut() {
+                        factory_view.set_error(Some(
+                            crate::factory_view::MALFORMED_REPLY_ERROR.to_string(),
+                        ));
+                    }
+                }
+            },
             Err(message) => {
-                if let Some(Overlay::Factory(factory_view)) = view.overlay.as_mut() {
+                if let Some(factory_view) = view.run_page_mut() {
                     factory_view.set_error(Some(message));
                 }
             }
@@ -928,13 +1063,11 @@ impl super::SessionUi {
     /// refresh tick): the view owns the selection, the session UI owns
     /// the spawned refresh.
     pub(crate) fn sync_factory_selection(&mut self, view: &AgentView) {
-        self.factory_selected_run = match &view.overlay {
-            Some(Overlay::Factory(factory_view)) => factory_view
-                .selected_run()
-                .map(|run| run.run_id.clone())
-                .filter(|run_id| !run_id.is_empty()),
-            _ => None,
-        };
+        self.factory_selected_run = view
+            .run_page()
+            .and_then(FactoryView::selected_run)
+            .map(|run| run.run_id.clone())
+            .filter(|run_id| !run_id.is_empty());
     }
 }
 
@@ -959,32 +1092,10 @@ fn factory_child_selection(
     Some((SessionSelection::open_summary(summary)?, rlm_depth))
 }
 
-/// Fold one `node` delivery into the mounted view. A delivery for the
-/// current session lands when no newer fetch replaced it; one a rebind
-/// superseded retires its epoch instead — its reply can never land, and a
-/// preserved view left in flight would skip every later refresh.
-fn fold_node_delivery(
-    node: Option<&mut crate::factory_view::node::NodeView>,
-    current_session: &str,
-    session: &str,
-    request_epoch: u64,
-    result: Result<Value, String>,
-) -> bool {
-    let Some(node) = node else {
-        return false;
-    };
-    if session == current_session {
-        node.apply_request_result(request_epoch, result)
-    } else {
-        node.retire_request(request_epoch);
-        false
-    }
-}
-
 #[cfg(test)]
 mod fold_tests {
     use super::super::SessionUi;
-    use super::{factory_child_selection, fold_node_delivery, SessionIdentity, SessionSelection};
+    use super::{factory_child_selection, SessionIdentity, SessionSelection};
     use serde_json::json;
 
     /// A factory child opens through the roster: among this session's
@@ -1057,41 +1168,5 @@ mod fold_tests {
         let runs = taken.expect("the well-formed batch is taken");
         assert_eq!(runs.len(), 1);
         assert_eq!(cache["runs"][0]["runId"], "r2");
-    }
-
-    /// A rebind moves the view to a new active session while a node fetch
-    /// is in flight: that reply can never land, so its delivery retires the
-    /// epoch instead of leaving the preserved view in flight forever.
-    #[test]
-    fn a_rebind_superseded_node_delivery_retires_its_request() {
-        use crate::factory_view::node::NodeView;
-        let mut node = NodeView::loading("run", "worker");
-        node.set_request_epoch(3, Some((0, 1)));
-        let superseded = json!({
-            "state": {"instances": [{"entry": 0, "index": 0, "status": "running"}]},
-            "entry": {"index": 0, "status": "running"},
-            "instance": {"index": 0, "status": "running", "prompt": "late"},
-        });
-        assert!(!fold_node_delivery(
-            Some(&mut node),
-            "new-session",
-            "old-session",
-            3,
-            Ok(superseded),
-        ));
-        assert!(!node.request_in_flight());
-        // Retirement keeps the selector, so the retry opens the instance
-        // the superseded fetch asked for.
-        assert_eq!(node.target().instance, Some((0, 1)));
-
-        node.set_request_epoch(4, None);
-        assert!(fold_node_delivery(
-            Some(&mut node),
-            "same-session",
-            "same-session",
-            4,
-            Err("timeout".to_string()),
-        ));
-        assert_eq!(node.error.as_deref(), Some("timeout"));
     }
 }

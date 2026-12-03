@@ -5,13 +5,10 @@
 //! redesign), layers come from the longest forward path, an edge that
 //! skips layers runs through one dummy column per skipped layer, and two
 //! barycenter sweeps order each layer. Forward edges run down between
-//! the layers; guards label their source before a merge, or an unshared
-//! target arrow. Back edges leave their source labelled, climb the
-//! right-hand gutter, and drop into their target.
+//! the layers and end in `▼ <label>`; back edges leave their source
+//! labelled, climb the right-hand gutter, and drop into their target.
 
-use std::collections::HashMap;
-
-use super::diagram::{node_glyph, FactoryNodeState, FactoryState, FactoryTransition, ROUTER_MODEL};
+use super::diagram::{FactoryState, FactoryTransition};
 use crate::theme::{Theme, ThemeColor};
 use crate::{Line, Span};
 
@@ -19,6 +16,8 @@ use crate::{Line, Span};
 const TEXT_MAX: usize = 26;
 const GAP: usize = 3;
 const MARGIN: usize = 2;
+/// The canvas bound: a dense graph renders a one-line notice instead of
+/// allocating an unbounded grid.
 const MAX_DIAGRAM_CELLS: usize = 250_000;
 pub(crate) const BOX_ROWS: usize = 4;
 
@@ -27,57 +26,85 @@ const DOWN: u8 = 2;
 const LEFT: u8 = 4;
 const RIGHT: u8 = 8;
 
-/// Interactive/live rendering options for [`block_diagram_with_options`].
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct DiagramRenderOptions<'a> {
-    /// Selected state id: paints its box border, bold title, and detail in
-    /// cyan (`ThemeColor::Accent`).
-    pub selected_state: Option<&'a str>,
-    /// Optional live run node map: overlays status glyphs and border colors.
-    pub live_nodes: Option<&'a HashMap<String, FactoryNodeState>>,
-    /// Optional viewport width budget: when narrower than the natural layout,
-    /// tightens box text width and inter-box gaps so 80-col terminals keep
-    /// multi-column fan-outs and back-edge gutters unclipped.
-    pub max_width: Option<usize>,
-    /// The model of agent states that name no model or role (the run's host model), shown as
-    /// `inherit (<model>)`; empty means pa's default model.
-    pub inherit_model: Option<&'a str>,
-}
-
 /// What one canvas cell paints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Border,
+    Selected,
     Title,
     Detail,
-    SelectedBorder,
-    SelectedTitle,
-    SelectedDetail,
-    StatusBorder(ThemeColor),
-    StatusTitle(ThemeColor),
-    /// The detail line of a step whose model the router picks.
-    Routed,
     Arrow,
     Label,
+    /// A live box's border, in the state's status color (the run view's
+    /// overlay: the box frame takes the status color).
+    LiveBorder(ThemeColor),
+    /// A live box's title, in the state's status color.
+    LiveTitle(ThemeColor),
+    /// A live box's detail line, in the state's status color.
+    LiveDetail(ThemeColor),
+    /// A fired edge's arrow or label (the last-fired window paints
+    /// Success, mirroring the run rows' fired-edge green).
+    Fired,
+    /// One nested child row under a live box (the run view's occupancy
+    /// detail: the spawned sessions under the state).
+    Child(ThemeColor),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cell {
     Empty,
     Line(u8),
-    /// Perpendicular straight runs cross without joining.
-    Crossing,
     Char(char, Role),
 }
 
-/// The rendered diagram. `node_spans` records each state's `(id, top_row,
-/// bottom_row)` in visual order (top-to-bottom, left-to-right) so callers
-/// can step nodes with `↑`/`↓` and auto-scroll the selected box into view.
+/// One nested child session row under a live state box: the child's
+/// display label and its live status color.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverlayChild {
+    pub label: String,
+    pub color: ThemeColor,
+}
+
+/// One state's live overlay (the run view's live paint over the same
+/// layout the machine view draws).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OverlayNode {
+    /// The status color (the box's border and title take it).
+    pub color: ThemeColor,
+    /// The status glyph riding the box's top border.
+    pub glyph: char,
+    /// The occupancy fragment appended to the detail line.
+    pub occupancy: String,
+    /// The spawned child sessions nested under the box.
+    pub children: Vec<OverlayChild>,
+}
+
+/// The live overlay a run view paints over the block diagram: per-state
+/// status and the last-fired edge set. Overlay changes only styles and
+/// adds child rows; the base layout never moves.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct DiagramOverlay {
+    pub nodes: std::collections::HashMap<String, OverlayNode>,
+    /// The fired transitions, keyed `from + to + when` (the same identity
+    /// `FactoryEdge::matches` uses).
+    pub fired: std::collections::HashSet<String>,
+}
+
+impl DiagramOverlay {
+    /// One fired-edge key, matching a transition's identity (a join's
+    /// sources in any order, like `FactoryEdge::matches`).
+    pub(crate) fn fired_key(from: &[String], to: &str, when: Option<&str>) -> String {
+        let mut from = from.to_vec();
+        from.sort();
+        format!("{}->{}@{}", from.join(" + "), to, when.unwrap_or(""))
+    }
+}
+
+/// The rendered diagram and the first row of each state's box (by the
+/// state's index), so a view can scroll a selected state into sight.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BlockDiagram {
     pub lines: Vec<Line>,
-    pub node_spans: Vec<(String, usize, usize)>,
-    #[cfg(test)]
     pub node_rows: Vec<usize>,
 }
 
@@ -95,17 +122,33 @@ struct BackEdge {
     label: Option<String>,
 }
 
-/// The rows between two layers: back-edge departures, source-side guards,
-/// forward channels, back-edge arrivals, then the arrow row.
+/// The rows between two layers: back-edge departures, forward channels,
+/// back-edge arrivals, then the arrow row.
 struct Band {
     top: usize,
     departures: Vec<usize>,
-    labels: Vec<usize>,
     channels: Vec<(usize, usize)>,
     arrivals: Vec<usize>,
-    entry: Option<usize>,
     arrow: Option<usize>,
     height: usize,
+}
+
+/// The route value of an `eq` guard (`approve`), else the whole guard.
+fn short_label(when: &str) -> String {
+    when.rsplit_once(" eq ")
+        .map_or(when, |(_, value)| value)
+        .trim_matches('"')
+        .to_string()
+}
+
+/// An edge's label: `join` for a join's edges, else its guard's short
+/// label.
+fn edge_label(transition: &FactoryTransition) -> Option<String> {
+    if transition.from.len() > 1 {
+        Some("join".to_string())
+    } else {
+        transition.when.as_deref().map(short_label)
+    }
 }
 
 /// A box's second line: what runs there (a mermaid node's shape label,
@@ -121,50 +164,9 @@ fn detail(state: &FactoryState) -> String {
         return "resident".to_string();
     }
     match (&state.model, &state.subagent) {
-        // An inheriting step shows the model it resolves to; the box has no room for a prefix.
-        (Some(model), _) if model.starts_with("inherit (") => model.clone(),
         (Some(model), _) => format!("agent · {}", model.rsplit('/').next().unwrap_or(model)),
         (None, Some(subagent)) => format!("agent · {subagent}"),
         (None, None) => "agent".to_string(),
-    }
-}
-
-/// The mark of a step whose model the router picks.
-pub(crate) const ROUTER_GLYPH: &str = "\u{21c4}";
-
-/// Whether the step names the router role model (its badge may carry a thinking level).
-pub(crate) fn is_router_step(state: &FactoryState) -> bool {
-    state.model.as_deref().is_some_and(|model| {
-        model == ROUTER_MODEL || model.starts_with(&format!("{ROUTER_MODEL} \u{b7} "))
-    })
-}
-
-/// A router step's detail line: the model the router picked for the latest instance, else
-/// the router itself until the step starts.
-fn routed_detail(state: &FactoryState, live: Option<&FactoryNodeState>) -> Option<String> {
-    if !is_router_step(state) {
-        return None;
-    }
-    let routed = live.and_then(FactoryNodeState::routed_model);
-    Some(match routed {
-        Some(model) => format!(
-            "{ROUTER_GLYPH} {}",
-            model.rsplit('/').next().unwrap_or(model)
-        ),
-        None => format!("{ROUTER_GLYPH} {ROUTER_MODEL}"),
-    })
-}
-
-/// Clip a box's detail line; an `agent · <model> · <thinking>` badge drops its `agent` prefix,
-/// then clips its model, so the thinking level stays readable.
-fn clip_detail(text: &str, max: usize) -> String {
-    match text.rsplit_once(" · ") {
-        Some((head, level)) if head.contains(" · ") && text.chars().count() > max => {
-            let model = head.strip_prefix("agent · ").unwrap_or(head);
-            let room = max.saturating_sub(level.chars().count() + 3);
-            format!("{} · {level}", clip(model, room))
-        }
-        _ => clip(text, max),
     }
 }
 
@@ -177,161 +179,103 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// Two barycenter sweeps, down then up, visiting only each item's neighbors.
-fn order_layers(
-    layers: &mut [Vec<usize>],
-    segments: &[Segment],
-    incoming: &[Vec<usize>],
-    outgoing: &[Vec<usize>],
-) {
-    let mut position = vec![0f64; incoming.len()];
-    let renumber = |row: &[usize], position: &mut [f64]| {
-        for (at, &item) in row.iter().enumerate() {
-            position[item] = at as f64;
-        }
-    };
-    for row in layers.iter() {
-        renumber(row, &mut position);
-    }
-    for _ in 0..2 {
-        for row in layers.iter_mut().skip(1) {
-            let mut sorted: Vec<(usize, f64)> = row
-                .iter()
-                .map(|&item| {
-                    let neighbors = &incoming[item];
-                    let average = if neighbors.is_empty() {
-                        position[item]
-                    } else {
-                        neighbors
-                            .iter()
-                            .map(|&edge| {
-                                #[cfg(test)]
-                                tests::count_ordering_visit();
-                                position[segments[edge].from]
-                            })
-                            .sum::<f64>()
-                            / neighbors.len() as f64
-                    };
-                    (item, average)
-                })
-                .collect();
-            sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
-            *row = sorted.into_iter().map(|(item, _)| item).collect();
-            renumber(row, &mut position);
-        }
-        for row in layers.iter_mut().rev().skip(1) {
-            let mut sorted: Vec<(usize, f64)> = row
-                .iter()
-                .map(|&item| {
-                    let neighbors = &outgoing[item];
-                    let average = if neighbors.is_empty() {
-                        position[item]
-                    } else {
-                        neighbors
-                            .iter()
-                            .map(|&edge| {
-                                #[cfg(test)]
-                                tests::count_ordering_visit();
-                                position[segments[edge].to]
-                            })
-                            .sum::<f64>()
-                            / neighbors.len() as f64
-                    };
-                    (item, average)
-                })
-                .collect();
-            sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
-            *row = sorted.into_iter().map(|(item, _)| item).collect();
-            renumber(row, &mut position);
-        }
-    }
-}
-
-/// Lay out and draw the diagram with default options.
-pub(crate) fn block_diagram(
-    theme: &Theme,
-    states: &[FactoryState],
-    transitions: &[FactoryTransition],
-) -> BlockDiagram {
-    block_diagram_with_options(theme, states, transitions, &DiagramRenderOptions::default())
-}
-
-/// Lay out and draw the diagram with optional selection highlight, live node
-/// status overlay, and adaptive width fitting.
-pub(crate) fn block_diagram_with_options(
-    theme: &Theme,
-    states: &[FactoryState],
-    transitions: &[FactoryTransition],
-    options: &DiagramRenderOptions<'_>,
-) -> BlockDiagram {
-    let presets: &[(usize, usize, usize)] = match options.max_width {
-        Some(_) => &[(TEXT_MAX, GAP, MARGIN), (20, 2, 1), (16, 1, 1), (13, 1, 0)],
-        None => &[(TEXT_MAX, GAP, MARGIN)],
-    };
-    let mut best: Option<BlockDiagram> = None;
-    for &(text_max, gap, margin) in presets {
-        let diagram =
-            render_diagram_pass(theme, states, transitions, options, text_max, gap, margin);
-        let max_line = diagram
-            .lines
-            .iter()
-            .map(|row| crate::width::line_width(row))
-            .max()
-            .unwrap_or(0);
-        if options.max_width.is_none_or(|limit| max_line <= limit) {
-            return diagram;
-        }
-        best = Some(diagram);
-    }
-    best.unwrap_or_else(|| BlockDiagram {
-        lines: Vec::new(),
-        node_spans: Vec::new(),
-        #[cfg(test)]
-        node_rows: Vec::new(),
-    })
-}
-
+/// Lay out and draw the diagram. `selected` (a state index) paints that
+/// state's box in the accent.
 #[expect(
     clippy::too_many_lines,
     reason = "one layout pass: edges, layers, order, positions, rows, then the drawing; split, each step would only pass the same tables along"
 )]
-fn render_diagram_pass(
+pub(crate) fn block_diagram(
     theme: &Theme,
     states: &[FactoryState],
     transitions: &[FactoryTransition],
-    options: &DiagramRenderOptions<'_>,
-    text_max: usize,
-    gap: usize,
-    margin: usize,
+    selected: Option<usize>,
+    overlay: Option<&DiagramOverlay>,
 ) -> BlockDiagram {
     let n = states.len();
     if n == 0 {
         return BlockDiagram {
             lines: Vec::new(),
-            node_spans: Vec::new(),
-            #[cfg(test)]
             node_rows: Vec::new(),
         };
     }
     let index_of = |id: &str| states.iter().position(|state| state.id == id);
+    // Each state's live overlay row count (the nested children grow the
+    // layer band below the box; the box itself never moves).
+    let overlay_children = |item: usize| -> &[OverlayChild] {
+        overlay
+            .and_then(|overlay| overlay.nodes.get(&states[item].id))
+            .map_or(&[] as &[OverlayChild], |node| &node.children)
+    };
+    // The fired (from, to) index pairs: a transition in the overlay's
+    // last-fired window lights its arrow and label (the run rows'
+    // fired-edge green, on the same diagram).
+    let fired_pairs: std::collections::HashSet<(usize, usize)> =
+        overlay.map_or_else(std::collections::HashSet::new, |overlay| {
+            transitions
+                .iter()
+                .filter(|transition| {
+                    overlay.fired.contains(&DiagramOverlay::fired_key(
+                        &transition.from,
+                        &transition.to,
+                        transition.when.as_deref(),
+                    ))
+                })
+                .flat_map(|transition| {
+                    let to = index_of(&transition.to);
+                    transition
+                        .from
+                        .iter()
+                        .filter_map(move |source| Some((index_of(source)?, to?)))
+                })
+                .collect()
+        });
+    // The fired edges' labels, keyed by target: a sibling guarded edge
+    // with the same from+to never cross-marks (the fired window names the
+    // guard that fired).
+    let fired_labels: std::collections::HashSet<(usize, String)> =
+        overlay.map_or_else(std::collections::HashSet::new, |overlay| {
+            transitions
+                .iter()
+                .filter(|transition| {
+                    overlay.fired.contains(&DiagramOverlay::fired_key(
+                        &transition.from,
+                        &transition.to,
+                        transition.when.as_deref(),
+                    ))
+                })
+                .filter_map(|transition| Some((index_of(&transition.to)?, edge_label(transition)?)))
+                .collect()
+        });
     // Every transition source is one edge; a join labels its edges "join".
     let mut edges: Vec<(usize, usize, Option<String>)> = Vec::new();
     let mut self_loops: Vec<Vec<String>> = vec![Vec::new(); n];
+    // Each self-loop's own fired status, by state and label (a loop lights
+    // only when that loop's transition is in the fired window).
+    let mut fired_loops: std::collections::HashSet<(usize, String)> =
+        std::collections::HashSet::new();
     for transition in transitions {
         let Some(to) = index_of(&transition.to) else {
             continue;
         };
-        let label = if transition.from.len() > 1 {
-            Some("join".to_string())
-        } else {
-            transition.label.clone()
-        };
+        let label = edge_label(transition);
         for source in &transition.from {
             let Some(from) = index_of(source) else {
                 continue;
             };
             if from == to {
-                self_loops[from].push(label.clone().unwrap_or_else(|| "again".to_string()));
+                let label = label.clone().unwrap_or_else(|| "again".to_string());
+                let fired = overlay.is_some_and(|overlay| {
+                    overlay.fired.contains(&DiagramOverlay::fired_key(
+                        &transition.from,
+                        &transition.to,
+                        transition.when.as_deref(),
+                    ))
+                });
+                if fired {
+                    fired_loops.insert((from, label.clone()));
+                }
+                self_loops[from].push(label);
             } else {
                 edges.push((from, to, label.clone()));
             }
@@ -398,31 +342,6 @@ fn render_diagram_pass(
     }
     let depth = layer.iter().copied().max().map_or(0, |max| max + 1);
 
-    let too_large = || BlockDiagram {
-        lines: vec![vec![theme.fg_span(
-            ThemeColor::Muted,
-            format!(
-                "[diagram too large to render: {} states, {} transitions]",
-                states.len(),
-                transitions.len()
-            ),
-        )]],
-        node_spans: Vec::new(),
-        #[cfg(test)]
-        node_rows: Vec::new(),
-    };
-    // Bound dummy items and segments before expanding long forward edges.
-    let expanded_segments = edges
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !is_back[*index])
-        .fold(0usize, |count, (_, (from, to, _))| {
-            count.saturating_add(layer[*to] - layer[*from])
-        });
-    if expanded_segments > MAX_DIAGRAM_CELLS {
-        return too_large();
-    }
-
     // Items: the states first (item i is state i), then one dummy per
     // skipped layer of a long edge.
     let mut item_layer: Vec<usize> = layer.clone();
@@ -460,111 +379,141 @@ fn render_diagram_pass(
         layers[item_layer[item]].push(item);
     }
 
-    let mut incoming = vec![Vec::new(); items];
-    let mut outgoing = vec![Vec::new(); items];
-    for (index, segment) in segments.iter().enumerate() {
-        incoming[segment.to].push(index);
-        outgoing[segment.from].push(index);
+    // Two barycenter sweeps, down then up.
+    let mut position = vec![0f64; items];
+    let renumber = |layers: &Vec<Vec<usize>>, position: &mut Vec<f64>| {
+        for row in layers {
+            for (at, &item) in row.iter().enumerate() {
+                position[item] = at as f64;
+            }
+        }
+    };
+    renumber(&layers, &mut position);
+    for _ in 0..2 {
+        for current in 1..layers.len() {
+            let key: Vec<(usize, f64)> = layers[current]
+                .iter()
+                .map(|&item| {
+                    let sources: Vec<f64> = segments
+                        .iter()
+                        .filter(|segment| segment.to == item)
+                        .map(|segment| position[segment.from])
+                        .collect();
+                    let average = if sources.is_empty() {
+                        position[item]
+                    } else {
+                        sources.iter().sum::<f64>() / sources.len() as f64
+                    };
+                    (item, average)
+                })
+                .collect();
+            let mut sorted = key;
+            sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+            layers[current] = sorted.into_iter().map(|(item, _)| item).collect();
+            renumber(&layers, &mut position);
+        }
+        for current in (0..layers.len().saturating_sub(1)).rev() {
+            let key: Vec<(usize, f64)> = layers[current]
+                .iter()
+                .map(|&item| {
+                    let targets: Vec<f64> = segments
+                        .iter()
+                        .filter(|segment| segment.from == item)
+                        .map(|segment| position[segment.to])
+                        .collect();
+                    let average = if targets.is_empty() {
+                        position[item]
+                    } else {
+                        targets.iter().sum::<f64>() / targets.len() as f64
+                    };
+                    (item, average)
+                })
+                .collect();
+            let mut sorted = key;
+            sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+            layers[current] = sorted.into_iter().map(|(item, _)| item).collect();
+            renumber(&layers, &mut position);
+        }
     }
-    order_layers(&mut layers, &segments, &incoming, &outgoing);
 
     // Box text and widths; dummies are one column.
     let titles: Vec<String> = states
         .iter()
-        .map(|state| {
-            let raw = match options.live_nodes.and_then(|nodes| nodes.get(&state.id)) {
-                Some(node) => {
-                    let glyph = if node.is_active() {
-                        "●"
-                    } else {
-                        node_glyph(&node.status).0
-                    };
-                    let occ = node.occupancy_label();
-                    if occ.is_empty() {
-                        format!("{glyph} {}", state.id)
-                    } else {
-                        format!("{glyph} {} ({occ})", state.id)
-                    }
-                }
-                None if options.live_nodes.is_some() => format!("○ {}", state.id),
-                None => state.id.clone(),
-            };
-            clip(&raw, text_max)
-        })
+        .map(|state| clip(&state.id, TEXT_MAX))
         .collect();
     let details: Vec<String> = states
         .iter()
-        .map(|state| {
-            let live = options.live_nodes.and_then(|nodes| nodes.get(&state.id));
-            match routed_detail(state, live) {
-                Some(text) => clip(&text, text_max),
-                None => clip_detail(&detail(state), text_max),
-            }
-        })
+        .map(|state| clip(&detail(state), TEXT_MAX))
         .collect();
     let width: Vec<usize> = (0..items)
         .map(|item| {
             if item < n {
+                // A live box's detail line grows by its occupancy
+                // fragment (`… · 3 run · 2 queued`): the box widens with
+                // it, so the counts never clip.
+                let occupancy = overlay
+                    .and_then(|overlay| overlay.nodes.get(&states[item].id))
+                    .map_or(0, |node| {
+                        if node.occupancy.is_empty() {
+                            0
+                        } else {
+                            node.occupancy.chars().count() + 3
+                        }
+                    });
                 titles[item]
                     .chars()
                     .count()
-                    .max(details[item].chars().count())
+                    .max(details[item].chars().count() + occupancy)
                     + 4
             } else {
                 1
             }
         })
         .collect();
-    let occupied: Vec<usize> = (0..items)
-        .map(|item| {
-            let loop_room = if item < n && !self_loops[item].is_empty() {
-                1 + 2 + self_loops[item].join(", ").chars().count()
-            } else {
-                0
-            };
-            let guard_end = outgoing[item]
-                .iter()
-                .filter_map(|&edge| {
-                    let segment = &segments[edge];
-                    (incoming[segment.to].len() > 1)
-                        .then_some(segment.label.as_ref())
-                        .flatten()
-                })
-                .map(|label| width[item] / 2 + 2 + label.chars().count())
-                .max()
-                .unwrap_or(0);
-            let target_guard_end = incoming[item]
-                .first()
-                .filter(|_| incoming[item].len() == 1)
-                .and_then(|&edge| segments[edge].label.as_ref())
-                .map_or(0, |label| width[item] / 2 + 2 + label.chars().count());
-            let entry_end = if item < n && states[item].entry {
-                width[item] / 2 + 2 + "start".len()
-            } else {
-                0
-            };
-            (width[item] + loop_room)
-                .max(guard_end)
-                .max(target_guard_end)
-                .max(entry_end)
-        })
-        .collect();
+    // A self-looping box keeps room for its `↺ label` before the next box
+    // on its layer (the last box's label runs into the margin).
+    let loop_room = |item: usize| -> usize {
+        if item < n && !self_loops[item].is_empty() {
+            self_loops[item].join(", ").chars().count() + 3
+        } else {
+            0
+        }
+    };
     let row_width = |row: &Vec<usize>| -> usize {
-        row.iter().map(|&item| occupied[item]).sum::<usize>() + gap * row.len().saturating_sub(1)
+        row.iter().map(|&item| width[item]).sum::<usize>()
+            + GAP * row.len().saturating_sub(1)
+            + row
+                .iter()
+                .take(row.len().saturating_sub(1))
+                .map(|&item| loop_room(item))
+                .sum::<usize>()
     };
     let widest = layers.iter().map(row_width).max().unwrap_or(0);
     let mut x = vec![0usize; items];
     for row in &layers {
-        let mut at = margin + (widest - row_width(row)) / 2;
+        let mut at = MARGIN + (widest - row_width(row)) / 2;
         for &item in row {
             x[item] = at;
-            at += occupied[item] + gap;
+            at += width[item] + GAP + loop_room(item);
         }
     }
     let center = |item: usize| x[item] + width[item] / 2;
 
     // Back edges take gutter columns, the shortest span innermost.
     backs.sort_by_key(|back| layer[back.from] - layer[back.to]);
+    let too_large = || BlockDiagram {
+        lines: vec![vec![theme.fg_span(
+            ThemeColor::Muted,
+            format!(
+                "[diagram too large to render: {} states, {} transitions]",
+                states.len(),
+                transitions.len()
+            ),
+        )]],
+        // Every state points at the notice row, so a selected state still
+        // resolves its row.
+        node_rows: vec![0; states.len()],
+    };
     // Each back edge costs at least a departure row, an arrival row, and
     // two gutter columns, so 4 * backs^2 cells is a floor. Reject before
     // the label pass when that floor alone exceeds the canvas bound.
@@ -575,22 +524,21 @@ fn render_diagram_pass(
     {
         return too_large();
     }
-    // A back-edge label shares its departure row with the band's forward
-    // wires and with the vertical drops of later back edges; a crossing
-    // cell would replace a label character. Start each label past the last
-    // wire it would cross, and put the gutter beyond the shifted label.
-    let crossing_columns = |band: usize| -> Vec<usize> {
-        #[cfg(test)]
-        tests::count_label_scan();
-        let mut columns: Vec<usize> = layers[band - 1]
+    // A back-edge label shares its departure row with the source layer's
+    // forward wires and with the drops of the other back edges that leave
+    // that layer; a crossing cell would replace a label character. Start
+    // each label past the last wire it would cross, and put the gutter
+    // beyond the shifted labels.
+    let crossing_columns = |source_layer: usize| -> Vec<usize> {
+        let mut columns: Vec<usize> = layers[source_layer]
             .iter()
-            .filter(|&&item| !outgoing[item].is_empty())
+            .filter(|&&item| segments.iter().any(|segment| segment.from == item))
             .map(|&item| center(item))
             .collect();
         columns.extend(
             backs
                 .iter()
-                .filter(|back| layer[back.from] + 1 == band)
+                .filter(|back| layer[back.from] == source_layer)
                 .map(|back| center(back.from)),
         );
         columns
@@ -600,16 +548,15 @@ fn render_diagram_pass(
         .map(|back| {
             back.label.as_ref().map(|label| {
                 let text_width = label.chars().count() + 2;
+                let columns = crossing_columns(layer[back.from]);
                 let mut start = center(back.from) + 2;
-                loop {
-                    let crossing = crossing_columns(layer[back.from] + 1)
-                        .into_iter()
-                        .filter(|column| *column >= start && *column < start + text_width)
-                        .max();
-                    match crossing {
-                        Some(column) => start = column + 1,
-                        None => break,
-                    }
+                while let Some(column) = columns
+                    .iter()
+                    .copied()
+                    .filter(|column| *column >= start && *column < start + text_width)
+                    .max()
+                {
+                    start = column + 1;
                 }
                 start
             })
@@ -625,7 +572,7 @@ fn render_diagram_pass(
         })
         .max()
         .unwrap_or(0)
-        .max(margin + widest + 2);
+        .max(MARGIN + widest + 2);
     let gutter = |k: usize| gutter_start + 2 * k;
 
     // Rows: band b sits above layer b (band `depth` below the last).
@@ -643,9 +590,10 @@ fn render_diagram_pass(
         let mut entering = false;
         if b < depth {
             for &item in &layers[b] {
-                let sources: Vec<usize> = incoming[item]
+                let sources: Vec<usize> = segments
                     .iter()
-                    .map(|&edge| segments[edge].from)
+                    .filter(|segment| segment.to == item)
+                    .map(|segment| segment.from)
                     .collect();
                 entering |= !sources.is_empty();
                 if sources.len() > 1 || sources.iter().any(|&source| center(source) != center(item))
@@ -657,19 +605,11 @@ fn render_diagram_pass(
         let wants_arrow = b < depth
             && layers[b].iter().any(|&item| {
                 item < n
-                    && (!incoming[item].is_empty() || arrivals.iter().any(|&k| backs[k].to == item))
+                    && (segments.iter().any(|segment| segment.to == item)
+                        || arrivals.iter().any(|&k| backs[k].to == item)
+                        || (b == 0 && states[item].entry))
             });
-        let labels: Vec<usize> = if b < depth {
-            layers[b]
-                .iter()
-                .filter(|&&item| incoming[item].len() > 1)
-                .flat_map(|&item| incoming[item].iter().copied())
-                .filter(|&edge| segments[edge].label.is_some())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut row = y + departures.len() + labels.len();
+        let mut row = y + departures.len();
         let channels: Vec<(usize, usize)> = needs_channel
             .iter()
             .map(|&item| {
@@ -678,11 +618,6 @@ fn render_diagram_pass(
             })
             .collect();
         row += arrivals.len();
-        let entry = (b < depth && layers[b].iter().any(|&item| item < n && states[item].entry))
-            .then(|| {
-                row += 1;
-                row - 1
-            });
         let arrow = wants_arrow.then(|| {
             row += 1;
             row - 1
@@ -693,10 +628,8 @@ fn render_diagram_pass(
         bands.push(Band {
             top: y,
             departures,
-            labels,
             channels,
             arrivals,
-            entry,
             arrow,
             height: row - y,
         });
@@ -704,7 +637,16 @@ fn render_diagram_pass(
         if b < depth {
             layer_top[b] = y;
             let real = layers[b].iter().any(|&item| item < n);
-            y += if real { BOX_ROWS } else { 1 };
+            // The layer's rows: the boxes plus the deepest nested child
+            // column under any of them (run mode only; the machine view's
+            // overlay is None and the height is BOX_ROWS exactly).
+            let nested = layers[b]
+                .iter()
+                .filter(|&&item| item < n)
+                .map(|&item| overlay_children(item).len())
+                .max()
+                .unwrap_or(0);
+            y += if real { BOX_ROWS + nested } else { 1 };
         }
     }
     let height = y;
@@ -713,81 +655,143 @@ fn render_diagram_pass(
         .filter_map(|(_, _, label)| label.as_ref().map(|label| label.chars().count()))
         .max()
         .unwrap_or(0);
-    let canvas_width = (margin + widest + label_room + 4).max(if backs.is_empty() {
+    let canvas_width = ((MARGIN + widest + label_room + 4).max(if backs.is_empty() {
         0
     } else {
         gutter(backs.len() - 1) + 2
-    });
+    }) + self_loops
+        .iter()
+        .map(|labels| labels.join(", ").chars().count() + 4)
+        .max()
+        .unwrap_or(0))
+    .max(states.iter().enumerate().fold(0, |widest, (item, _)| {
+        // The nested child rows under a live box can outreach the
+        // box itself: the canvas widens so their labels fit.
+        let children = overlay_children(item)
+            .iter()
+            .map(|child| child.label.chars().count() + 4)
+            .max()
+            .unwrap_or(0);
+        widest.max(x[item] + 2 + children)
+    }));
     if canvas_width.saturating_mul(height) > MAX_DIAGRAM_CELLS {
         return too_large();
     }
     let mut canvas = Canvas(vec![vec![Cell::Empty; canvas_width]; height]);
 
     // Boxes and dummy columns.
-    let mut node_spans: Vec<(String, usize, usize)> = Vec::with_capacity(n);
     for (b, row) in layers.iter().enumerate() {
         let top = layer_top[b];
         for &item in row {
             if item >= n {
                 let rows = if row.iter().any(|&other| other < n) {
                     BOX_ROWS
+                        + row
+                            .iter()
+                            .filter(|&&other| other < n)
+                            .map(|&other| overlay_children(other).len())
+                            .max()
+                            .unwrap_or(0)
                 } else {
                     1
                 };
                 canvas.vertical(center(item), top, top + rows - 1);
                 continue;
             }
-            node_spans.push((states[item].id.clone(), top, top + BOX_ROWS));
-            let is_selected = options.selected_state == Some(states[item].id.as_str());
-            let (border_role, title_role, detail_role) = if is_selected {
-                (
-                    Role::SelectedBorder,
-                    Role::SelectedTitle,
-                    Role::SelectedDetail,
-                )
-            } else if let Some(live_nodes) = options.live_nodes {
-                let color = match live_nodes.get(&states[item].id) {
-                    Some(node) if node.is_active() => ThemeColor::Accent,
-                    Some(node) => node_glyph(&node.status).1,
-                    None => ThemeColor::Dim,
+            let live = overlay.and_then(|overlay| overlay.nodes.get(&states[item].id));
+            let chosen = selected == Some(item);
+            // The live box's frame takes the state's status color; the
+            // selected frame stays the accent (the selection stays
+            // distinct from the status paint).
+            let (role, [top_left, top_right, bottom_left, bottom_right, rule_char, side]) =
+                if chosen {
+                    (Role::Selected, ['┏', '┓', '┗', '┛', '━', '┃'])
+                } else if let Some(node) = live {
+                    (Role::LiveBorder(node.color), ['┌', '┐', '└', '┘', '─', '│'])
+                } else {
+                    (Role::Border, ['┌', '┐', '└', '┘', '─', '│'])
                 };
-                (
-                    Role::StatusBorder(color),
-                    Role::StatusTitle(color),
-                    Role::Detail,
-                )
-            } else {
-                (Role::Border, Role::Title, Role::Detail)
-            };
-            let detail_role = if detail_role == Role::Detail && is_router_step(&states[item]) {
-                Role::Routed
-            } else {
-                detail_role
-            };
             let inner = width[item] - 2;
-            let stroke: String = std::iter::repeat_n('─', inner).collect();
-            canvas.put(x[item], top, &format!("┌{stroke}┐"), border_role);
-            canvas.put(x[item], top + 3, &format!("└{stroke}┘"), border_role);
-            for (offset, (text, text_role)) in
-                [(&titles[item], title_role), (&details[item], detail_role)]
-                    .into_iter()
-                    .enumerate()
+            let bottom_rule: String = std::iter::repeat_n(rule_char, inner).collect();
+            // The status glyph rides the top border's first inner cell; the bottom border stays a
+            // plain rule.
+            let mut top_rule: Vec<char> = bottom_rule.chars().collect();
+            if let (Some(node), Some(first)) = (live, top_rule.first_mut()) {
+                *first = node.glyph;
+            }
+            let top_rule: String = top_rule.into_iter().collect();
+            canvas.put(
+                x[item],
+                top,
+                &format!("{top_left}{top_rule}{top_right}"),
+                role,
+            );
+            canvas.put(
+                x[item],
+                top + 3,
+                &format!("{bottom_left}{bottom_rule}{bottom_right}"),
+                role,
+            );
+            let mut detail_text = details[item].clone();
+            if let Some(node) = live {
+                if !node.occupancy.is_empty() {
+                    detail_text = format!("{detail_text} · {}", node.occupancy);
+                    // The occupancy grows the detail line; it clips to
+                    // the box's own width like the base detail does.
+                    detail_text = clip(&detail_text, width[item].saturating_sub(4));
+                }
+            }
+            for (offset, (text, text_role)) in [
+                (
+                    &titles[item],
+                    live.map_or(Role::Title, |node| Role::LiveTitle(node.color)),
+                ),
+                (
+                    &detail_text,
+                    live.map_or(Role::Detail, |node| Role::LiveDetail(node.color)),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let line_y = top + 1 + offset;
-                canvas.put(x[item], line_y, "│", border_role);
+                canvas.put(x[item], line_y, &side.to_string(), role);
                 canvas.put(x[item] + 2, line_y, text, text_role);
-                canvas.put(x[item] + width[item] - 1, line_y, "│", border_role);
+                canvas.put(x[item] + width[item] - 1, line_y, &side.to_string(), role);
             }
             if !self_loops[item].is_empty() {
-                canvas.put(
-                    x[item] + width[item] + 1,
-                    top + 2,
-                    &format!("↺ {}", self_loops[item].join(", ")),
-                    Role::Label,
-                );
+                // Each self-loop label lights only when ITS loop fired.
+                let mut at = x[item] + width[item] + 1;
+                canvas.put(at, top + 2, "↺ ", Role::Label);
+                at += 2;
+                for (index, label) in self_loops[item].iter().enumerate() {
+                    if index > 0 {
+                        canvas.put(at, top + 2, ", ", Role::Label);
+                        at += 2;
+                    }
+                    let role = if fired_loops.contains(&(item, label.clone())) {
+                        Role::Fired
+                    } else {
+                        Role::Label
+                    };
+                    canvas.put(at, top + 2, label, role);
+                    at += label.chars().count();
+                }
             }
         }
     }
+
+    // A box's border role, for the tees edges punch into it: the
+    // selection's accent, else the live status color, else the plain frame.
+    let border_role = |item: usize| {
+        if selected == Some(item) {
+            Role::Selected
+        } else if let Some(node) = overlay.and_then(|overlay| overlay.nodes.get(&states[item].id)) {
+            Role::LiveBorder(node.color)
+        } else {
+            Role::Border
+        }
+    };
 
     // Forward segments, band by band.
     for b in 1..depth {
@@ -804,13 +808,13 @@ fn render_diagram_pass(
             let start = band.top.saturating_sub(1);
             let mut line_start = start;
             if from < n {
+                let tee = if selected == Some(from) { '┳' } else { '┬' };
+                let role = border_role(from);
+                // The tee rides the box's own bottom border (the layer's
+                // trailing child rows sit below it); the line then drops
+                // through them to the band.
                 let tee_row = (layer_top[item_layer[from]] + BOX_ROWS - 1).min(start);
-                let tee_role = if options.selected_state == Some(states[from].id.as_str()) {
-                    Role::SelectedBorder
-                } else {
-                    Role::Border
-                };
-                canvas.put(center(from), tee_row, "┬", tee_role);
+                canvas.put(center(from), tee_row, &tee.to_string(), role);
                 line_start = tee_row;
             }
             let end = if to < n {
@@ -835,46 +839,48 @@ fn render_diagram_pass(
                     .find(|(item, _)| *item == to)
                     .expect("pushed above");
                 if let Some(label) = &segment.label {
-                    if incoming[to].len() == 1 && !entry.1.contains(label) {
+                    if !entry.1.contains(label) {
                         entry.1.push(label.clone());
                     }
                 }
             }
         }
-        for (at, &edge) in band.labels.iter().enumerate() {
-            let segment = &segments[edge];
-            if let Some(label) = &segment.label {
-                canvas.label(
-                    center(segment.from) + 2,
-                    band.top + band.departures.len() + at,
-                    label,
-                );
-            }
-        }
         if let Some(arrow) = band.arrow {
             for (item, labels) in arrow_labels {
-                canvas.put(center(item), arrow, "▼", Role::Arrow);
+                let fired = (0..n).any(|from| fired_pairs.contains(&(from, item)));
+                canvas.put(
+                    center(item),
+                    arrow,
+                    "▼",
+                    if fired { Role::Fired } else { Role::Arrow },
+                );
+                // Each label lights only when ITS guard fired: sibling
+                // guarded edges share one from+to pair, and the fired
+                // window names the guard that fired.
                 let mut at = center(item) + 2;
                 for (index, label) in labels.iter().enumerate() {
                     if index > 0 {
-                        canvas.label(at, arrow, ", ");
+                        canvas.label_role(at, arrow, ", ", Role::Label);
                         at += 2;
                     }
-                    canvas.label(at, arrow, label);
+                    let label_fired = fired_labels.contains(&(item, label.clone()));
+                    let role = if label_fired {
+                        Role::Fired
+                    } else {
+                        Role::Label
+                    };
+                    canvas.label_role(at, arrow, label, role);
                     at += label.chars().count();
                 }
             }
         }
     }
-    // Entry markers get their own row, separate from incoming guards.
-    for (b, band) in bands.iter().take(depth).enumerate() {
-        if let Some(entry) = band.entry {
-            for &item in &layers[b] {
-                if item < n && states[item].entry {
-                    canvas.vertical(center(item), entry, layer_top[b] - 1);
-                    canvas.put(center(item), entry, "▼", Role::Arrow);
-                    canvas.label(center(item) + 2, entry, "start");
-                }
+    // The entry arrows.
+    if let Some(arrow) = bands[0].arrow {
+        for &item in layers.first().into_iter().flatten() {
+            if item < n && states[item].entry {
+                canvas.put(center(item), arrow, "▼", Role::Arrow);
+                canvas.label(center(item) + 2, arrow, "start");
             }
         }
     }
@@ -892,36 +898,78 @@ fn render_diagram_pass(
             continue;
         };
         let Some(arrival) = target_band.arrivals.iter().position(|&a| a == k).map(|at| {
-            target_band.top
-                + target_band.departures.len()
-                + target_band.labels.len()
-                + target_band.channels.len()
-                + at
+            target_band.top + target_band.departures.len() + target_band.channels.len() + at
         }) else {
             continue;
         };
         let column = gutter(k);
         let bottom = layer_top[layer[back.from]] + BOX_ROWS - 1;
-        let tee_role = if options.selected_state == Some(states[back.from].id.as_str()) {
-            Role::SelectedBorder
+        let tee = if selected == Some(back.from) {
+            '┳'
         } else {
-            Role::Border
+            '┬'
         };
-        canvas.put(center(back.from), bottom, "┬", tee_role);
+        let role = border_role(back.from);
+        canvas.put(center(back.from), bottom, &tee.to_string(), role);
         canvas.vertical(center(back.from), bottom, departure);
         canvas.horizontal(departure, center(back.from), column);
         canvas.vertical(column, arrival, departure);
         canvas.horizontal(arrival, center(back.to), column);
         let arrow = target_band.arrow.unwrap_or(arrival + 1);
         canvas.vertical(center(back.to), arrival, arrow);
-        canvas.put(center(back.to), arrow, "▼", Role::Arrow);
+        // The target's arrow cell is shared with the band's forward
+        // edges: it lights when ANY incoming edge fired (this back edge
+        // or a forward one), never overwriting a fired paint with a
+        // plain one.
+        let fired = fired_pairs.contains(&(back.from, back.to))
+            || (0..n).any(|from| fired_pairs.contains(&(from, back.to)));
+        canvas.put(
+            center(back.to),
+            arrow,
+            "▼",
+            if fired { Role::Fired } else { Role::Arrow },
+        );
         if let Some(label) = &back.label {
+            // The label lights only when THIS edge's guard fired, like the
+            // forward labels (the shared arrow above lights for any edge).
+            let label_fired = fired_pairs.contains(&(back.from, back.to))
+                && fired_labels.contains(&(back.to, label.clone()));
+            let role = if label_fired {
+                Role::Fired
+            } else {
+                Role::Label
+            };
             let start = label_starts[k].unwrap_or_else(|| center(back.from) + 2);
-            canvas.label(start, departure, &format!(" {label} "));
+            canvas.label_role(start, departure, &format!(" {label} "), role);
         }
     }
 
-    #[cfg(test)]
+    // The nested child sessions under a live box: one row per spawned
+    // child, indented under the box's left edge. Painted AFTER the edges:
+    // an outgoing line passes behind a label (text over the line), never
+    // a hole in the label.
+    if let Some(overlay) = overlay {
+        for item in 0..n {
+            let Some(node) = overlay.nodes.get(&states[item].id) else {
+                continue;
+            };
+            let top = layer_top[item_layer[item]];
+            let count = node.children.len();
+            // The label clips to the box's own width (a layer's boxes sit
+            // GAP apart; a longer label would run into the neighbor's).
+            let room = width[item].saturating_sub(4);
+            for (k, child) in node.children.iter().enumerate() {
+                let row = top + BOX_ROWS + k;
+                let branch = if k + 1 < count { '├' } else { '└' };
+                canvas.put(
+                    x[item] + 2,
+                    row,
+                    &format!("{branch}─ {}", clip(&child.label, room)),
+                    Role::Child(child.color),
+                );
+            }
+        }
+    }
     let node_rows = (0..n).map(|item| layer_top[item_layer[item]]).collect();
     let lines = canvas
         .0
@@ -929,38 +977,39 @@ fn render_diagram_pass(
         .map(|row| {
             let mut line: Line = Vec::new();
             let mut run = String::new();
-            let mut run_style: Option<(ThemeColor, bool)> = None;
+            let mut run_color: Option<ThemeColor> = None;
             for cell in row {
-                let (ch, color, bold) = match cell {
-                    Cell::Empty => (' ', ThemeColor::Text, false),
-                    Cell::Line(bits) => (line_char(bits), ThemeColor::Dim, false),
-                    Cell::Crossing => ('┊', ThemeColor::Dim, false),
-                    Cell::Char(ch, role) => match role {
-                        Role::Border | Role::Detail => (ch, ThemeColor::Muted, false),
-                        Role::Title => (ch, ThemeColor::ToolTitle, false),
-                        Role::Routed => (ch, ThemeColor::MdLink, false),
-                        Role::SelectedBorder | Role::SelectedDetail => {
-                            (ch, ThemeColor::Accent, false)
-                        }
-                        Role::SelectedTitle => (ch, ThemeColor::Accent, true),
-                        Role::StatusBorder(color) | Role::StatusTitle(color) => (ch, color, false),
-                        Role::Arrow => (ch, ThemeColor::Text, false),
-                        Role::Label => (ch, ThemeColor::Warning, false),
-                    },
+                let (ch, color) = match cell {
+                    Cell::Empty => (' ', ThemeColor::Text),
+                    Cell::Line(bits) => (line_char(bits), ThemeColor::Dim),
+                    Cell::Char(ch, role) => (
+                        ch,
+                        match role {
+                            Role::Border | Role::Detail => ThemeColor::Muted,
+                            Role::Selected => ThemeColor::Accent,
+                            Role::Title => ThemeColor::ToolTitle,
+                            Role::Arrow => ThemeColor::Text,
+                            Role::Label => ThemeColor::Warning,
+                            Role::LiveBorder(color)
+                            | Role::LiveTitle(color)
+                            | Role::LiveDetail(color)
+                            | Role::Child(color) => color,
+                            Role::Fired => ThemeColor::Success,
+                        },
+                    ),
                 };
-                if run_style != Some((color, bold)) && !run.is_empty() {
-                    let (rc, rb) = run_style.unwrap_or((ThemeColor::Text, false));
-                    let span = theme.fg_span(rc, std::mem::take(&mut run));
-                    line.push(if rb { theme.bold(span) } else { span });
+                if run_color != Some(color) && !run.is_empty() {
+                    line.push(theme.fg_span(
+                        run_color.unwrap_or(ThemeColor::Text),
+                        std::mem::take(&mut run),
+                    ));
                 }
-                run_style = Some((color, bold));
+                run_color = Some(color);
                 run.push(ch);
             }
             let trimmed = run.trim_end().to_string();
             if !trimmed.is_empty() {
-                let (rc, rb) = run_style.unwrap_or((ThemeColor::Text, false));
-                let span = theme.fg_span(rc, trimmed);
-                line.push(if rb { theme.bold(span) } else { span });
+                line.push(theme.fg_span(run_color.unwrap_or(ThemeColor::Text), trimmed));
             }
             if line.is_empty() {
                 line.push(Span::raw(""));
@@ -968,12 +1017,7 @@ fn render_diagram_pass(
             line
         })
         .collect();
-    BlockDiagram {
-        lines,
-        node_spans,
-        #[cfg(test)]
-        node_rows,
-    }
+    BlockDiagram { lines, node_rows }
 }
 
 /// The character grid the diagram draws on: lines merge into junctions,
@@ -984,11 +1028,9 @@ impl Canvas {
     fn connect(&mut self, x: usize, y: usize, bits: u8) {
         if let Some(cell) = self.0.get_mut(y).and_then(|row| row.get_mut(x)) {
             *cell = match *cell {
-                Cell::Line(old) if matches!((old, bits), (3, 12) | (12, 3)) => Cell::Crossing,
                 Cell::Line(old) => Cell::Line(old | bits),
                 Cell::Empty => Cell::Line(bits),
-                Cell::Crossing if !matches!(bits, 0 | 3 | 12) => Cell::Line(15),
-                Cell::Crossing | Cell::Char(..) => *cell,
+                Cell::Char(..) => *cell,
             };
         }
     }
@@ -1021,10 +1063,15 @@ impl Canvas {
 
     /// A label writes only over empty cells and plain horizontal runs.
     fn label(&mut self, x: usize, y: usize, text: &str) {
+        self.label_role(x, y, text, Role::Label);
+    }
+
+    /// A label in an explicit role (the fired edge's Success paint).
+    fn label_role(&mut self, x: usize, y: usize, text: &str, role: Role) {
         for (offset, ch) in text.chars().enumerate() {
             if let Some(cell) = self.0.get_mut(y).and_then(|row| row.get_mut(x + offset)) {
                 if matches!(*cell, Cell::Empty | Cell::Line(4 | 8 | 12)) {
-                    *cell = Cell::Char(ch, Role::Label);
+                    *cell = Cell::Char(ch, role);
                 }
             }
         }

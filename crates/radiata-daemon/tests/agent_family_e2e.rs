@@ -34,7 +34,7 @@ use radiata_core::session_engine::agent_messaging::{
     register_agent_message_host_handlers, register_agent_observe_host_handlers,
     AgentFamilyRelationship, AgentMessageController,
 };
-use radiata_core::session_engine::rlm_host::{RlmSpawnRequest, RlmSubagentHost};
+use radiata_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
 use radiata_daemon::agent_messaging::{LinkAgentMessageController, LinkAgentObserveController};
 use radiata_daemon::rlm_children::{ParentIdentity, SupervisorChildSessions};
 use radiata_daemon::supervisor_link::SupervisorLink;
@@ -430,6 +430,7 @@ async fn parent_child_agent_message_round_trip_end_to_end() {
         session_file: Some(parent_session_file),
         thinking: None,
         child_script: Some(child_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let handle = children
         .spawn(RlmSpawnRequest {
@@ -438,6 +439,7 @@ async fn parent_child_agent_message_round_trip_end_to_end() {
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -762,6 +764,7 @@ async fn family_edges_never_cross_families_end_to_end() {
             session_file: Some(file.clone()),
             thinking: None,
             child_script: Some(kid_script.to_string_lossy().to_string()),
+            refine_child: false,
         });
         let handle = children
             .spawn(RlmSpawnRequest {
@@ -770,6 +773,7 @@ async fn family_edges_never_cross_families_end_to_end() {
                 model: None,
                 thinking: None,
                 cwd: None,
+                kind: RlmSpawnKind::Subagent,
                 spawned_by_request_id: None,
                 factory: None,
             })
@@ -904,6 +908,7 @@ async fn family_edges_never_cross_families_end_to_end() {
         session_file: Some(kid_a_file.clone()),
         thinking: None,
         child_script: Some(kid_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let grandkid_handle = kid_children
         .spawn(RlmSpawnRequest {
@@ -912,6 +917,7 @@ async fn family_edges_never_cross_families_end_to_end() {
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -1224,6 +1230,7 @@ async fn parent_renames_a_child_end_to_end() {
         session_file: Some(parent_session_file.clone()),
         thinking: None,
         child_script: Some(child_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let handle = children
         .spawn(RlmSpawnRequest {
@@ -1232,6 +1239,7 @@ async fn parent_renames_a_child_end_to_end() {
             model: None,
             thinking: None,
             cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -1617,6 +1625,7 @@ async fn passivated_child_recent_messages_reads_its_file_end_to_end() {
         session_file: parent_summary["sessionFile"].as_str().map(str::to_string),
         thinking: None,
         child_script: Some(kid_script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     children
         .spawn(RlmSpawnRequest {
@@ -1624,6 +1633,7 @@ async fn passivated_child_recent_messages_reads_its_file_end_to_end() {
             name: Some("kid-a".to_string()),
             model: None,
             thinking: None,
+            kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
             factory: None,
@@ -1786,6 +1796,7 @@ async fn family_members_read_each_others_transcripts_end_to_end() {
             session_file: summary["sessionFile"].as_str().map(str::to_string),
             thinking: None,
             child_script: Some(kid_script.to_string_lossy().to_string()),
+            refine_child: false,
         });
         let mut handles = Vec::new();
         for kid in kids {
@@ -1795,6 +1806,7 @@ async fn family_members_read_each_others_transcripts_end_to_end() {
                     name: Some((*kid).to_string()),
                     model: None,
                     thinking: None,
+                    kind: RlmSpawnKind::Subagent,
                     cwd: None,
                     spawned_by_request_id: None,
                     factory: None,
