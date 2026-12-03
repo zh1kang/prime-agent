@@ -60,6 +60,20 @@ if [ -d "$REPO/prime-agent-runtime/src" ]; then
     done
 fi
 
+# Sync the bundled skills: the kernel venv installs the Python skills from
+# this directory, so they must match the installed binary.
+if [ -d "$REPO/skills" ]; then
+    mkdir -p "$DEST/skills"
+    rsync -a --delete --exclude='__pycache__' "$REPO/skills/" "$DEST/skills/"
+fi
+
+# Stamp the version manifest with the workspace version the binary was built from.
+VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$REPO/Cargo.toml" | head -n 1)"
+if [ -n "$VERSION" ] && [ -f "$DEST/package.json" ]; then
+    sed -i.bak "s/\"version\": \"[^\"]*\"/\"version\": \"$VERSION\"/" "$DEST/package.json"
+    rm -f "$DEST/package.json.bak"
+fi
+
 if [ "${1:-}" = "--restart" ]; then
     RADIATA_BIN="$(command -v radiata 2>/dev/null || echo "$HOME/.local/bin/radiata")"
     if [ -x "$RADIATA_BIN" ]; then
