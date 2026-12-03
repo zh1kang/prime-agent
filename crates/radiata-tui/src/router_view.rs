@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 const PROFILE_FILENAME: &str = "router-profile.json";
 const QUOTA_CACHE_FILENAME: &str = "router-quota-cache.json";
 const HEALTH_FILENAME: &str = "router-health.json";
+/// `SOFT_THRESHOLD` and `HARD_THRESHOLD` in `model_router.py`.
+const SOFT_THRESHOLD: f64 = 90.0;
+const HARD_THRESHOLD: f64 = 98.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresetSpec {
@@ -43,7 +46,7 @@ pub const PRESETS: &[PresetSpec] = &[
         priority: "favor_cost",
         switchyard: false,
         efficient_model: "antigravity/gemini-4-carbon",
-        capable_model: "antigravity/gemini-4-neon",
+        capable_model: "anthropic/claude-opus-5-5",
         sensitivity: "balanced",
     },
     PresetSpec {
@@ -62,8 +65,8 @@ pub const PRESETS: &[PresetSpec] = &[
         cost_efficient: true,
         priority: "favor_cost",
         switchyard: false,
-        efficient_model: "antigravity/gemini-4-carbon",
-        capable_model: "antigravity/gemini-4-neon",
+        efficient_model: "anthropic/claude-haiku-5-5",
+        capable_model: "anthropic/claude-sonnet-5-5",
         sensitivity: "balanced",
     },
     PresetSpec {
@@ -72,8 +75,8 @@ pub const PRESETS: &[PresetSpec] = &[
         cost_efficient: false,
         priority: "throughput_only",
         switchyard: false,
-        efficient_model: "antigravity/gemini-4-carbon",
-        capable_model: "antigravity/gemini-4-neon",
+        efficient_model: "anthropic/claude-haiku-5-5",
+        capable_model: "anthropic/claude-sonnet-5-5",
         sensitivity: "balanced",
     },
     PresetSpec {
@@ -83,7 +86,7 @@ pub const PRESETS: &[PresetSpec] = &[
         priority: "cost_only",
         switchyard: false,
         efficient_model: "openai-codex/gpt-6-luna",
-        capable_model: "antigravity/gemini-4-neon",
+        capable_model: "openai-codex/gpt-6.1-sol",
         sensitivity: "frugal",
     },
     PresetSpec {
@@ -373,7 +376,29 @@ impl RouterProfileDraft {
                 }
             }
         }
+        draft.drop_unknown_models();
         draft
+    }
+
+    /// Mirrors `load_routing_profile`: a saved model that left the catalog takes its preset's
+    /// default, and Switchyard stays on only while the resulting pair is valid. The file is
+    /// rewritten only on the next save.
+    fn drop_unknown_models(&mut self) {
+        let spec = PRESETS
+            .iter()
+            .find(|p| p.slug == self.preset_slug)
+            .copied()
+            .unwrap_or(PRESETS[0]);
+        let known = |model: &str| CATALOG.iter().any(|c| c.model == model);
+        if !known(&self.efficient_model) {
+            self.efficient_model = spec.efficient_model.to_string();
+        }
+        if !known(&self.capable_model) {
+            self.capable_model = spec.capable_model.to_string();
+        }
+        if self.validate_switchyard().is_some() {
+            self.switchyard_enabled = false;
+        }
     }
 }
 
@@ -880,9 +905,9 @@ impl RouterView {
 
     fn pool_ok(&self, pool: &str, tier: &str) -> (bool, f64, f64, f64) {
         let limit = if matches!(tier, "strong" | "frontier") {
-            98.0
+            HARD_THRESHOLD
         } else {
-            90.0
+            SOFT_THRESHOLD
         };
         match self.pools.iter().find(|p| p.pool == pool) {
             Some(p) => (
@@ -1071,6 +1096,9 @@ fn load_health_map(path: &Path) -> HashMap<String, (bool, f64, f64)> {
         return out;
     };
     for (pool, entry) in pools {
+        if !POOLS.contains(&pool.as_str()) {
+            continue;
+        }
         let open_until = entry
             .get("open_until")
             .and_then(Value::as_f64)
@@ -1088,6 +1116,23 @@ fn load_health_map(path: &Path) -> HashMap<String, (bool, f64, f64)> {
     out
 }
 
+/// Mirrors `POOLS` in `model_router.py`; health rows of any other pool are ignored.
+const POOLS: &[&str] = &[
+    "claude",
+    "codex",
+    "antigravity-gemini",
+    "antigravity-claude-gpt",
+];
+
+fn provider_pools(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => &POOLS[0..1],
+        "codex" => &POOLS[1..2],
+        "antigravity" => &POOLS[2..4],
+        _ => &[],
+    }
+}
+
 fn build_pool_snapshots(
     providers: Option<&[ProviderUsage]>,
     health: &HashMap<String, (bool, f64, f64)>,
@@ -1095,15 +1140,25 @@ fn build_pool_snapshots(
     let mut map: HashMap<String, f64> = HashMap::new();
     if let Some(list) = providers {
         for p in list {
+            // `_canonical_provider` in `model_router.py`.
+            let name = match p.provider.to_ascii_lowercase().as_str() {
+                "claude" | "anthropic" | "claude-cli" => "claude",
+                "codex" | "openai-codex" => "codex",
+                "antigravity" | "agy" => "antigravity",
+                _ => continue,
+            };
+            // A provider that reported only an error counts as full, as `PoolQuota.used_percent`.
             if p.error.is_some() && p.windows.is_empty() {
+                for pool in provider_pools(name) {
+                    map.entry((*pool).to_string()).or_insert(100.0);
+                }
                 continue;
             }
-            let name = p.provider.to_ascii_lowercase();
-            match name.as_str() {
+            match name {
                 "claude" | "codex" => {
                     if let Some(max_pct) = p.windows.iter().map(|w| w.used_percent).reduce(f64::max)
                     {
-                        map.insert(name, max_pct);
+                        map.insert(name.to_string(), max_pct);
                     }
                 }
                 "antigravity" => {
@@ -1151,13 +1206,7 @@ fn build_pool_snapshots(
             }
         }
     }
-    let order = [
-        "claude",
-        "codex",
-        "antigravity-gemini",
-        "antigravity-claude-gpt",
-    ];
-    order
+    POOLS
         .iter()
         .filter_map(|&pool| {
             let used = map.get(pool).copied()?;
@@ -1258,7 +1307,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("Routing Strategy")));
         assert!(rows.iter().any(|r| r.contains("Live Tier Preview")));
         assert!(rows.iter().any(|r| r.contains("antigravity-gemini")));
-        assert!(rows.iter().any(|r| r.contains("antigravity/gemini-4-neon")));
+        assert!(rows.iter().any(|r| r.contains("antigravity/gemini-4-carbon")));
         for row in &rows {
             assert!(str_width(row) <= 90, "{row:?}");
         }
@@ -1337,5 +1386,80 @@ mod tests {
             assert_ne!(thinking, "xhigh", "tier {tier} must never use xhigh");
         }
         assert!(CATALOG.iter().all(|c| c.thinking != "xhigh"));
+    }
+
+    #[test]
+    fn unknown_saved_model_takes_the_preset_default_without_rewriting_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILE_FILENAME);
+        let stale = r#"{"name":"Coding agents","preset_type":"coding-agents","routing_mode":"auto",
+            "switchyard_routing_enabled":true,
+            "switchyard_settings":{"efficient_model":"cursor/composer-2.5-fast",
+              "capable_model":"antigravity/gemini-4-neon","sensitivity_config_name":"balanced"}}"#;
+        std::fs::write(&path, stale).unwrap();
+        let mut view = RouterView::open_in(dir.path().to_path_buf(), None, false);
+        assert_eq!(view.draft.efficient_model, "antigravity/gemini-4-carbon");
+        assert_eq!(view.draft.capable_model, "antigravity/gemini-4-neon");
+        // carbon -> neon fails the 2x cost gate, so Switchyard stays off.
+        assert!(!view.draft.switchyard_enabled);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
+        assert_eq!(view.handle_key("s", &kb()), RouterViewAction::Saved);
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["switchyard_settings"]["efficient_model"],
+            "antigravity/gemini-4-carbon"
+        );
+    }
+
+    #[test]
+    fn presets_name_catalog_models() {
+        for spec in PRESETS {
+            assert!(
+                CATALOG.iter().any(|c| c.model == spec.efficient_model),
+                "{}",
+                spec.slug
+            );
+            assert!(
+                CATALOG.iter().any(|c| c.model == spec.capable_model),
+                "{}",
+                spec.slug
+            );
+        }
+    }
+
+    #[test]
+    fn pool_headroom_ignores_removed_pools_and_matches_the_python_binding_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(HEALTH_FILENAME),
+            r#"{"pools":{"cursor-third-party":{"open_until":9999999999,"failure_ewma":1.0},
+                "codex":{"open_until":9999999999,"failure_ewma":0.5}}}"#,
+        )
+        .unwrap();
+        let providers = parse_usage(
+            r#"[
+              {"provider":"codex","usage":null,"error":{"message":"not logged in"}},
+              {"provider":"cursor","usage":{"tertiary":{"usedPercent":100,"windowMinutes":43200}}},
+              {"provider":"antigravity","rateWindowLabels":{"primary":"Gemini Models","secondary":"Claude and GPT"},
+               "usage":{"primary":{"usedPercent":99.5,"windowMinutes":10080},
+                        "secondary":{"usedPercent":3,"windowMinutes":300}}}
+            ]"#,
+        )
+        .unwrap();
+        let report = UsageReport::Loaded(providers);
+        let view = RouterView::open_in(dir.path().to_path_buf(), Some(&report), false);
+        let pools: Vec<(&str, f64, bool)> = view
+            .pools
+            .iter()
+            .map(|p| (p.pool.as_str(), p.used_percent, p.circuit_open))
+            .collect();
+        assert_eq!(
+            pools,
+            [
+                ("codex", 100.0, true),
+                ("antigravity-gemini", 99.5, false),
+                ("antigravity-claude-gpt", 3.0, false),
+            ]
+        );
     }
 }

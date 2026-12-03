@@ -173,9 +173,19 @@ _FALLBACK_CLI_BANNER_MARKERS = (
     "overloaded_error",
 )
 
+# Copies of ``CLI_BANNER_ERROR_MARKERS`` and ``MODEL_ERROR_MARKERS`` in
+# ``prime-agent-runtime/src/rlm/model_router.py``, used only when that module
+# cannot be loaded. ``test_model_router`` checks they stay in step.
+_FALLBACK_MODEL_ERROR_MARKERS = (
+    "model is not supported",
+    "model_not_found",
+    "does not exist or you do not have access",
+    "unknown model",
+)
+
 
 def captain_is_provider_error(text):
-    """True when ``text`` describes a provider quota, rate-limit, or auth failure."""
+    """True when ``text`` describes a provider quota, rate-limit, auth, or unsupported-model failure."""
     if not isinstance(text, str) or not text.strip():
         return False
     try:
@@ -185,7 +195,9 @@ def captain_is_provider_error(text):
     except Exception:
         pass
     lowered = text.lower()
-    return any(marker in lowered for marker in _FALLBACK_CLI_BANNER_MARKERS)
+    return any(
+        marker in lowered for marker in _FALLBACK_CLI_BANNER_MARKERS + _FALLBACK_MODEL_ERROR_MARKERS
+    )
 
 
 def captain_is_cli_banner_error(text):
@@ -356,7 +368,10 @@ def captain_record_and_fallback(
     attempt=1,
     exclude=(),
 ):
-    """Record a quota/auth failure on ``model`` and pick the next healthy fallback.
+    """Record a provider failure on ``model`` and pick the next healthy fallback.
+
+    ``detail`` may be any failure text ("No response produced" counts as a
+    generic failure); an empty ``detail`` is recorded as a quota failure.
 
     Returns ``(fallback_model, fallback_thinking, note_or_None, exhausted_reason_or_None)``.
     """

@@ -41,6 +41,12 @@ EWMA_ALPHA = 0.2
 RATE_LIMIT_COOLDOWN_SECONDS = 60.0
 QUOTA_COOLDOWN_SECONDS = 15 * 60.0
 AUTH_COOLDOWN_SECONDS = 30 * 60.0
+# A generic failure (for example "No response produced") opens the pool only after
+# this many in a row, so one flaky turn never takes a whole pool out.
+ERROR_OPEN_AFTER = 2
+ERROR_COOLDOWN_SECONDS = 5 * 60.0
+# The longest reset parsed from provider error text may hold a pool open: a weekly window plus margin.
+MAX_RESET_HOLD_SECONDS = 8 * 24 * 3600.0
 
 CACHE_NAME = "router-quota-cache.json"
 HEALTH_NAME = "router-health.json"
@@ -73,6 +79,9 @@ _PROVIDER_POOLS: dict[str, tuple[str, ...]] = {
     "codex": ("codex",),
     "antigravity": ("antigravity-gemini", "antigravity-claude-gpt"),
 }
+# Every quota pool the router knows. Health rows and quota windows of any other
+# pool (for example a removed provider) are ignored on read and dropped on save.
+POOLS: tuple[str, ...] = tuple(pool for pools in _PROVIDER_POOLS.values() for pool in pools)
 _FRONTIER_PHRASES = (
     "architecture",
     "architect",
@@ -193,6 +202,10 @@ ROUTING_PRESETS: dict[str, RoutingProfile] = {
         label="Coding agents",
         cost_efficient=True,
         provider_priority="favor_cost",
+        switchyard=SwitchyardConfig(
+            efficient_model="antigravity/gemini-4-carbon",
+            capable_model="anthropic/claude-opus-5-5",
+        ),
     ),
     "coding-agents-experimental": RoutingProfile(
         slug="coding-agents-experimental",
@@ -211,24 +224,42 @@ ROUTING_PRESETS: dict[str, RoutingProfile] = {
         label="General purpose agents",
         cost_efficient=True,
         provider_priority="favor_cost",
+        switchyard=SwitchyardConfig(
+            efficient_model="anthropic/claude-haiku-5-5",
+            capable_model="anthropic/claude-sonnet-5-5",
+        ),
     ),
     "low-latency": RoutingProfile(
         slug="low-latency",
         label="Low latency",
         cost_efficient=False,
         provider_priority="throughput_only",
+        switchyard=SwitchyardConfig(
+            efficient_model="anthropic/claude-haiku-5-5",
+            capable_model="anthropic/claude-sonnet-5-5",
+        ),
     ),
     "automations": RoutingProfile(
         slug="automations",
         label="Automations",
         cost_efficient=True,
         provider_priority="cost_only",
+        switchyard=SwitchyardConfig(
+            efficient_model="openai-codex/gpt-6-luna",
+            capable_model="openai-codex/gpt-6.1-sol",
+            sensitivity="frugal",
+        ),
     ),
     "knowledge-work": RoutingProfile(
         slug="knowledge-work",
         label="Research & analysis",
         cost_efficient=True,
         provider_priority="favor_cost",
+        switchyard=SwitchyardConfig(
+            efficient_model="antigravity/gemini-4-carbon",
+            capable_model="anthropic/claude-opus-5-5",
+            sensitivity="quality",
+        ),
     ),
 }
 
@@ -290,6 +321,11 @@ def load_routing_profile(path: Path | None = None) -> RoutingProfile:
     sw_enabled = bool(raw.get("switchyard_routing_enabled", sw_raw.get("enabled", base.switchyard.enabled)))
     eff = str(sw_raw.get("efficient_model") or base.switchyard.efficient_model or "").strip()
     cap = str(sw_raw.get("capable_model") or base.switchyard.capable_model or "").strip()
+    # A saved model that left the catalog is never launched or shown: its slot takes the preset default.
+    if eff and _catalog_entry(eff) is None:
+        eff = base.switchyard.efficient_model
+    if cap and _catalog_entry(cap) is None:
+        cap = base.switchyard.capable_model
     sens = str(
         sw_raw.get("sensitivity_config_name") or sw_raw.get("sensitivity") or base.switchyard.sensitivity
     ).strip().lower()
@@ -396,6 +432,7 @@ class ProviderHealth:
     open_until: float = 0.0
     last_error: str | None = None
     last_kind: str | None = None
+    consecutive_failures: int = 0
 
     def is_open(self, now: float) -> bool:
         return now < self.open_until
@@ -929,6 +966,15 @@ def _relative_reset(detail: str, now: float) -> float | None:
     return None
 
 
+# A model the provider refuses for this account or does not know. The pool itself is
+# healthy, so these reroute to another model without opening the pool's circuit.
+MODEL_ERROR_MARKERS: tuple[str, ...] = (
+    "model is not supported",
+    "model_not_found",
+    "does not exist or you do not have access",
+    "unknown model",
+)
+
 PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
     "invalid api key",
     "fix external api key",
@@ -949,13 +995,13 @@ PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
     "out of extra usage",
     "credit balance is too low",
     "overloaded_error",
-)
+) + MODEL_ERROR_MARKERS
 
 _HTTP_429_RE = re.compile(r"(?:http|status|error|code)[^a-z0-9]{0,4}429\b|\b429\s+(?:too many|rate)", re.IGNORECASE)
 
 
 def is_provider_error_text(text: str | None) -> bool:
-    """True when ``text`` describes a provider quota, rate-limit, or auth failure."""
+    """True when ``text`` describes a provider quota, rate-limit, auth, or unsupported-model failure."""
 
     if not isinstance(text, str) or not text.strip():
         return False
@@ -1066,13 +1112,29 @@ def scan_session_jsonl_quota_error(
     return None
 
 
+_QUOTA_KIND_MARKERS: tuple[str, ...] = (
+    "quota",
+    "please upgrade your subscription",
+    "hit your limit",
+    "usage limit",
+    "out of extra usage",
+    "credit balance is too low",
+)
+
+
 def failure_kind(detail: str) -> str:
+    """``auth``, ``rate_limit``, ``model``, ``quota``, or ``error`` for any other failure."""
+
     text = detail.lower()
     if any(marker in text for marker in ("invalid api key", "authentication", "not logged in", "no api key", "unauthorized")):
         return "auth"
+    if any(marker in text for marker in MODEL_ERROR_MARKERS):
+        return "model"
     if any(marker in text for marker in ("429", "rate limit", "rate_limit_error", "too many requests", "overloaded_error")):
         return "rate_limit"
-    return "quota"
+    if any(marker in text for marker in _QUOTA_KIND_MARKERS):
+        return "quota"
+    return "error"
 
 
 def _env_flag(name: str) -> str | None:
@@ -1213,7 +1275,7 @@ def _reset_hint(snapshot: QuotaSnapshot, pools: list[str], now: float) -> str:
     parts: list[str] = []
     seen: set[str] = set()
     for pool in pools:
-        if pool in seen:
+        if pool in seen or pool not in POOLS:
             continue
         seen.add(pool)
         row = snapshot.pools.get(pool)
@@ -1688,7 +1750,7 @@ class ModelRouter:
             return
         loaded: dict[str, ProviderHealth] = {}
         for pool, row in pools.items():
-            if not isinstance(pool, str) or not isinstance(row, dict):
+            if pool not in POOLS or not isinstance(row, dict):
                 continue
             loaded[pool] = ProviderHealth(
                 pool=pool,
@@ -1699,6 +1761,7 @@ class ModelRouter:
                 open_until=float(row.get("open_until") or 0.0),
                 last_error=row.get("last_error") if isinstance(row.get("last_error"), str) else None,
                 last_kind=row.get("last_kind") if isinstance(row.get("last_kind"), str) else None,
+                consecutive_failures=int(row.get("consecutive_failures") or 0),
             )
         self.health = loaded
 
@@ -1739,8 +1802,10 @@ class ModelRouter:
                     "open_until": row.open_until,
                     "last_error": row.last_error,
                     "last_kind": row.last_kind,
+                    "consecutive_failures": row.consecutive_failures,
                 }
                 for pool, row in self.health.items()
+                if pool in POOLS
             }
         }
         try:
@@ -1754,12 +1819,15 @@ class ModelRouter:
 
     def record_success(self, pool: str, latency_ms: float, *, now: float | None = None) -> None:
         moment = time.time() if now is None else now
+        if pool not in POOLS:
+            return
         with self._health_update():
             row = self.health.get(pool) or ProviderHealth(pool=pool)
             row.samples += 1
             row.latency_samples += 1
             row.failure_ewma = _ewma(row.failure_ewma, 0.0, row.samples)
             row.latency_ewma_ms = _ewma(row.latency_ewma_ms, max(0.0, latency_ms), row.latency_samples)
+            row.consecutive_failures = 0
             if row.open_until <= moment:
                 row.last_kind = None
             self.health[pool] = row
@@ -1774,25 +1842,40 @@ class ModelRouter:
         reset_at: float | None = None,
         kind: str | None = None,
     ) -> ProviderHealth:
+        """Record one failure on ``pool`` and open its circuit when the kind calls for it.
+
+        ``model`` failures name one model, not the pool, so they never score or open
+        the pool. ``error`` failures open it only after ERROR_OPEN_AFTER in a row.
+        """
+
         moment = time.time() if now is None else now
         failure = kind or failure_kind(detail)
         if failure == "auth":
-            opens = moment + AUTH_COOLDOWN_SECONDS
+            opens: float | None = moment + AUTH_COOLDOWN_SECONDS
         elif failure == "rate_limit":
             opens = moment + RATE_LIMIT_COOLDOWN_SECONDS
             if reset_at is not None and moment < reset_at < opens:
                 opens = reset_at
+        elif failure in ("model", "error"):
+            opens = None
         elif reset_at is not None and reset_at > moment:
             opens = reset_at
         else:
             opens = moment + QUOTA_COOLDOWN_SECONDS
+        if pool not in POOLS:
+            return ProviderHealth(pool=pool, last_error=detail, last_kind=failure)
         with self._health_update():
             row = self.health.get(pool) or ProviderHealth(pool=pool)
-            row.samples += 1
-            row.failure_ewma = _ewma(row.failure_ewma, 1.0, row.samples)
             row.last_error = " ".join(detail.split())[:220]
             row.last_kind = failure
-            row.open_until = opens
+            if failure != "model":
+                row.samples += 1
+                row.failure_ewma = _ewma(row.failure_ewma, 1.0, row.samples)
+                row.consecutive_failures += 1
+            if failure == "error" and row.consecutive_failures >= ERROR_OPEN_AFTER:
+                opens = moment + ERROR_COOLDOWN_SECONDS
+            if opens is not None:
+                row.open_until = max(row.open_until, opens) if failure == "error" else opens
             self.health[pool] = row
             self.save_health()
         return row
@@ -1809,7 +1892,10 @@ class ModelRouter:
         moment = time.time() if now is None else now
         pool = pool_for_model(model)
         reset_at = _relative_reset(detail, moment)
-        if reset_at is None and snapshot is not None:
+        if reset_at is not None:
+            # Error text is free-form; a misread duration must not hold the pool for weeks.
+            reset_at = min(reset_at, moment + MAX_RESET_HOLD_SECONDS)
+        if reset_at is None and snapshot is not None and failure_kind(detail) in ("quota", "rate_limit"):
             reset_at = _exhausted_reset(snapshot, pool, moment)
         self.record_failure(pool, detail, now=moment, reset_at=reset_at)
 
@@ -1995,7 +2081,7 @@ def fallback_after_failure(
     thinking: str | None,
     exclude_models: tuple[str, ...] = (),
 ) -> RouteDecision:
-    """The next model after a provider auth or quota failure on ``model``."""
+    """The next model after a provider failure on ``model``; ``model`` itself is never picked."""
 
     snapshot = load_quota_snapshot(allow_blocking=False)
     excluded = tuple(dict.fromkeys((*exclude_models, model)))

@@ -1347,5 +1347,253 @@ class RampRouterV2Tests(unittest.TestCase):
             )
 
 
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_captain_router() -> dict[str, object]:
+    path = _REPO_ROOT / "crates" / "radiata-cli" / "src" / "captain_router.py"
+    ns: dict[str, object] = {"os": os, "json": json, "Path": Path}
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), ns)
+    return ns
+
+
+class StaleStateAndFailureKindTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        patcher = patch.dict(
+            os.environ,
+            {
+                "PA_ROUTER_HOME": self.tmp.name,
+                "PA_CODEXBAR_BIN": "none",
+                "PA_ROUTER_QUOTA_JSON": "[]",
+                "PA_ROUTER_PROVIDERS": "claude,codex,antigravity",
+            },
+            clear=False,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("PA_MODEL_ROUTER", None)
+        os.environ.pop("PA_ROUTER_PROFILE", None)
+        reset_router()
+        self.addCleanup(reset_router)
+
+    def test_unknown_switchyard_model_takes_the_preset_default_without_a_rewrite(self) -> None:
+        path = self.home / "router-profile.json"
+        text = json.dumps(
+            {
+                "preset_type": "knowledge-work",
+                "switchyard_routing_enabled": True,
+                "switchyard_settings": {
+                    "efficient_model": "cursor/composer-2.5-fast",
+                    "capable_model": "anthropic/claude-opus-5-5",
+                },
+            }
+        )
+        path.write_text(text, encoding="utf-8")
+        profile = model_router.load_routing_profile()
+        self.assertEqual(profile.switchyard.efficient_model, "antigravity/gemini-4-carbon")
+        self.assertTrue(profile.switchyard.enabled)
+        self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+        # The user's real shape: the corrected pair fails the 2x gate, so Switchyard is off.
+        path.write_text(
+            json.dumps(
+                {
+                    "preset_type": "coding-agents",
+                    "switchyard_routing_enabled": True,
+                    "switchyard_settings": {
+                        "efficient_model": "cursor/composer-2.5-fast",
+                        "capable_model": "antigravity/gemini-4-neon",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        profile = model_router.load_routing_profile()
+        self.assertEqual(profile.switchyard.efficient_model, "antigravity/gemini-4-carbon")
+        self.assertFalse(profile.switchyard.enabled)
+        decision = route_model(prompt="fix a typo", snapshot=QuotaSnapshot.empty(now=NOW), health={},
+                               available=_providers("claude", "codex", "antigravity"), now=NOW,
+                               routing_profile=profile)
+        self.assertNotIn("cursor", decision.model)
+
+    def test_removed_pools_are_ignored_on_load_and_dropped_on_save(self) -> None:
+        (self.home / "router-health.json").write_text(
+            json.dumps(
+                {
+                    "pools": {
+                        "cursor-third-party": {"open_until": NOW + 10**6, "last_error": "cursor-third-party 100%"},
+                        "cursor": {"failure_ewma": 1.0},
+                        "codex": {"failure_ewma": 0.5, "samples": 3},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        router = ModelRouter(home=self.home)
+        self.assertEqual(set(router.health), {"codex"})
+        router.record_success("cursor", 10, now=NOW)
+        router.record_failure("cursor-third-party", "quota exceeded", now=NOW)
+        router.record_success("claude", 10, now=NOW)
+        stored = json.loads((self.home / "router-health.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(stored["pools"]), {"codex", "claude"})
+        hint = model_router._reset_hint(QuotaSnapshot.empty(now=NOW), ["cursor-third-party", "codex"], NOW)
+        self.assertNotIn("cursor", hint)
+
+    def test_quota_text_is_kind_quota_and_holds_until_its_reset(self) -> None:
+        detail = (
+            "\u26a0 Individual quota reached. Please upgrade your subscription to increase "
+            "your limits. Resets in 4h36m19s."
+        )
+        self.assertEqual(model_router.failure_kind(detail), "quota")
+        self.assertEqual(model_router.failure_kind("Usage limit reached, resets in 5d"), "quota")
+        self.assertEqual(model_router.failure_kind("429 Too Many Requests"), "rate_limit")
+        self.assertEqual(model_router.failure_kind("Invalid API key"), "auth")
+        router = ModelRouter(home=self.home)
+        router.record_model_failure("antigravity/gemini-4-neon", detail, now=NOW)
+        row = router.health["antigravity-gemini"]
+        self.assertEqual(row.last_kind, "quota")
+        self.assertEqual(row.open_until, NOW + 4 * 3600 + 36 * 60 + 19)
+        router.record_model_failure("openai-codex/gpt-6-luna", "Usage limit reached, resets in 5d", now=NOW)
+        self.assertEqual(router.health["codex"].open_until, NOW + 5 * 86400)
+        router.record_model_failure("anthropic/claude-opus-5-5", "quota exceeded, resets in 40d", now=NOW)
+        self.assertEqual(router.health["claude"].open_until, NOW + model_router.MAX_RESET_HOLD_SECONDS)
+
+    def test_unsupported_model_reroutes_to_another_model_of_the_tier(self) -> None:
+        detail = (
+            "Retry failed after 1 attempts: The 'gpt-5.3-codex' model is not supported "
+            "when using Codex with a ChatGPT account."
+        )
+        self.assertTrue(model_router.is_provider_error_text(detail))
+        self.assertFalse(model_router.is_cli_banner_error_text(detail))
+        for text in ("Error: model_not_found", "The model `x` does not exist or you do not have access to it.",
+                     "unknown model: gpt-9"):
+            self.assertTrue(model_router.is_provider_error_text(text), text)
+            self.assertEqual(model_router.failure_kind(text), "model")
+        self.assertEqual(model_router.failure_kind(detail), "model")
+        model_router.note_provider_failure("openai-codex/gpt-6.1-sol", detail, now=NOW)
+        row = model_router.get_router().health["codex"]
+        self.assertEqual(row.last_kind, "model")
+        self.assertFalse(row.is_open(NOW))
+        self.assertEqual(row.failure_ewma, 0.0)
+        decision = model_router.fallback_after_failure(
+            prompt="design the architecture",
+            state_id="design",
+            role="architect",
+            specialist=None,
+            attempt=1,
+            model="openai-codex/gpt-6.1-sol",
+            thinking="high",
+        )
+        self.assertNotEqual(decision.model, "openai-codex/gpt-6.1-sol")
+        self.assertEqual(decision.tier, "frontier")
+        self.assertFalse(decision.exhausted)
+
+    def test_generic_failure_scores_the_pool_and_opens_it_after_repeats(self) -> None:
+        self.assertEqual(model_router.failure_kind("acp turn failed: No response produced"), "error")
+        model_router.note_provider_failure("antigravity/gemini-4-carbon", "No response produced", now=NOW)
+        row = model_router.get_router().health["antigravity-gemini"]
+        self.assertEqual(row.last_kind, "error")
+        self.assertGreater(row.failure_ewma, 0.0)
+        self.assertFalse(row.is_open(NOW))
+        model_router.note_provider_failure("antigravity/gemini-4-carbon", "No response produced", now=NOW + 1)
+        row = model_router.get_router().health["antigravity-gemini"]
+        self.assertTrue(row.is_open(NOW + 1))
+        self.assertEqual(row.open_until, NOW + 1 + model_router.ERROR_COOLDOWN_SECONDS)
+        model_router.note_provider_success("antigravity/gemini-4-carbon", 100, now=NOW + 2)
+        self.assertEqual(model_router.get_router().health["antigravity-gemini"].consecutive_failures, 0)
+
+    def test_captain_fallback_records_a_non_quota_detail(self) -> None:
+        ns = _load_captain_router()
+        with patch.dict(os.environ, {"PA_MODEL_ROUTER_PY": str(Path(model_router.__file__).resolve())}):
+            model, thinking, note, exhausted = ns["captain_record_and_fallback"](
+                "antigravity/gemini-4-carbon", "medium", "acp turn failed: No response produced",
+                prompt="implement the parser", role="implementer", state_id="build",
+            )
+        self.assertTrue(model)
+        self.assertNotEqual(model, "antigravity/gemini-4-carbon")
+        self.assertIsNotNone(note)
+        self.assertIsNone(exhausted)
+        pa_router = ns["_ROUTER_MOD"]
+        row = pa_router.get_router().health["antigravity-gemini"]
+        self.assertEqual(row.last_kind, "error")
+        pa_router.reset_router()
+
+
+class PythonRustParityTest(unittest.TestCase):
+    """``router_view.rs`` repeats the catalog, presets, pools, and thresholds."""
+
+    def setUp(self) -> None:
+        self.rust = (_REPO_ROOT / "crates" / "radiata-tui" / "src" / "router_view.rs").read_text(encoding="utf-8")
+        self.source = self.rust.split("#[cfg(test)]", 1)[0]
+
+    def test_catalog_rows_match(self) -> None:
+        import re
+
+        rows = re.findall(
+            r'CatalogEntry \{\s*model: "([^"]+)",\s*tier: "([^"]+)",\s*pool: "([^"]+)",'
+            r'\s*cost: ([0-9.]+),\s*thinking: "([^"]+)",',
+            self.source,
+        )
+        python = [(row.model, row.tier, row.pool, float(row.cost), row.thinking) for row in model_router.CATALOG]
+        self.assertEqual([(m, t, p, float(c), k) for m, t, p, c, k in rows], python)
+
+    def test_every_preset_default_pair_passes_the_switchyard_gate(self) -> None:
+        for slug, preset in model_router.ROUTING_PRESETS.items():
+            pair = preset.switchyard
+            with self.subTest(preset=slug):
+                self.assertIsNone(
+                    model_router.validate_switchyard_pair(pair.efficient_model, pair.capable_model)
+                )
+
+    def test_every_model_id_and_preset_is_known(self) -> None:
+        import re
+
+        known = {row.model for row in model_router.CATALOG}
+        ids = set(re.findall(r'"((?:anthropic|openai-codex|antigravity|cursor)/[A-Za-z0-9.\-]+)"', self.source))
+        self.assertTrue(ids)
+        self.assertEqual(ids - known, set())
+        presets = re.findall(
+            r'PresetSpec \{\s*slug: "([^"]+)",\s*label: "([^"]+)",\s*cost_efficient: (true|false),'
+            r'\s*priority: "([^"]+)",\s*switchyard: (true|false),\s*efficient_model: "([^"]+)",'
+            r'\s*capable_model: "([^"]+)",\s*sensitivity: "([^"]+)",',
+            self.source,
+        )
+        python = [
+            (
+                slug,
+                p.label,
+                "true" if p.cost_efficient else "false",
+                p.provider_priority,
+                "true" if p.switchyard.enabled else "false",
+                p.switchyard.efficient_model,
+                p.switchyard.capable_model,
+                p.switchyard.sensitivity,
+            )
+            for slug, p in model_router.ROUTING_PRESETS.items()
+        ]
+        self.assertEqual(presets, python)
+
+    def test_pools_and_thresholds_match(self) -> None:
+        import re
+
+        pools = re.search(r"const POOLS: &\[&str\] = &\[(.*?)\];", self.source, re.S)
+        assert pools is not None
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', pools.group(1))), model_router.POOLS)
+        soft = re.search(r"const SOFT_THRESHOLD: f64 = ([0-9.]+);", self.source)
+        hard = re.search(r"const HARD_THRESHOLD: f64 = ([0-9.]+);", self.source)
+        assert soft is not None and hard is not None
+        self.assertEqual(float(soft.group(1)), model_router.SOFT_THRESHOLD)
+        self.assertEqual(float(hard.group(1)), model_router.HARD_THRESHOLD)
+
+    def test_captain_fallback_markers_match(self) -> None:
+        ns = _load_captain_router()
+        self.assertEqual(ns["_FALLBACK_CLI_BANNER_MARKERS"], model_router.CLI_BANNER_ERROR_MARKERS)
+        self.assertEqual(ns["_FALLBACK_MODEL_ERROR_MARKERS"], model_router.MODEL_ERROR_MARKERS)
+
+
 if __name__ == "__main__":
     unittest.main()

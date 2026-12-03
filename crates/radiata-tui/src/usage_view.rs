@@ -196,14 +196,19 @@ fn parse_provider(entry: &Value) -> Option<ProviderUsage> {
                 Some((window, rate_label.map(str::to_lowercase)))
             })
             .collect();
-        // Two windows of one length (cursor's monthly pools) read by the provider's own names.
+        // Two windows of one length read by the provider's own names. Antigravity's names
+        // always win: they say which pool (Gemini or Claude/GPT) a window bills, which the
+        // router reads from the label.
+        let named_pools = provider.eq_ignore_ascii_case("antigravity");
         let shared: Vec<bool> = base
             .iter()
             .map(|(window, _)| {
-                base.iter()
-                    .filter(|(other, _)| other.label == window.label)
-                    .count()
-                    > 1
+                named_pools
+                    || base
+                        .iter()
+                        .filter(|(other, _)| other.label == window.label)
+                        .count()
+                        > 1
             })
             .collect();
         for ((window, name), shared) in base.iter_mut().zip(shared) {
@@ -487,8 +492,11 @@ fn write_quota_cache(path: &Path, raw: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // Unique per write: an aborted fetch's blocking write can still run beside the next one.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".{}.tmp", std::process::id()));
+    temporary.push(format!(".{}.{serial}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
     std::fs::write(&temporary, body)?;
     std::fs::rename(&temporary, path).inspect_err(|_| {
