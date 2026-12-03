@@ -4,6 +4,7 @@ HELP = (
     "radiata thread captain stop|resume|archive|unarchive|delete [PROJECT]\n"
     "                                           Stop, resume, archive, unarchive, or delete this project's Captain\n"
     "radiata thread captain reconcile           Settle interrupted work once (safe to repeat)\n"
+    "radiata thread captain reclaim [--dry-run] Trim caches in idle worktrees and remove clean orphans\n"
     "Open the Captain panel in radiata with F6 or /captain.\n"
     "Actions: init, promote, edit, edit-history, edit-restore, crew-model, delegate, adopt, release,\n"
     "reply, answer, grant, grant-approve, grant-decline, archive, unarchive, worktree-recreate, lead, steer,\n"
@@ -43,6 +44,11 @@ def captain_main(args):
         result = action(args[0], project=args[1] if len(args) == 2 else None)
         print(json.dumps(result, ensure_ascii=False))
         return
+    if args in (["reclaim"], ["reclaim", "--dry-run"]):
+        if actor_kind() != "user":
+            raise ValueError("Only you can reclaim worktree disk space.")
+        print(json.dumps(reclaim_worktrees(dry_run=len(args) == 2), ensure_ascii=False))
+        return
     if args == ["status"]:
         result = snapshot()
         actor = effective_actor()
@@ -55,6 +61,7 @@ def captain_main(args):
         # Run at daemon start: a missing store means no Captain exists, so create nothing.
         if STORE.is_file():
             reconcile()
+            reclaim_if_due(force=True)
             with database() as db:
                 watching = bool(db.execute("SELECT 1 FROM watches LIMIT 1").fetchone())
             if watching:

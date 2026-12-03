@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1891,6 +1892,237 @@ def recreate_worktree(p, m):
         raise ValueError(add.stderr.decode(errors="replace").strip()[-800:])
     mark_worktree_missing(m["id"], False)
     return {"ok": True, "id": m["id"], "cwd": str(cwd), "branch": branch}
+
+
+# A finished writer's worktree keeps its branch and files; only regenerable caches are trimmed.
+WORKTREE_IDLE_SECONDS = 12 * 3600
+RECLAIM_INTERVAL_SECONDS = 3600
+CACHE_SCAN_DEPTH = 3
+CACHE_DIRS = {"node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+
+
+def is_cache_dir(path):
+    """A regenerable cache folder: build output marked by its tool, or a well-known cache name."""
+    if path.name == "target":
+        return (path / "CACHEDIR.TAG").is_file()
+    if path.name in (".venv", "venv"):
+        return (path / "pyvenv.cfg").is_file()
+    return path.name in CACHE_DIRS
+
+
+def disk_bytes(path):
+    """Bytes a file or folder takes on disk, without following symbolic links."""
+    total = path.lstat().st_blocks * 512
+    if path.is_symlink() or not path.is_dir():
+        return total
+    for folder, dirs, files in os.walk(path, onerror=lambda error: None):
+        for name in dirs + files:
+            try:
+                total += os.lstat(os.path.join(folder, name)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def cache_dirs(tree):
+    """Untracked cache folders at most CACHE_SCAN_DEPTH levels into a worktree, never inside .git
+    or behind a symbolic link. Raises ValueError when git cannot list tracked files."""
+    found = []
+    level = [tree]
+    for _ in range(CACHE_SCAN_DEPTH):
+        deeper = []
+        for folder in level:
+            try:
+                entries = sorted(folder.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name == ".git" or not (entry.is_dir() or entry.is_symlink()):
+                    continue
+                if is_cache_dir(entry):
+                    tracked = git_at(tree, "ls-files", "--", str(entry.relative_to(tree)))
+                    if tracked.returncode:
+                        raise ValueError("git ls-files failed: " + tracked.stderr.decode(errors="replace").strip()[-300:])
+                    if not tracked.stdout.strip():
+                        found.append(entry)
+                elif not entry.is_symlink():
+                    deeper.append(entry)
+        level = deeper
+    return found
+
+
+def leftover_files(tree, trimmed):
+    """Status entries (uncommitted, untracked, or ignored) outside the trimmed caches, or None
+    when git cannot read the worktree."""
+    status = git_at(tree, "status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=all")
+    if status.returncode:
+        return None
+    left = []
+    entries = status.stdout.decode(errors="surrogateescape").split("\0")
+    skip = False
+    for entry in entries:
+        if skip or not entry:
+            skip = False
+            continue
+        code, name = entry[:2], entry[3:].rstrip("/")
+        # A rename or copy entry is followed by its source path.
+        skip = code[0] in "RC"
+        if code in ("!!", "??") and any(name == t or name.startswith(t + "/") for t in trimmed):
+            continue
+        left.append(entry)
+    return left
+
+
+def process_paths():
+    """The command line and the working directory of every running process, as one text. A
+    worktree path found in it is in use: a background shell can outlive the turn that started
+    it. Raises ValueError when the working directories cannot be read, so the caller frees
+    nothing rather than guess."""
+    listed = subprocess.run(["ps", "-wwAo", "command="], capture_output=True, text=True, errors="replace")
+    if listed.returncode:
+        raise ValueError("ps failed: " + listed.stderr.strip()[-300:])
+    proc = Path("/proc")
+    if (proc / "self" / "cwd").exists():
+        folders = []
+        for entry in proc.iterdir():
+            if entry.name.isdecimal():
+                try:
+                    folders.append(os.readlink(entry / "cwd"))
+                except OSError:
+                    continue
+        return listed.stdout + "\n" + "\n".join(folders)
+    try:
+        folders = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn"], capture_output=True, text=True, errors="replace")
+    except FileNotFoundError as error:
+        raise ValueError("lsof is not installed, so running processes cannot be checked") from error
+    # lsof exits 1 when it could not read some other user's process; its output is still valid.
+    if not folders.stdout.strip():
+        raise ValueError("lsof listed no working directory: " + folders.stderr.strip()[-300:])
+    return listed.stdout + "\n" + folders.stdout
+
+
+def reclaim_worktrees(dry_run=False, members=None):
+    """Free disk under BASE/worktrees: trim caches of idle, finished, or archived writers, and of
+    worktrees whose crew row is gone; remove such an orphan once nothing but caches is in it.
+    `members` limits the pass to those member IDs. Never raises: errors land in the summary."""
+    root = BASE / "worktrees"
+    summary = {"dry_run": dry_run, "worktrees": [], "bytes": 0}
+    running = None
+    try:
+        entries = sorted(root.iterdir())
+    except FileNotFoundError:
+        return summary
+    except OSError as error:
+        summary["error"] = str(error)
+        return summary
+    for tree in entries:
+        try:
+            mid = str(uuid.UUID(tree.name))
+        except ValueError:
+            continue
+        if mid != tree.name or (members is not None and mid not in members):
+            continue
+        item = {"path": str(tree), "member": mid, "action": "skip", "bytes": 0}
+        summary["worktrees"].append(item)
+        try:
+            if running is None:
+                running = process_paths()
+            reclaim_worktree(tree, mid, dry_run, item, running)
+        except (OSError, ValueError, subprocess.SubprocessError, sqlite3.Error) as error:
+            item["reason"] = f"{type(error).__name__}: {error}"
+        summary["bytes"] += item["bytes"]
+    return summary
+
+
+def reclaim_worktree(tree, mid, dry_run, item, running):
+    if tree.is_symlink() or not tree.is_dir():
+        item["reason"] = "not a folder"
+        return
+    if str(tree) in running or os.path.realpath(tree) in running:
+        item["reason"] = "a running process uses this worktree"
+        return
+    with database() as db:
+        member = db.execute("SELECT state,archived,updated FROM crew WHERE id=?", (mid,)).fetchone()
+        busy = db.execute(
+            "SELECT 1 FROM jobs WHERE member=? AND status IN ('queued','running','parked') UNION ALL "
+            "SELECT 1 FROM machines WHERE member=? AND state IN ('queued','running','paused','stopping')",
+            (mid, mid),
+        ).fetchone()
+    if busy or (member and member["state"] in ("running", "waiting")):
+        item["reason"] = "work is queued or running"
+        return
+    if member and not member["archived"] and not (
+        member["state"] == "done" and time.time() - (member["updated"] or 0) > WORKTREE_IDLE_SECONDS
+    ):
+        item["reason"] = "in use: not archived, and not done and idle"
+        return
+    caches = cache_dirs(tree)
+    trimmed = [str(c.relative_to(tree)) for c in caches]
+    for cache in caches:
+        size = disk_bytes(cache)
+        if not dry_run:
+            if cache.is_symlink():
+                cache.unlink()
+            else:
+                shutil.rmtree(cache)
+        item["bytes"] += size
+    item["trimmed"] = trimmed
+    item["action"] = "trim" if trimmed else "keep"
+    if member:
+        return
+    # An orphan: its crew row is gone. Its commits stay on its branch in the main repository,
+    # so the folder goes only when it holds nothing else.
+    if git_at(tree, "rev-parse", "--git-dir").returncode:
+        item["reason"] = "orphan: its git metadata does not resolve"
+        return
+    head = git_at(tree, "for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/heads")
+    if head.returncode or not head.stdout.strip():
+        item["reason"] = "orphan: its HEAD is on no branch"
+        return
+    left = leftover_files(tree, [] if not dry_run else trimmed)
+    if left is None:
+        item["reason"] = "orphan: git status failed"
+        return
+    if left:
+        item["reason"] = f"orphan: {len(left)} uncommitted, untracked, or ignored files"
+        return
+    common = git_at(tree, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    main = Path(common.stdout.decode().strip()).parent if not common.returncode else None
+    if main is None or not main.is_dir():
+        item["reason"] = "orphan: its main repository is missing"
+        return
+    # A dry run left the caches in place; their bytes are already counted as trimmed.
+    size = disk_bytes(tree) - (item["bytes"] if dry_run else 0)
+    if not dry_run:
+        removed = git_at(main, "worktree", "remove", "--", str(tree))
+        if removed.returncode:
+            item["reason"] = "git worktree remove failed: " + removed.stderr.decode(errors="replace").strip()[-300:]
+            return
+        git_at(main, "worktree", "prune")
+    item["action"] = "remove"
+    item["bytes"] += size
+
+
+def reclaim_if_due(force=False):
+    """Run reclaim_worktrees at most once per RECLAIM_INTERVAL_SECONDS across processes, unless
+    forced; a pass already running elsewhere is never doubled."""
+    stamp = BASE / "reclaim.stamp"
+    try:
+        with stamp.open("a+b") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            if not force and time.time() - stamp.stat().st_mtime < RECLAIM_INTERVAL_SECONDS and stamp.stat().st_size:
+                return None
+            summary = reclaim_worktrees()
+            handle.truncate(0)
+            handle.write(json.dumps({"finished": iso_now(), "bytes": summary["bytes"]}).encode())
+            handle.flush()
+            return summary
+    except OSError as error:
+        print(f"Captain: worktree reclaim failed: {error}", file=sys.stderr)
+        return None
 
 
 USER_FIELDS = (

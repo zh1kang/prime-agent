@@ -186,6 +186,37 @@ def job_worker_alive(jid):
     return False
 
 
+def drop_job_lock(jid, path):
+    """Delete a job's lock file once the job is final. The caller holds its flock: a worker that
+    opened the file before the unlink takes the lock afterwards, finds the job final, and exits.
+    recover_jobs recreates the file to recheck an interrupted turn; its finish is guarded by the
+    job status in one write transaction, so a second lock on an unlinked file changes nothing."""
+    with database() as db:
+        row = db.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()
+    if not row or row[0] not in ("queued", "running", "parked"):
+        path.unlink(missing_ok=True)
+
+
+def sweep_job_locks():
+    """Delete lock files of final or unknown jobs that no process holds."""
+    for path in BASE.glob("job-*.lock"):
+        try:
+            jid = str(uuid.UUID(path.name[4:-5]))
+        except ValueError:
+            continue
+        try:
+            with path.open("rb") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                drop_job_lock(jid, path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            print(f"Captain: could not sweep {path}: {error}", file=sys.stderr)
+
+
 def signal_stop(project):
     """Cancel queued work and ask running work to stop. Repeating it is harmless."""
     with database(True) as db:
@@ -303,6 +334,7 @@ def finish_stopping(project, state):
         released = db.execute(
             "SELECT count(*) FROM crew WHERE project=? AND kind!='factory'", (project,)
         ).fetchone()[0]
+        members = {r[0] for r in db.execute("SELECT id FROM crew WHERE project=?", (project,))}
         db.execute(
             "DELETE FROM machines WHERE member IN (SELECT id FROM crew WHERE project=?)",
             (project,),
@@ -313,6 +345,8 @@ def finish_stopping(project, state):
         db.execute("DELETE FROM crew WHERE project=?", (project,))
         db.execute("DELETE FROM projects WHERE id=?", (project,))
     write_roots()
+    # The deleted crew's worktrees are orphans now: trim them, and remove the clean ones.
+    reclaim_worktrees(members=members)
     return {"ok": True, "state": "deleted", "lead": p["lead"], "released": released}
 
 
@@ -1530,8 +1564,17 @@ def safe_handle(member):
     return re.sub(r"[^A-Za-z0-9_-]", "", str(member))[:8] or "member"
 
 
-def write_report_file(p, m, rowid, kind, state, detail):
-    """Write the full report to <project>/.prime/captain/reports/ and return its relative path."""
+# A shorter report is read whole from the reports table, so it gets no file. This stays
+# well below the 8000 characters the table keeps, so a file holds any text the table drops.
+REPORT_FILE_CHARS = 1500
+REPORT_FILES_KEPT = 100
+
+
+def write_report_file(db, p, m, rowid, kind, state, detail):
+    """Write a long report to <project>/.prime/captain/reports/ and return its relative path,
+    or "" when the report is short or the write failed."""
+    if len(str(detail)) <= REPORT_FILE_CHARS:
+        return ""
     name = "reports/" + safe_handle(m["id"] if m else "") + "-" + str(rowid) + ".md"
     header = f"# {member_display_name(m) if m else 'crew'} · {kind or state}\n\n"
     try:
@@ -1539,7 +1582,28 @@ def write_report_file(p, m, rowid, kind, state, detail):
     except OSError as error:
         print(f"Captain: could not write the report {name}: {error}", file=sys.stderr)
         return ""
+    prune_report_files(db, p)
     return ".prime/captain/" + name
+
+
+def prune_report_files(db, p):
+    """Keep the newest REPORT_FILES_KEPT report files and clear the pointers to deleted ones."""
+    folder = Path(p["root"]) / ".prime" / "captain" / "reports"
+    try:
+        files = sorted(folder.glob("*.md"), key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError as error:
+        print(f"Captain: could not list {folder}: {error}", file=sys.stderr)
+        return
+    for old in files[REPORT_FILES_KEPT:]:
+        try:
+            old.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"Captain: could not delete the report {old}: {error}", file=sys.stderr)
+            continue
+        db.execute(
+            "UPDATE reports SET report_path='' WHERE project=? AND report_path=?",
+            (p["id"], ".prime/captain/reports/" + old.name),
+        )
 
 
 def write_handoff(db, p, m, detail, report_path):
@@ -1590,7 +1654,17 @@ def report(db, p, member, eid, state, detail, wake=True, kind=None):
     kind = event_kind(m, eid, state, kind)
     if not kind:
         return
-    path = write_report_file(p, m, rowid, kind, state, detail)
+    if state == "needs_you":
+        previous = db.execute(
+            "SELECT detail FROM reports WHERE project=? AND member=? AND rowid<? ORDER BY rowid DESC LIMIT 2",
+            (p["id"], member, rowid),
+        ).fetchall()
+        if len(previous) == 2 and all(row[0] == detail[-8000:] for row in previous):
+            # The second identical report still notifies, so a failed retry is seen. From the
+            # third in a row (a schedule that keeps failing the same way) the need is known.
+            db.execute("UPDATE reports SET event_kind=? WHERE rowid=?", (kind, rowid))
+            return
+    path = write_report_file(db, p, m, rowid, kind, state, detail)
     db.execute(
         "UPDATE reports SET event_kind=?,report_path=? WHERE rowid=?", (kind, path, rowid)
     )
@@ -1799,7 +1873,7 @@ def report_delta(db, p):
     ).fetchall()
     lines = []
     if len(rows) > DELTA_ROWS:
-        lines.append(f"({len(rows) - DELTA_ROWS} earlier new reports are in .prime/captain/reports/)")
+        lines.append(f"({len(rows) - DELTA_ROWS} earlier new reports are not listed)")
     for r in rows[-DELTA_ROWS:]:
         name = member_display_name(dict(r)) if r["id"] else ""
         handle = r["member"][:8] + (" " + name if name else "")
@@ -2267,6 +2341,7 @@ def work(jid):
                 prompt = prompt.strip()
         if j["purpose"] == "machine":
             run_machine_job(j, p, m)
+            drop_job_lock(jid, lock_path)
             kick_queue()
             return
         session_file, session_offset = None, 0
@@ -2383,10 +2458,14 @@ def work(jid):
             signal.signal(signal.SIGTERM, lambda *_: stop_requested.append(True))
             tried_models = set()
             prior_partials = []
+            retry_notes = []
+            transient_failures = 0
             run = None
             send_prompt = prompt
             try:
-                for attempt_idx in range(3):
+                # One retry on the same model after a transient failure, and up to two model
+                # fallbacks after provider failures, within four turns in all.
+                for attempt_idx in range(4):
                     attempt_started = time.monotonic()
                     attempt_offset = (
                         Path(session_file).stat().st_size
@@ -2404,19 +2483,43 @@ def work(jid):
                     if stop_requested:
                         break
                     quota_err = None
+                    transient_err = None
                     if run.returncode:
                         err_text = (run.stderr or run.stdout or "Provider turn failed.").strip()[-1800:]
                         if captain_is_provider_error(err_text):
                             quota_err = err_text
                         else:
                             quota_err = captain_session_quota_error(session_file, attempt_offset)
+                            if not quota_err and is_transient_error(err_text):
+                                transient_err = err_text
                     else:
                         out_text = run.stdout.strip()
                         if out_text and len(out_text) <= 500 and captain_is_cli_banner_error(out_text):
                             quota_err = out_text
+                    if transient_err and attempt_idx < 3 and not durable(tid).get("pending"):
+                        transient_failures += 1
+                        if transient_failures == 1:
+                            retry_notes.append(transient_err)
+                            partial_text = _partial_assistant_text_since(session_file, attempt_offset)
+                            if partial_text:
+                                prior_partials.append(partial_text)
+                            deadline = time.monotonic() + TRANSIENT_RETRY_DELAY
+                            while not stop_requested and time.monotonic() < deadline:
+                                time.sleep(0.2)
+                            if stop_requested:
+                                break
+                            if session_grew(session_file, attempt_offset):
+                                send_prompt = continue_prompt(partial_text, "failed with a transient error and was retried")
+                            continue
+                        if is_prime and active_model:
+                            # The same model failed twice: let the router record it and pick another.
+                            quota_err = transient_err
                     if not quota_err:
                         break
-                    if is_prime and active_model and attempt_idx < 2 and not durable(tid).get("pending"):
+                    if (
+                        is_prime and active_model and attempt_idx < 3 and len(tried_models) < 2
+                        and not durable(tid).get("pending")
+                    ):
                         tried_models.add(active_model)
                         partial_text = _partial_assistant_text_since(session_file, attempt_offset)
                         if partial_text:
@@ -2432,6 +2535,7 @@ def work(jid):
                             exclude=tried_models,
                         )
                         if fb_model:
+                            transient_failures = 0
                             active_model = fb_model
                             active_thinking = fb_thinking or active_thinking
                             env["PA_THREAD_MODEL"] = active_model
@@ -2442,24 +2546,10 @@ def work(jid):
                             # If the failed turn already appended the user message to the
                             # thread transcript, continue without duplicating the prompt or
                             # repeating any opening sentence already emitted.
-                            grew = (
-                                bool(session_file)
-                                and Path(session_file).exists()
-                                and Path(session_file).stat().st_size > attempt_offset
-                            )
-                            if grew:
-                                if partial_text:
-                                    send_prompt = (
-                                        "The prior attempt hit a provider limit after partial output and was "
-                                        "rerouted to you. Do NOT repeat the opening sentence or text already "
-                                        "emitted above; continue cleanly with the remaining actions and result."
-                                    )
-                                else:
-                                    send_prompt = (
-                                        "Continue answering the previous request above; the prior attempt "
-                                        "hit a provider limit and was rerouted to this model. Do not add a "
-                                        "redundant preamble."
-                                    )
+                            if session_grew(session_file, attempt_offset):
+                                send_prompt = continue_prompt(
+                                    partial_text, "hit a provider limit and was rerouted to this model"
+                                )
                             continue
                         if fb_exhausted:
                             raise ValueError(f"{quota_err} ({fb_exhausted})")
@@ -2471,6 +2561,7 @@ def work(jid):
             if stop_requested:
                 stop_turn(dict(j, adapter=tid))
                 turn_digests_path(jid).unlink(missing_ok=True)
+                drop_job_lock(jid, lock_path)
                 return
             if run.returncode:
                 raise ValueError(
@@ -2482,6 +2573,8 @@ def work(jid):
             detail = _dedupe_failover_prefix(run.stdout.strip(), prior_partials) or "Turn completed."
             if reroute_notes:
                 detail = f"_Rerouted: {reroute_notes[-1]}_\n\n{detail}"
+            if retry_notes:
+                detail = f"_Auto-retried after: {report_summary(retry_notes[-1])[:200]}_\n\n{detail}"
             state = result_state(detail, is_lead=lead)
             if lead and j["purpose"] == "design":
                 try:
@@ -2510,7 +2603,43 @@ def work(jid):
                 record_usage(db, jid, usage)
             finish(db, j, p, state, detail, native_delivered=native_delivered, succeeded=succeeded)
         turn_digests_path(jid).unlink(missing_ok=True)
+        drop_job_lock(jid, lock_path)
     kick_queue()
+
+
+# Failures that a plain retry of the same turn usually clears. Matched case-insensitively.
+TRANSIENT_MARKERS = (
+    "no response produced",
+    "supervisor link request timed out",
+    "spawn admission failed",
+    "connection reset",
+    "broken pipe",
+    "timed out waiting for the daemon",
+)
+TRANSIENT_RETRY_DELAY = 5
+
+
+def is_transient_error(text):
+    lowered = str(text).lower()
+    return any(marker in lowered for marker in TRANSIENT_MARKERS)
+
+
+def session_grew(session_file, offset):
+    """Whether a failed attempt already appended to the native session, so a retry must not
+    send the user message again."""
+    return bool(session_file) and Path(session_file).exists() and Path(session_file).stat().st_size > offset
+
+
+def continue_prompt(partial_text, cause):
+    if partial_text:
+        return (
+            f"The prior attempt produced partial output and then {cause}. Do NOT repeat the opening sentence or "
+            "text already emitted above; continue cleanly with the remaining actions and result."
+        )
+    return (
+        f"Continue answering the previous request above; the prior attempt {cause}. "
+        "Do not add a redundant preamble."
+    )
 
 
 def _has_dead_running_job():
@@ -2568,7 +2697,8 @@ def recover_jobs():
             )
         ]
     for j in running:
-        with (BASE / ("job-" + j["id"] + ".lock")).open("a+b") as lock:
+        lock_path = BASE / ("job-" + j["id"] + ".lock")
+        with lock_path.open("a+b") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -2576,6 +2706,7 @@ def recover_jobs():
             if j["purpose"] == "machine":
                 if j["status"] == "running":
                     settle_machine(j["member"])
+                drop_job_lock(j["id"], lock_path)
                 continue
             confirmed = False
             state = "needs_you"
@@ -2616,6 +2747,7 @@ def recover_jobs():
                         interrupted=not confirmed,
                         succeeded=confirmed,
                     )
+            drop_job_lock(j["id"], lock_path)
 
 
 BUSY = object()
@@ -2676,6 +2808,14 @@ def native_reply(j):
 
 
 def read_reports():
+    resumed = set()
+    _read_reports(resumed)
+    # read_owned_report commits automatic answers; send them now, not on the next pass.
+    for member in resumed:
+        deliver_answers(member)
+
+
+def _read_reports(resumed):
     with database() as db:
         watches = [dict(r) for r in db.execute("SELECT * FROM watches")]
     for w in watches:
@@ -2764,7 +2904,9 @@ def read_reports():
                     except (ValueError, UnicodeError):
                         continue
                     if file.name == "runs.jsonl":
-                        read_machine_report(db, p, w["session"], file.parent, row)
+                        member = read_machine_report(db, p, w["session"], file.parent, row)
+                        if member:
+                            resumed.add(member)
                     elif (
                         row.get("type") == "message"
                         and row.get("message", {}).get("role") == "assistant"
@@ -2798,8 +2940,7 @@ def read_machine_report(db, p, session, directory, row):
         (p["id"], session),
     ).fetchone()
     if owned:
-        read_owned_report(db, p, owned, directory, row)
-        return
+        return owned[0] if read_owned_report(db, p, owned, directory, row) else None
     owner_name = (
         str(uuid.UUID(row["owner"].removesuffix(".owner"))).replace("-", "") + ".owner"
     )
@@ -2857,11 +2998,69 @@ def read_owned_report(db, p, owned, directory, row):
     if state == "paused":
         reason = str(row.get("detail") or "paused").split("; resume with", 1)[0]
         node = row.get("node")
+        if fresh and auto_resume(db, p, mid, eid, directory, row, reason):
+            return True
         detail = (f"Review needed at {node}: " if node else "Review needed: ") + reason
         report(db, p, mid, eid, "needs_you", detail + ". Answer to resume or stop.")
     else:
         node = row.get("node")
         report(db, p, mid, eid, "running", f"{row['kind']}" + (f" {node}" if node else ""), False)
+
+
+AUTO_RESUMES_PER_NODE = 2
+
+
+def auto_resume(db, p, mid, eid, directory, row, reason):
+    """Answer a pause caused by a transient error with a plain resume, at most
+    AUTO_RESUMES_PER_NODE times at one node until the run makes progress on another node.
+    Returns True when the pause is answered; the caller then delivers the answer."""
+    if not (is_transient_error(reason) or captain_is_provider_error(reason)):
+        return False
+    machine = db.execute("SELECT resumes FROM machines WHERE member=?", (mid,)).fetchone()
+    pause = machine["resumes"]
+    answered = db.execute(
+        "SELECT request FROM answers WHERE member=? AND pause=?", (mid, pause)
+    ).fetchone()
+    if answered and not answered[0].startswith("auto:"):
+        return False
+    if not answered:
+        if auto_resumes_at_node(db, mid, directory, row) >= AUTO_RESUMES_PER_NODE:
+            return False
+        db.execute(
+            "INSERT OR IGNORE INTO answers(member,pause,request,decision,text,stamp) VALUES(?,?,?,'resume','',?)",
+            (mid, pause, "auto:" + eid, time.time()),
+        )
+    # A later row of the same pause finds its automatic answer and stays a progress report.
+    report(db, p, mid, eid, "running", "Auto-resumed after a transient error: " + reason[:200], False)
+    return True
+
+
+def auto_resumes_at_node(db, mid, directory, row):
+    """Automatic answers to earlier pauses of this run at row's node, counted back through the
+    run journal until a row on another node shows progress."""
+    node = row.get("node")
+    earlier = []
+    try:
+        with (directory / "runs.jsonl").open("rb") as journal:
+            for raw in journal:
+                try:
+                    line = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(line, dict) and line.get("run") == row["run"] and line.get("seq", 0) < row["seq"]:
+                    earlier.append(line)
+    except FileNotFoundError:
+        return 0
+    count = 0
+    for line in sorted(earlier, key=lambda r: r["seq"], reverse=True):
+        if line.get("node") and line.get("node") != node:
+            break
+        if line.get("state") == "paused" and db.execute(
+            "SELECT 1 FROM answers WHERE member=? AND request=?",
+            (mid, "auto:" + mid + "/" + line["run"] + "/" + str(line["seq"])),
+        ).fetchone():
+            count += 1
+    return count
 
 
 def check_machine_owners():
@@ -2913,6 +3112,7 @@ def reconcile():
         signal_stop(project)
         settle_stopping(project)
     recover_jobs()
+    sweep_job_locks()
     deliver_answers()
     read_reports()
     check_machine_owners()
@@ -2951,4 +3151,5 @@ def watch():
                 return
             # reconcile() ends with kick_queue, which starts jobs whose not_before has passed.
             reconcile()
+            reclaim_if_due()
             time.sleep(3 if delay is None else min(3, max(1, delay)))

@@ -284,3 +284,25 @@ fn an_archived_captain_frees_its_root_and_unarchives_when_the_root_is_free() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn captain_bounds_its_storage_and_recovers_from_transient_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let test = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/captain_storage.py");
+    let output = std::process::Command::new("python3")
+        .arg(test)
+        .arg(env!("CARGO_BIN_EXE_radiata"))
+        .arg(temp.path())
+        // The model router reads quota from an empty home, never the host's live quota.
+        .env("PA_ROUTER_HOME", temp.path().join("router-home"))
+        .env("PA_CODEXBAR_BIN", "none")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

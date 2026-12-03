@@ -19,7 +19,8 @@ if "slow" in body and "is your assignment" in body:
     time.sleep(120)
 if "FAILTURN" in body:
     sys.exit("provider failed")
-print(json.dumps({"type": "result", "session_id": "fa16e11d-0a87-47ae-a8d1-f6e3a12b806f", "result": "crew done", "is_error": False}))
+result = "Findings. " + "y" * 1600 + "\\ncrew done" if "is your assignment" in body and "review area 0" in body else "crew done"
+print(json.dumps({"type": "result", "session_id": "fa16e11d-0a87-47ae-a8d1-f6e3a12b806f", "result": result, "is_error": False}))
 """)
 (mock / "claude").chmod(0o755)
 
@@ -172,7 +173,7 @@ try:
         return db().execute("select last_report_rowid from projects where id=?", (pid,)).fetchone()[0]
 
     # Delta context: a second turn in the same session repeats no unchanged Drive text, crew
-    # rows are one line each, and reports arrive as one-line pointers to their files.
+    # rows are one line each, and a long report arrives as a one-line pointer to its file.
     assert act("wake-policy", project=pid)["policy"]["interrupted"] == "ignore"
     act("wake-policy", project=pid, policy={"done": "context"})
     act("edit", project=pid, field="plan", value="PLANTEXT " * 120)
@@ -183,14 +184,19 @@ try:
         kinds = c.execute("select event_kind,report_path from reports where member=?", (members[0],)).fetchall()
     assert kinds and kinds[0][0] == "done" and (a / kinds[0][1]).is_file(), kinds
     assert (a / kinds[0][1]).read_text().strip().endswith("crew done")
+    with db() as c:
+        short = c.execute("select report_path from reports where member=?", (members[1],)).fetchall()
+    assert short == [("",)], short
     inbox = act("notifications", project=pid)
     assert inbox["unread_notifications"] >= 3 and inbox["notifications"][0]["kind"] == "done", inbox
     assert stat()["projects"][0]["unread_notifications"] == inbox["unread_notifications"]
     assert lead_turn("First status") == "done"
     first = hidden()[-1]
     assert "PLANTEXT" in first and "Crew (handle | name | state | diff | step or need):" in first, first[-2000:]
-    for mid in members:
-        assert f"[{mid[:8]} " in first and f"(full: .prime/captain/reports/{mid[:8]}-" in first, first[-2000:]
+    assert f"(full: .prime/captain/reports/{members[0][:8]}-" in first, first[-2000:]
+    for mid in members[1:]:
+        line = next(s for s in first.splitlines() if s.startswith(f"[{mid[:8]} "))
+        assert "(full:" not in line, line
     advanced = cursor()
     assert advanced > 0
     assert lead_turn("Second status") == "done"
@@ -352,12 +358,14 @@ try:
     for tid in (lead, crew["id"], adopted):
         assert (hub / "threads" / (tid + ".json")).is_file(), tid
     assert json.loads((hub / "threads" / (adopted + ".json")).read_text())["messages"], "transcript kept"
-    assert tree.is_dir(), "worktree kept"
+    # The stopped writer changed nothing, so its worktree folder goes; its branch stays.
+    assert not tree.exists(), "a clean orphan worktree is removed"
+    subprocess.check_call(["git", "-C", str(a), "rev-parse", "--verify", "-q", "pa/" + crew3["id"]], stdout=subprocess.DEVNULL)
     assert stat()["projects"] == []
     assert not (status_dir / f"{pid}.json").exists(), "status file removed on delete"
     assert json.loads((status_dir / "index.json").read_text()) == {}, "index cleared on delete"
     assert run("captain", "delete", allow=True).returncode, "nothing left to delete"
-    print("Verified delete stops running work, removes the Captain, and keeps threads, transcripts, and worktrees.", flush=True)
+    print("Verified delete stops running work, removes the Captain and clean worktrees, and keeps threads, transcripts, and branches.", flush=True)
 finally:
     if (hub / "captains/projects.sqlite3").is_file():
         with db() as c:
